@@ -1,259 +1,184 @@
 # Pi server integration
 
-Fleet Pi uses `@earendil-works/pi-coding-agent` as its server-side LLM agent framework. This page explains how the web app creates, manages, and tears down Pi `AgentSessionRuntime` instances, how tools and extensions are wired in, how models are selected, and how Pi JSONL sessions persist across page reloads.
+The Pi server integration layer manages the lifecycle of Pi `AgentSessionRuntime` instances, models, settings, providers, and resources. It is the bridge between the HTTP API routes and the `@earendil-works/pi-coding-agent` SDK.
 
-Related pages:
-- [Web app overview](apps--web)
-- [Chat API and streaming](apps--web--chat-api)
-- [Plan mode](apps--web--plan-mode)
+## Purpose
 
----
+Translate HTTP requests into Pi runtime operations: create or reuse sessions, apply model selections, load project-local resources, persist settings to `.pi/settings.json`, manage provider credentials, and hot-reload changes into active runtimes.
 
-## Package overview
-
-| Package | Role |
-|---|---|
-| `@earendil-works/pi-coding-agent` | Primary facade. Session runtime, tools, resource loading, session manager, services. |
-| `@earendil-works/pi-ai` | Low-level model abstraction (`Model`, `ModelRegistry`). |
-| `@earendil-works/pi-agent-core` | Core agent message types (`AgentMessage`, etc.). |
-
-The web app imports almost exclusively from `pi-coding-agent`. Direct use of `pi-ai` or `pi-agent-core` types is limited to specific places where model or message-level details are needed.
-
----
-
-## AppRuntimeContext
-
-**File:** `apps/web/src/lib/app-runtime.ts`
-
-All server handlers start with `resolveAppRuntimeContext()`:
-
-```ts
-type AppRuntimeContext = {
-  projectRoot: string       // Repo root (FLEET_PI_REPO_ROOT or cwd)
-  workspaceRoot: string     // <projectRoot>/agent-workspace
-  workspaceBootstrap?: Promise<WorkspaceHealthResponse>
-  workspaceFS?: WorkspaceFS // Injected for Daytona (sandbox FS)
-}
-```
-
-`projectRoot` controls where Pi looks for `.pi/settings.json`, skill/prompt/extension resources, and where session JSONL files are stored. It defaults to `process.cwd()` and can be overridden with `FLEET_PI_REPO_ROOT`.
-
----
-
-## AgentSessionServices
-
-**File:** `apps/web/src/lib/pi/server-shared.ts` → `createSessionServices()`
-
-Every request that needs Pi creates session services:
-
-```ts
-const services = await createAgentSessionServices({
-  cwd: context.projectRoot,
-  agentDir: process.env.PI_AGENT_DIR ?? getAgentDir(),
-  ...overrides,
-})
-```
-
-Services include:
-- **`modelRegistry`** — discovers available Bedrock models.
-- **`settingsManager`** — reads `.pi/settings.json`, project-scoped overrides, and environment variables.
-- **`resourceLoader`** — loads skills, prompts, extensions, themes, and AGENTS.md files from the configured resource paths.
-- **`diagnostics`** — array of startup warnings (missing credentials, misconfigured resources, etc.).
-
-`createSessionServices()` also runs `bootstrapAgentWorkspace()` in the background to seed `agent-workspace/` if it does not exist, and attaches any bootstrap warnings as diagnostics.
-
----
-
-## AgentSessionRuntime lifecycle
-
-**File:** `apps/web/src/lib/pi/server-runtime.ts`
-
-```mermaid
-flowchart TD
-    A[POST /api/chat] --> B[createPiRuntime]
-    B --> C{matching runtime\nin runtimeRecords?}
-    C -- yes + session file OK --> D[reuse runtime\napplyPlanMode\napplyModelSelection]
-    C -- no or bad session file --> E[createSessionManager]
-    E --> F[createAgentSessionRuntime]
-    F --> G[trackRuntime]
-    G --> H[applyPlanMode]
-    D & H --> I[retainPiRuntime\ncancel disposal timer]
-    I --> J[session.prompt]
-    J --> K[stream events]
-    K --> L[completeAssistantTurn]
-    L --> M[scheduleRuntimeDisposal\nTTL = FLEET_PI_RUNTIME_TTL_MS]
-```
-
-### createPiRuntime
-
-1. If Daytona is enabled for this user (`isDaytonaEnabled`), acquires or creates a Daytona sandbox and sets `context.workspaceFS` and `context.workspaceRoot` before continuing.
-2. Calls `createSessionServices()` to build session services.
-3. Calls `getSessionDir()` to resolve the JSONL session directory.
-4. Checks `findRuntimeRecord()` — if a live runtime exists for this session, it is reused (model/plan mode updated).
-5. If no live runtime, calls `createSessionManager()` to open or create the session JSONL file, then calls `createAgentSessionRuntime()` with a factory function.
-
-### createAgentSessionRuntime factory
-
-The factory is invoked by `pi-coding-agent` with `cwd`, `agentDir`, `sessionManager`, and `sessionStartEvent`. Inside:
-
-1. Creates a fresh `AgentSessionServices` with the plan mode extension included:
-   ```ts
-   resourceLoaderOptions: {
-     extensionFactories: [createPlanModeExtension()],
-   }
-   ```
-2. Resolves the model and thinking level via `resolveModelSelection()`.
-3. If Daytona is enabled, builds `customTools` — sandbox-scoped versions of `bash`, `read`, `write`, `edit`, `grep`, `find`, `ls`.
-4. Fires through the **Bedrock circuit breaker** (`bedrockCircuitBreaker.fire(...)`) which wraps `createAgentSessionFromServices`.
-
-### Tool allowlist
-
-`CHAT_TOOL_ALLOWLIST` in `apps/web/src/lib/pi/plan-mode.ts` is passed as the `tools` parameter to every new session. It is the union of all mode-specific tool sets:
+## Directory layout
 
 ```
-read, bash, edit, write, workspace_write, resource_install, questionnaire,
-web_fetch, grep, find, ls,
-project_inventory, workspace_index,
-autocontext_*, autoresearch_*, subagent,
-daytona_*, web_search, code_search, get_search_content, fetch_content
+apps/web/src/lib/pi/
+├── runtime/                         Pi runtime management
+│   ├── index.ts                     Barrel exports
+│   ├── types.ts                     Constants and type aliases
+│   ├── session-factory.ts           Creates Pi AgentSessionServices
+│   ├── model-catalog.ts             Model registry queries and selection
+│   ├── settings-bridge.ts           Read/write .pi/settings.json
+│   ├── provider-catalog.ts          Provider configuration status
+│   ├── resource-catalog.ts          Loaded resource listing
+│   ├── command-catalog.ts           Slash command listing
+│   ├── hot-reload.ts                Hot-reload settings into active runtimes
+│   ├── diagnostics.ts               Collect diagnostics from services
+│   ├── active-sessions.ts           In-memory session record map
+│   ├── openai-chat-completions-provider.ts  Dynamic OCC provider registration
+│   ├── ensure-openai-chat-completions-model.ts  Ensure OCC model is enabled
+│   └── user-provider-secrets.ts     Load BYOK credentials
+├── server.ts                        Barrel for server-side exports
+├── server-runtime.ts                Runtime creation, retention, disposal
+├── server-sessions.ts               Session file management
+├── server-chat-stream.ts            NDJSON event stream processing
+├── server-shared.ts                 Shared utilities (encodeEvent, getErrorMessage, session dir)
+├── server-utils.ts                  Chat message ID mapping utilities
+├── handle-chat-turn.ts              Orchestrates a single chat turn
+├── plan-mode.ts                     Plan mode extension and tool allowlist
+├── plan-state.ts                    Plan state machine
+├── plan-parser.ts                   Plan step extraction from assistant text
+├── plan-questionnaire.ts            Questionnaire tool for plan mode
+├── chat-client.ts                   Browser-side NDJSON stream processor
+├── use-pi-chat.ts                   React hook wrapping chat client
+└── ... (other hooks and utilities)
 ```
 
-The active subset is then narrowed per-turn by `session.setActiveToolsByName()` based on mode (agent / plan / harness). See [Plan mode](apps--web--plan-mode) for the per-mode allowlists.
+## Key abstractions
 
----
-
-## Session management
-
-**File:** `apps/web/src/lib/pi/server-sessions.ts`
-
-Pi sessions are JSONL files stored under `.fleet/sessions/` (or the path from `settingsManager.getSessionDir()`).
-
-### SessionManager
-
-`SessionManager` (from `pi-coding-agent`) owns the JSONL file:
-- `SessionManager.create(repoRoot, sessionDir)` — creates a new empty session.
-- `SessionManager.open(sessionFile, sessionDir, repoRoot)` — opens an existing session; throws if corrupt.
-- `SessionManager.list(repoRoot, sessionDir)` — lists sessions with metadata.
-
-### isUsableSessionFile
-
-Before opening a session, `isUsableSessionFile(sessionFile, sessionDir)` checks:
-1. The file exists on disk.
-2. The realpath of the file is inside the realpath of `sessionDir`.
-
-This prevents path traversal via symlinks or relative paths.
-
-### hydrateChatSession
-
-Called by `GET /api/chat/session`. Opens the session JSONL, converts entries to `ChatMessage[]` via `sessionEntriesToChatMessages()`, restores any persisted plan state, and returns session metadata + messages.
-
-### Session reset
-
-If the requested `sessionFile`/`sessionId` does not resolve to a usable file, a fresh session is created and `sessionReset: true` is included in the response so the browser can update its stored metadata.
-
----
-
-## Model selection and catalog
-
-**File:** `apps/web/src/lib/pi/server-catalog.ts`
-
-### loadChatModels
-
-- Reads models from `services.modelRegistry.getAvailable()`.
-- Maps to `ChatModelInfo` (key, provider, id, name, reasoning, contextWindow, etc.).
-- Resolves the default provider/model from `settingsManager`.
-- Returns `ChatModelsResponse` including `selectedModelKey`.
-
-### resolveModelSelection
-
-Translates a `ChatModelSelection` (either a `"provider/model"` string or a structured `{provider, id, thinkingLevel}` object) into a `Model` instance from the registry. Handles Amazon Bedrock cross-region prefixes (`us.`, `eu.`, `au.`, `global.`) and inference profile suffixes.
-
-### applyModelSelection
-
-Called when reusing an existing runtime. Calls `session.setModel()` and `session.setThinkingLevel()` if the selection differs from the current session model.
-
----
-
-## Resource loading
-
-**File:** `apps/web/src/lib/pi/server-catalog.ts` → `loadChatResources()`
-
-Pi's `ResourceLoader` (inside `AgentSessionServices`) discovers resources from:
-- Project-local `.pi/skills/`, `.pi/prompts/`, `.pi/extensions/`, `.pi/themes/`
-- `agent-workspace/pi/skills/`, etc. (via settings `skills`, `prompts` arrays in `.pi/settings.json`)
-- npm packages listed under `packages` in `.pi/settings.json`
-
-`loadChatResources()` calls the loader's `getSkills()`, `getPrompts()`, `getExtensions()`, `getThemes()`, and `getAgentsFiles()` methods, then merges results with workspace-local resource catalog data (managed by `apps/web/src/lib/pi/workspace-resource-catalog.ts`).
-
-Diagnostics from all sources are merged and deduplicated before being returned.
-
----
-
-## Pi extensions
-
-**Directory:** `.pi/extensions/`
-
-Extensions hook into Pi's event bus via the `ExtensionAPI`. The web app registers extensions at session service creation time:
-
-| Extension | File | Purpose |
+| Abstraction | File | Role |
 |---|---|---|
-| Plan mode | `apps/web/src/lib/pi/plan-mode.ts` → `createPlanModeExtension()` | Tool filtering, bash policy, mode context injection |
-| project_inventory | `.pi/extensions/project-inventory.ts` | Read-only project inventory tool |
-| workspace_index | `.pi/extensions/workspace-index.ts` | Read-only workspace index tool |
-| filechanges | `.pi/extensions/vendor/filechanges/` | `/filechanges`, `/filechanges-accept`, `/filechanges-decline` slash commands |
-| subagents | `.pi/extensions/vendor/subagents/` | `subagent` tool |
+| `createSessionServices` | `runtime/session-factory.ts` | Creates Pi `AgentSessionServices` with project-local resources and workspace bootstrap |
+| `createPiRuntime` | `server-runtime.ts` | Creates or reuses an `AgentSessionRuntime` for a chat request |
+| `handleChatTurn` | `handle-chat-turn.ts` | Async generator that orchestrates one full chat turn |
+| `server-chat-stream.ts` | `server-chat-stream.ts` | NDJSON event normalization from Pi `AgentSessionEvent` to `ChatStreamEvent` |
+| `loadChatModels` | `runtime/model-catalog.ts` | Queries Pi's model registry for available and enabled models |
+| `loadChatSettings` | `runtime/settings-bridge.ts` | Reads project Pi settings from `.pi/settings.json` |
+| `updateChatSettings` | `runtime/settings-bridge.ts` | Writes settings, triggers hot-reload on active runtimes |
+| `loadChatResources` | `runtime/resource-catalog.ts` | Lists loaded skills, prompts, extensions, themes |
+| `hotReloadActiveRuntimes` | `runtime/hot-reload.ts` | Applies settings/model/provider changes to in-memory runtimes |
+| `createPlanModeExtension` | `plan-mode.ts` | Pi extension factory for plan mode hooks |
+| `getProviderConfigStatus` | `runtime/provider-catalog.ts` | Returns provider configuration status (env var or BYOK) |
 
-The plan mode extension is the only one injected programmatically via `extensionFactories`. The others are loaded from disk by the resource loader.
+## How it works
 
-### Extension event hooks (plan mode extension)
+### Session lifecycle
 
-| Hook | Behavior |
+The server maintains an in-memory map of active Pi sessions (`runtime/active-sessions.ts`), keyed by session ID. Each entry has an `AgentSessionRuntime`, metadata, and a dispose timer.
+
+**Creation flow** (`createPiRuntime` in `server-runtime.ts`):
+
+1. Resolve the runtime context (project root, workspace FS, optional Daytona sandbox).
+2. Create session services via `createSessionServices`, which loads project-local resources from `.pi/` and `agent-workspace/pi/`.
+3. If an existing runtime is found for the same session file and user, reuse it (apply model selection and plan mode without re-creating).
+4. Otherwise, create a new runtime via `createAgentSessionRuntime` with a session factory that includes the plan mode extension.
+5. Track the runtime in the active records map.
+
+**Disposal**: Each runtime has a TTL (default 10 minutes, configurable via `FLEET_PI_RUNTIME_TTL_MS`). After the TTL expires without activity, the runtime is disposed (calls `runtime.dispose()`, clears plan state, releases Daytona sandbox).
+
+### Chat turn orchestration
+
+`handleChatTurn` is an async generator that:
+
+1. Calls `createPiRuntime` to get or create a runtime.
+2. Subscribes to Pi session events via `session.subscribe()`.
+3. Normalizes Pi events into `ChatStreamEvent` objects via `handleSessionEvent` in `server-chat-stream.ts`.
+4. Calls `session.prompt(prompt)` to send the user's message.
+5. On completion, calls `completeAssistantTurn` to emit the `done` event with the final message.
+6. Optionally syncs the session to Neon Postgres mirror.
+
+### Event normalization (`server-chat-stream.ts`)
+
+Pi emits `AgentSessionEvent` types. The server normalizes these into wire-format `ChatStreamEvent`:
+
+| Pi event | Mapped to |
 |---|---|
-| `before_agent_start` | Injects mode context message (plan/harness/agent/execution) |
-| `tool_call` | Blocks unsafe bash commands in plan/harness mode; blocks `edit`/`write` in harness mode |
-| `context` | Filters out stale mode context messages (keeps only the most recent for the active mode) |
-| `turn_end` | Updates plan execution progress (marks steps done via `[DONE:n]` tags) |
+| `message_update` with `text_delta` | `delta` |
+| `message_update` with `thinking_delta` | `thinking` |
+| `tool_execution_start/update/end` | `tool` |
+| `queue_update` | `queue` |
+| `compaction_start/end` | `compaction` |
+| `auto_retry_start/end` | `retry` |
+| `message_end` with error | `error` |
+| Agent lifecycle events | `state` |
 
----
+The `AssistantTurnState` object tracks the current turn's parts (text, thinking, tool calls) and finalizes into a `ChatMessage` on the `done` event.
 
-## Pi JSONL sessions
+### Model catalog
 
-Pi sessions are stored as append-only JSONL files. Each line is a session entry (user message, assistant message, tool call, custom entry, etc.).
+`loadChatModels` queries the Pi model registry. It:
 
-The web app uses custom entries to persist:
-- **`plan-mode`** — serialized `PlanModeState`, used to restore plan state after page reload.
-- **`chat-message-id-map`** — maps Pi's internal message IDs to the web app's UUID-based chat message IDs, enabling stable React keys across hydration.
+1. Creates session services to access Pi's `modelRegistry`.
+2. Gets available (loaded) and all (registered) models.
+3. Filters against `enabledModels` patterns from settings.
+4. Resolves the default provider/model/settings.
+5. Returns `ChatModelInfo` objects with availability status.
 
-On reload, `hydrateChatSession()` reads the JSONL file, converts entries to messages, and attaches the restored plan state as a `tool-PlanWrite` part on the last assistant message.
+`applyModelSelection` sets the model on an existing runtime session, used when the user switches models mid-conversation.
 
----
+### Settings bridge
 
-## Daytona integration
+`settings-bridge.ts` handles reading and writing `.pi/settings.json`:
 
-**Directory:** `apps/web/src/lib/daytona/`
+- **Read**: Loads the JSON file, parses into `ChatPiSettings` through Pi's `SettingsManager`.
+- **Write**: Merges the update into current settings, writes back, and calls `hotReloadActiveRuntimes` so all in-memory runtimes pick up changes.
+- On Vercel read-only filesystems, writes silently fail with EROFS handling; settings must be pre-configured.
 
-When `isDaytonaEnabled(userId)` returns true (based on env vars), `createPiRuntime()`:
+### Provider management
 
-1. Calls `getUserSandbox({ userId, userEmail })` to acquire or create a Daytona sandbox.
-2. Sets `context.workspaceFS` to a sandbox-backed filesystem.
-3. Sets `context.workspaceRoot` to `/home/daytona/fleet-pi/agent-workspace`.
-4. Builds `customTools` — thin wrappers around Daytona sandbox operations — to replace the default file system tools. This means Pi's `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls` operations execute inside the sandbox rather than the host.
+`provider-catalog.ts` checks if each known provider is configured (env variable set or runtime API key available). `user-provider-secrets.ts` loads BYOK credentials from `pi_user_providers` (Neon Postgres) for Vercel deployments or from environment variables locally.
 
-The sandbox is released (`releaseUserSandbox`) when all runtimes for a user are disposed.
+`openai-chat-completions-provider.ts` dynamically registers the OpenAI Chat Completions provider when credentials are provided, since the base URL and model are user-configurable.
 
-See [Daytona sandbox](features--daytona-sandbox) for the full feature description.
+### Hot-reload
 
----
+`hot-reload.ts` iterates all active runtime records and calls `settingsManager.reload()`, optionally `resourceLoader.reload()`, and `applyModelSelection` for each. This allows settings changes to take effect without restarting the server.
 
-## Settings persistence
+### Daytona sandbox integration
 
-**File:** `apps/web/src/lib/pi/server-settings.ts`
+When Daytona is enabled, `createPiRuntime` resolves a user sandbox context and sets `workspaceFS` to a sandbox-backed filesystem. The Fleet adapter extension (`apps/web/src/lib/daytona/`) registers sandbox tools. Daytona creation is non-blocking: if the sandbox is cold, the runtime falls back to the local filesystem until the sandbox is ready.
 
-`GET /api/chat/settings` returns:
-- `effective` — merged settings (defaults + global Pi config + project `.pi/settings.json`).
-- `project` — the project-scoped overrides only.
-- `projectPath` — absolute path of `.pi/settings.json`.
-- `diagnostics` — any settings-load warnings.
-- `updateImpact` — whether a new session is recommended or a resource reload is required after the update.
+## Integration points
 
-`PUT /api/chat/settings` (via `updateChatSettings`) applies a partial `ChatPiSettingsUpdate` to `.pi/settings.json`. Provider credentials are never stored here; they belong in environment/Pi auth configuration.
+- **`@earendil-works/pi-coding-agent`** -- The primary Pi SDK dependency providing `AgentSessionRuntime`, `AgentSessionServices`, `SessionManager`, `createAgentSessionServices`, `createAgentSessionRuntime`.
+- **`@earendil-works/pi-ai`** -- Lower-level Pi AI primitives (Model, AssistantMessage, TextContent).
+- **`@earendil-works/pi-agent-core`** -- Agent runtime primitives (AgentMessage).
+- **`@workspace/pi-protocol`** -- Wire types for ChatModelInfo, ChatPiSettings, ChatProviderInfo, etc.
+- **Neon Postgres** -- Session mirroring, ownership verification, provider credential storage.
+- **Daytona** -- Per-user sandbox for isolated tool execution.
+
+## Entry points for modification
+
+| Task | File(s) |
+|---|---|
+| Change Pi runtime creation | `runtime/session-factory.ts`, `server-runtime.ts` |
+| Add new model selection logic | `runtime/model-catalog.ts` |
+| Modify settings persistence | `runtime/settings-bridge.ts` |
+| Add provider type | `runtime/provider-catalog.ts`, `packages/pi-protocol/provider-catalog.ts` |
+| Change event normalization | `server-chat-stream.ts` |
+| Modify chat turn orchestration | `handle-chat-turn.ts` |
+| Change hot-reload behavior | `runtime/hot-reload.ts` |
+| Modify session directory logic | `server-shared.ts`, `session-paths.ts` |
+
+## Key source files
+
+| File | Purpose |
+|---|---|
+| `apps/web/src/lib/pi/server.ts` | Barrel for server-side exports |
+| `apps/web/src/lib/pi/server-runtime.ts` | Runtime creation, reuse, retention, disposal |
+| `apps/web/src/lib/pi/server-sessions.ts` | Session file management and hydration |
+| `apps/web/src/lib/pi/server-chat-stream.ts` | NDJSON event normalization |
+| `apps/web/src/lib/pi/server-shared.ts` | Shared utilities |
+| `apps/web/src/lib/pi/handle-chat-turn.ts` | Chat turn orchestration |
+| `apps/web/src/lib/pi/runtime/session-factory.ts` | AgentSessionServices creation |
+| `apps/web/src/lib/pi/runtime/model-catalog.ts` | Model registry queries |
+| `apps/web/src/lib/pi/runtime/settings-bridge.ts` | Settings read/write |
+| `apps/web/src/lib/pi/runtime/provider-catalog.ts` | Provider status |
+| `apps/web/src/lib/pi/runtime/resource-catalog.ts` | Resource listing |
+| `apps/web/src/lib/pi/runtime/hot-reload.ts` | Hot-reload logic |
+| `apps/web/src/lib/pi/runtime/diagnostics.ts` | Diagnostics collection |
+| `apps/web/src/lib/pi/runtime/active-sessions.ts` | In-memory runtime record map |
+| `apps/web/src/lib/pi/runtime/user-provider-secrets.ts` | BYOK credential loading |
+
+## See also
+
+- [Web application](apps--web) -- Overview of the web app
+- [Chat API](apps--web--chat-api) -- HTTP API layer
+- [Plan mode](apps--web--plan-mode) -- Plan mode extension and tool allowlist

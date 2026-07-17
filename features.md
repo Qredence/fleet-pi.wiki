@@ -1,17 +1,33 @@
-# Features
+# Features overview
 
-Fleet Pi ships a handful of distinct features that work together to give you a persistent, browser-based coding-agent workspace.
+Fleet Pi is a browser-based coding-agent workspace. Its features form a layered system around the Pi AI coding agent runtime: a streaming chat surface, read-only plan mode for safe exploration, per-user Daytona sandboxes for isolated execution, a durable agent workspace for memory and artifacts, generative UI via OpenUI, and a hot-reloadable Pi runtime integration.
 
-| Feature | Description |
-|---|---|
-| [Chat](features--chat) | Streaming NDJSON chat with the Pi AI coding agent, session persistence across page reloads, follow-up queuing, and Plan-mode question prompts. |
-| [Agent workspace](features--agent-workspace) | A durable `agent-workspace/` directory that acts as the agent's long-term memory — layered sections for system constraints, project memory, skills, plans, Pi runtime resources, artifacts, and scratch space. |
-| [Daytona sandbox](features--daytona-sandbox) | Per-user isolated Debian containers provisioned on demand via the Daytona platform. When `DAYTONA_API_KEY` is set, Pi tool calls (read/write/edit/bash/grep/find/ls) are proxied into the sandbox instead of running on the host. |
-| [OpenUI inline renderer](features--openui) | An inline generative UI layer powered by `@openuidev/react-lang`. Pi can emit `openui` fenced blocks inside assistant messages and they render as interactive React components directly in the chat. |
-| [Memory recall](features--chat#memory-recall) | Enriched memory retrieval that selects relevant project memory files from `agent-workspace/memory/project/` based on the current prompt before each turn. |
+## Features at a glance
 
-## Related pages
+| Feature | Purpose | Key entry point |
+|---|---|---|
+| [Chat](features--chat) | Streaming NDJSON chat with session persistence, follow-up queuing, abort, and memory recall | `apps/web/src/lib/pi/use-pi-chat.ts` |
+| [Plan mode](features--plan-mode) | Read-only exploration with structured numbered plans, question/answer flow, and execute/refine/stay decisions | `apps/web/src/lib/pi/plan-mode.ts` |
+| [Daytona sandbox](features--daytona-sandbox) | Per-user isolated containers with durable volumes, BYOK credentials, and secret syncing | `apps/web/src/lib/daytona/user-sandbox.ts` |
+| [Agent workspace](features--agent-workspace) | Durable `agent-workspace/` directory for memory, plans, artifacts, skills, and health-monitored bootstrap | `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts` |
+| [OpenUI](features--openui) | Inline generative UI that renders Pi-emitted OpenUI-Lang programs as interactive React components | `packages/hax-design/src/components/openui/openui-renderer.tsx` |
+| [Pi runtime](features--pi-runtime) | Integration layer creating, configuring, and hot-reloading Pi sessions with model, resource, and provider management | `apps/web/src/lib/pi/runtime/session-factory.ts` |
 
-- [Chat API](apps--web--chat-api) — API route details for `/api/chat` and supporting endpoints
-- [Plan mode](apps--web--plan-mode) — Read-only planning mode and the plan lifecycle
-- [Agent-elements UI components](packages--ui--agent-elements) — The React component library used to render messages, tool outputs, and the input bar
+## Architecture overview
+
+The features share a common architecture:
+
+- **Chat** is the primary user surface. It communicates with the server via newline-delimited JSON (NDJSON) over HTTP POST to `/api/chat`. The server owns Pi session lifecycle through `AgentSessionRuntime` instances held in memory with a configurable TTL.
+- **Plan mode** injects Pi extensions that intercept tool calls and context messages. It is a server-side feature; the browser only sends a `mode: "plan"` flag.
+- **Daytona sandboxes** are provisioned per user on demand. The sandbox mounts a durable volume at `/home/daytona/agent-workspace` and receives provider credentials through environment variables, `auth.json`, or Daytona org Secrets with egress host allowlisting.
+- **Agent workspace** is a contract-driven directory tree under `agent-workspace/`. The bootstrap process creates it on first access and reports health diagnostics.
+- **OpenUI** is a client-side renderer in `@workspace/hax-design`. Pi emits `openui` fenced blocks; the chat client segments them and passes content to `@openuidev/react-lang`'s `Renderer`.
+- **Pi runtime** is a server-side integration that wraps `@earendil-works/pi-coding-agent` to create session services, manage model selection, and hot-reload settings and provider credentials without restarting sessions.
+
+## Cross-cutting concerns
+
+- **Mode system**: The browser can switch between `agent`, `plan`, and `harness` modes. Each mode activates different tool allowlists and Pi context prompts.
+- **Authentication**: On Vercel, Better Auth protects session-scoped chat endpoints. Local development keeps anonymous chat on non-mutating routes.
+- **Session persistence**: Pi sessions are JSONL files on disk. When `FLEET_PI_CHAT_DATABASE_URL` is set, sessions are mirrored to Neon Postgres.
+- **Settings**: Project settings live in `.pi/settings.json` and control model defaults, enabled models, tool enablement, compaction, retry, resource paths, and skill commands. Settings saves hot-reload active Pi runtimes.
+- **Credentials**: Provider API keys originate from environment variables (local), user-scoped encrypted Postgres rows (Vercel), or both (local with DB override). Daytona sandbox secrets use the Daytona org Secrets API when available, falling back to plaintext.

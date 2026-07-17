@@ -1,189 +1,120 @@
-# apps/web — Web application
+# Web application
 
-`apps/web` is the browser-facing half of Fleet Pi. It is a [TanStack Start](https://tanstack.com/start) app (React 19 + Vite + Nitro) that serves a streaming chat UI backed by the Pi coding agent. Users type a message, it streams back text and tool cards, and optionally switches into Plan mode for safe read-only exploration.
+`apps/web` is the single deployable unit in the Fleet Pi monorepo. It is a TanStack Start application (React 19 + Vite + Nitro) that serves both the browser chat UI and the server-side API routes from one process.
 
-Related pages:
-- [System architecture](overview--architecture)
-- [Chat feature overview](features--chat)
-- [Agent elements UI library](packages--ui--agent-elements)
-- [Full API endpoint reference](api--endpoints)
-- [Daytona sandbox](features--daytona-sandbox)
+## Purpose
 
----
-
-## What it does
-
-- Streams chat responses from Pi via `POST /api/chat` (newline-delimited JSON).
-- Renders tool calls (read, write, edit, bash, questionnaire, …) as interactive cards.
-- Manages persistent Pi sessions: users can switch sessions, start new ones, and resume after page reload.
-- Exposes a right-side panel for Pi resources, workspace file browser, and Pi settings.
-- Supports two chat modes: **Agent** (full tools, writes files) and **Plan** (read-only, produces a numbered plan).
-- Optionally mirrors sessions to Neon Postgres and runs Pi tools inside Daytona sandboxes per user.
-
----
+The web application hosts the coding-agent workspace: a streaming chat interface backed by Pi sessions, a right-side panel for browsing Pi resources and workspace files, a settings dialog, authentication, and optional Daytona sandbox integration.
 
 ## Directory layout
 
 ```
-apps/web/
-├── src/
-│   ├── routes/                  # TanStack Router file routes
-│   │   ├── __root.tsx           # Root layout (theme, auth context)
-│   │   ├── index.tsx            # Main chat page — ChatWorkspaceShell
-│   │   ├── login.tsx            # Login page (Better Auth)
-│   │   └── api/                 # Server-only API handlers
-│   │       ├── chat.ts          # POST /api/chat — streaming chat
-│   │       ├── chat/
-│   │       │   ├── abort.ts     # POST /api/chat/abort
-│   │       │   ├── models.ts    # GET  /api/chat/models
-│   │       │   ├── new.ts       # POST /api/chat/new
-│   │       │   ├── question.ts  # POST /api/chat/question
-│   │       │   ├── resources.ts # GET  /api/chat/resources
-│   │       │   ├── resume.ts    # POST /api/chat/resume
-│   │       │   ├── session.ts   # GET  /api/chat/session
-│   │       │   ├── sessions.ts  # GET  /api/chat/sessions
-│   │       │   ├── settings.ts  # GET/PUT /api/chat/settings
-│   │       │   ├── provenance.ts# GET  /api/chat/provenance
-│   │       │   ├── run.ts       # GET  /api/chat/run/:id
-│   │       │   └── runs.ts      # GET  /api/chat/runs
-│   │       ├── workspace/       # /api/workspace/tree, /api/workspace/file
-│   │       ├── sandbox/         # /api/sandbox/* (Daytona)
-│   │       ├── auth/            # Better Auth catch-all
-│   │       ├── health.ts        # GET /api/health
-│   │       └── webhooks/
-│   ├── components/
-│   │   ├── chat-command-palette.tsx  # Cmd-K command palette
-│   │   ├── chat-right-panels.tsx     # Right panel container
-│   │   ├── ui-error-boundary.tsx
-│   │   ├── pi/                  # Pi-specific UI panels
-│   │   │   ├── config-panel.tsx      # Pi settings UI
-│   │   │   ├── resources-panel.tsx   # Resource browser
-│   │   │   ├── workspace-panel.tsx   # Workspace file browser
-│   │   │   ├── resizable-canvas.tsx  # Drag-to-resize side panel
-│   │   │   ├── right-panel-launcher.tsx
-│   │   │   ├── shared.tsx
-│   │   │   ├── skeleton-loaders.tsx
-│   │   │   └── tool-renderers.tsx    # Custom tool card renderers
-│   │   └── openui/              # OpenUI inline renderer
-│   └── lib/
-│       ├── pi/                  # Pi client + server integration
-│       │   ├── chat-protocol.ts         # Shared browser-safe types
-│       │   ├── server-runtime.ts        # Runtime cache, session lifecycle
-│       │   ├── server-chat-stream.ts    # Event normalization
-│       │   ├── server-sessions.ts       # Session creation & hydration
-│       │   ├── server-catalog.ts        # Model & resource loading
-│       │   ├── server-shared.ts         # Session services helpers
-│       │   ├── server-settings.ts       # Settings read/write
-│       │   ├── server.ts                # Re-exports for server handlers
-│       │   ├── plan-mode.ts             # Plan mode logic & extension
-│       │   ├── plan-state.ts            # Plan state machine
-│       │   ├── plan-parser.ts           # Plan: / [DONE:n] parsing
-│       │   ├── plan-questionnaire.ts    # questionnaire tool registration
-│       │   ├── command-policy.ts        # Bash allowlist for Plan mode
-│       │   ├── circuit-breaker.ts       # Bedrock circuit breaker
-│       │   ├── use-pi-chat.ts           # React hook — chat state
-│       │   ├── use-chat-shell-state.ts  # React hook — shell state
-│       │   ├── use-chat-view.ts         # React hooks — session labels, suggestions
-│       │   ├── use-pending-question-bar.ts
-│       │   ├── chat-queries.ts          # TanStack Query wrappers
-│       │   └── chat-helpers.ts
-│       ├── auth/                # Better Auth setup
-│       ├── daytona/             # Daytona sandbox integration
-│       ├── workspace/           # agent-workspace file access
-│       ├── db/                  # Neon Postgres session mirror
-│       └── app-runtime.ts       # AppRuntimeContext resolution
-├── package.json
-└── vite.config.ts
+apps/web/src/
+├── routes/                   File-based route tree
+│   ├── __root.tsx            Root layout (HTML shell, providers)
+│   ├── index.tsx             Main chat page
+│   ├── login.tsx             Login/signup page
+│   └── api/                  API route handlers
+│       └── chat/             Chat-related endpoints
+├── lib/                      Server and client libraries
+│   ├── pi/                   Pi runtime integration, chat client, plan mode
+│   ├── auth/                 Better Auth setup, session guards
+│   ├── workspace/            agent-workspace tree/file API
+│   ├── daytona/              Daytona sandbox client and operations
+│   ├── db/                   Neon Postgres mirror and queries
+│   └── analytics/            PostHog analytics integration
+├── routeTree.gen.ts          Auto-generated by TanStack Router
+└── router.tsx                Router creation
 ```
 
----
+## Key abstractions
 
-## Tech stack
+| Abstraction | Location | Role |
+|---|---|---|
+| Route tree | `routes/` | File-based routing; each `.tsx` file declares a route with components or server handlers |
+| Root layout | `routes/__root.tsx` | HTML shell, global CSS import, `QueryClientProvider`, `Toaster` |
+| Chat workspace shell | `routes/index.tsx` | Composes `FleetPiAgentChat`, `RightPanelShell`, settings dialog, command palette |
+| Login flow | `routes/login.tsx` | Email sign-in/sign-up and Google OAuth via Better Auth |
+| Chat client | `lib/pi/chat-client.ts` | Sends messages to `/api/chat` and processes NDJSON stream |
+| Pi hooks | `lib/pi/use-pi-chat.ts` | React hook that wires chat client into `FleetPiAgentChat` |
+| Chat API handler | `routes/api/chat.ts` | Main POST endpoint: auth, parse, stream Pi turn |
 
-| Layer | Choice |
+## How it works
+
+### Routing
+
+The application uses [TanStack Router](https://tanstack.com/router) with file-based route generation. The root route at `routes/__root.tsx` defines the HTML document shell, imports global CSS from `@workspace/hax-design`, and wraps all child routes in `QueryClientProvider`. The main page at `routes/index.tsx` defines the `Chat` component that renders the full workspace shell.
+
+The router instance is created in `router.tsx`:
+
+```ts
+// apps/web/src/router.tsx
+import { createRouter as createTanStackRouter } from "@tanstack/react-router"
+import { routeTree } from "./routeTree.gen"
+
+export function getRouter() {
+  const router = createTanStackRouter({
+    routeTree,
+    scrollRestoration: true,
+    defaultPreload: "intent",
+    defaultPreloadStaleTime: 0,
+  })
+  return router
+}
+```
+
+### Chat workspace shell
+
+The main page (`index.tsx`) renders a `ChatWorkspaceShell` component that pulls together state from many hooks:
+
+- **`useChatShellState`** -- Manages mode (agent/plan/harness), model selection, theme, right panel state, and initial session metadata.
+- **`usePiChat`** -- The primary chat hook that returns `messages`, `sendMessage`, `status`, `stop`, `sessions`, and session lifecycle methods.
+- **`useChatSuggestions`** -- Generates input suggestions based on conversation state, resources, and workspace tree.
+- **`usePendingQuestionBar`** -- Manages the question bar that appears when Pi asks a clarifying question.
+- **Chat queries** (`chat-queries.ts`) -- TanStack Query hooks for resources, models, settings, providers, and workspace tree.
+
+The shell composes these into a `ChatWorkspaceLayout` with header controls (account menu, session controls, right panel launcher), a right panel shell, and the `FleetPiAgentChat` component.
+
+### API routes
+
+Chat API endpoints are defined as file routes under `routes/api/chat/`. Each file exports a `Route` with a `server.handlers` object for HTTP method handlers. The main chat route at `routes/api/chat.ts` handles NDJSON streaming. Supporting routes handle models, settings, providers, sessions, abort, and question answering. (See [Chat API](apps--web--chat-api) for details.)
+
+### UI component architecture
+
+All UI components come from `@workspace/hax-design`. The app imports components like `FleetPiAgentChat`, `RightPanelShell`, `ChatWorkspaceLayout`, `AccountMenu`, `SessionControls`, `SettingsDialog`, `ChatCommandPalette`, and `UiErrorBoundary` from the shared package. No app-local React components are defined.
+
+### Auth
+
+Authentication uses Better Auth with email/password and Google OAuth. The `login.tsx` route renders a `LoginPage` component. Protected routes use `withAuthenticatedChatRequest` middleware that requires a valid session for certain endpoints (on Vercel) or allows anonymous access (local dev). Session ownership is checked via `enforceChatSessionOwnership` against the Neon Postgres mirror.
+
+## Entry points for modification
+
+| Task | File |
 |---|---|
-| Framework | TanStack Start (file-based SSR + API routes via Nitro) |
-| UI | React 19 |
-| Bundler | Vite |
-| Routing | TanStack Router (auto-generated `routeTree.gen.ts`) |
-| Styling | Tailwind CSS v4 (config in `packages/ui/src/styles/globals.css`) |
-| Server runtime | Nitro (Node adapter) |
-| LLM integration | `@earendil-works/pi-coding-agent` + Amazon Bedrock |
-| Auth | Better Auth |
-| Database (optional) | Neon Postgres (`FLEET_PI_CHAT_DATABASE_URL`) |
-| Sandboxes (optional) | Daytona (`FLEET_PI_DAYTONA_*`) |
-| Data fetching | TanStack Query |
-| Component library | `@workspace/ui` (packages/ui) |
+| Add a new route | Create a `.tsx` file in `routes/` |
+| Modify the chat UI | Edit components in `packages/hax-design/src/components/fleet-pi/` |
+| Change the main page layout | Edit `routes/index.tsx` |
+| Add a chat API endpoint | Create a file in `routes/api/chat/` |
+| Change auth behavior | Edit files in `lib/auth/` |
+| Modify Pi hook logic | Edit files in `lib/pi/` |
 
----
+## Key source files
 
-## Entry points
+| File | Purpose |
+|---|---|
+| `apps/web/src/router.tsx` | Router creation with auto-generated route tree |
+| `apps/web/src/routes/__root.tsx` | Root HTML shell, CSS, query client |
+| `apps/web/src/routes/index.tsx` | Main chat workspace shell |
+| `apps/web/src/routes/login.tsx` | Login/signup page |
+| `apps/web/src/routes/api/chat.ts` | Main NDJSON streaming chat endpoint |
+| `apps/web/src/lib/pi/use-pi-chat.ts` | React hook for chat lifecycle |
+| `apps/web/src/lib/pi/chat-client.ts` | Client-side NDJSON stream processor |
+| `apps/web/src/lib/pi/chat-queries.ts` | TanStack Query hooks for API data |
+| `apps/web/src/routeTree.gen.ts` | Auto-generated route tree (do not edit) |
 
-**Browser entry:** `apps/web/src/routes/index.tsx` — exports `Chat` component wrapped in `ChatWorkspaceShell`.
+## See also
 
-**Server API entry:** `apps/web/src/routes/api/chat.ts` — the main streaming endpoint.
-
-**App root:** `apps/web/src/routes/__root.tsx` — TanStack Router root layout. Sets up auth context and theme.
-
----
-
-## Component hierarchy
-
-```mermaid
-graph TD
-    Root["__root.tsx\n(TanStack Router root)"]
-    Root --> Chat["Chat (index.tsx)"]
-    Chat --> Shell["ChatWorkspaceShell"]
-    Shell --> Header["ChatHeader\n(session picker, new session, account)"]
-    Shell --> Column["Chat column"]
-    Shell --> RightPanels["ChatRightPanels\n(resources / workspace / settings)"]
-    Column --> AgentChat["AgentChat (@workspace/ui)\n(message list + input bar)"]
-    AgentChat --> InputBar["InputBar\n(mode selector, model picker,\nquestion bar, slash commands)"]
-    AgentChat --> MessageList["MessageList\n(text, tool cards, plan card)"]
-    Shell --> CommandPalette["ChatCommandPalette\n(Cmd-K)"]
-    RightPanels --> ResourcesPanel["ResourcesPanel\n(skills, prompts, extensions)"]
-    RightPanels --> WorkspacePanel["WorkspacePanel\n(agent-workspace file tree)"]
-    RightPanels --> ConfigPanel["ConfigPanel\n(Pi settings)"]
-```
-
----
-
-## Data flow
-
-```mermaid
-sequenceDiagram
-    participant Browser
-    participant index.tsx
-    participant /api/chat
-    participant server-runtime
-    participant Pi
-
-    Browser->>index.tsx: user types message, clicks send
-    index.tsx->>index.tsx: usePiChat hook builds ChatRequest
-    index.tsx->>/api/chat: POST {message, sessionId, mode, model}
-    /api/chat->>server-runtime: createPiRuntime()
-    server-runtime->>Pi: createAgentSessionRuntime / resume
-    Pi-->>server-runtime: AgentSessionRuntime
-    /api/chat->>Pi: session.prompt(message)
-    Pi-->>server-runtime: AgentSessionEvent stream
-    server-runtime-->>Browser: NDJSON events (start, delta, tool, done)
-    Browser->>index.tsx: handleSessionEvent() updates React state
-    index.tsx->>Browser: re-render message list with streamed content
-```
-
----
-
-## Key hooks
-
-- **`usePiChat`** (`apps/web/src/lib/pi/use-pi-chat.ts`) — the central chat hook. Manages messages, session metadata, streaming status, queue, and plan state. Sends to `/api/chat`, processes NDJSON events.
-- **`useChatShellState`** (`apps/web/src/lib/pi/use-chat-shell-state.ts`) — shell-level state: right panel, mode, model, theme preference, resource canvas width.
-- **`usePendingQuestionBar`** (`apps/web/src/lib/pi/use-pending-question-bar.ts`) — detects unanswered `tool-Question` parts in the last message and renders the InputBar question bar.
-- **`useChatModels` / `useChatResources` / `useChatSettings`** (`apps/web/src/lib/pi/chat-queries.ts`) — TanStack Query wrappers for the supporting REST endpoints.
-
----
-
-## Sub-pages
-
-- [Chat API and streaming](apps--web--chat-api)
-- [Pi server integration](apps--web--pi-integration)
-- [Plan mode](apps--web--plan-mode)
+- [Apps overview](apps) -- Repository-level apps directory
+- [Chat API](apps--web--chat-api) -- NDJSON streaming protocol and endpoints
+- [Pi integration](apps--web--pi-integration) -- Server-side Pi runtime management
+- [Plan mode](apps--web--plan-mode) -- Read-only planning with numbered steps

@@ -1,11 +1,11 @@
-### [Fleet Pi](overview)
+### [Fleet Pi overview](overview)
   - [Architecture](overview--architecture)
   - [Getting started](overview--getting-started)
   - [Glossary](overview--glossary)
 
 ---
 
-[By the Numbers](by-the-numbers)
+[By the numbers](by-the-numbers)
 
 ---
 
@@ -13,12 +13,12 @@
 
 ---
 
-[Fun Facts](fun-facts)
+[Fun facts](fun-facts)
 
 ---
 
-### [Contributing to Fleet Pi](how-to-contribute)
-  - [Development Workflow](how-to-contribute--development-workflow)
+### [How to contribute](how-to-contribute)
+  - [Development workflow](how-to-contribute--development-workflow)
   - [Testing](how-to-contribute--testing)
   - [Debugging](how-to-contribute--debugging)
   - [Patterns and conventions](how-to-contribute--patterns-and-conventions)
@@ -26,30 +26,36 @@
 
 ---
 
-### [Apps](apps)
-  - [apps/web — Web application](apps--web)
-    - [Chat API and streaming](apps--web--chat-api)
+### [Apps overview](apps)
+  - [Web application](apps--web)
+    - [Chat API](apps--web--chat-api)
     - [Pi server integration](apps--web--pi-integration)
     - [Plan mode](apps--web--plan-mode)
 
 ---
 
-### [Packages](packages)
-  - [@workspace/ui](packages--ui)
-    - [Agent elements UI kit](packages--ui--agent-elements)
-
----
-
-### [Features](features)
+### [Features overview](features)
   - [Chat](features--chat)
-  - [Agent workspace](features--agent-workspace)
+  - [Plan mode](features--plan-mode)
   - [Daytona sandbox](features--daytona-sandbox)
-  - [OpenUI inline renderer](features--openui)
+  - [Agent workspace](features--agent-workspace)
+  - [OpenUI](features--openui)
+  - [Pi runtime integration](features--pi-runtime)
 
 ---
 
-### [API Overview](api)
-  - [API Endpoints](api--endpoints)
+### [Workspace packages](packages)
+  - [Hax-design UI library](packages--hax-design)
+  - [Pi-protocol package](packages--pi-protocol)
+
+---
+
+[Core domain primitives](primitives)
+
+---
+
+### [API overview](api)
+  - [API endpoints](api--endpoints)
 
 ---
 
@@ -61,14 +67,13 @@
 
 ---
 
-### [Background](background)
-  - [Design decisions](background--design-decisions)
+[Background](background)
 
 ---
 
 ### [Reference](reference)
   - [Configuration](reference--configuration)
-  - [Data Models](reference--data-models)
+  - [Data models](reference--data-models)
   - [Dependencies](reference--dependencies)
 
 ---

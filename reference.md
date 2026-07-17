@@ -1,9 +1,9 @@
 # Reference
 
-Technical reference documentation for Fleet Pi.
+Reference documentation for configuration, data models, and dependencies.
 
-## Pages
-
-- [**Configuration**](reference--configuration) — All environment variables and `.pi/settings.json` fields.
-- [**Data Models**](reference--data-models) — Key TypeScript types for the chat protocol, and the Neon Postgres schema for the session mirror.
-- [**Dependencies**](reference--dependencies) — Production dependencies grouped by concern.
+| Page | Description |
+|---|---|
+| [Configuration](reference--configuration) | Environment variables and Pi settings |
+| [Data models](reference--data-models) | Core database and protocol types |
+| [Dependencies](reference--dependencies) | External package dependencies |
