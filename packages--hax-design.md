@@ -1,130 +1,193 @@
-# Hax-design UI library
+# hax-design
 
-`@workspace/hax-design` is the single source of truth for Fleet Pi UI components. It lives at `packages/hax-design/` and follows a shadcn-style registry pattern: primitives (Base UI), agent chat surfaces (agent-elements), Fleet Pi layout and panels (fleet-pi), generative OpenUI components (openui), and Tailwind theme assets.
+Active contributors: Zachary Bensalem
+
+`@workspace/hax-design` is Fleet Pi's dedicated UI package. It contains all user interface code for the application: base primitives built on Base UI and shadcn, a reusable agent chat layer (`agent-elements`), the Fleet Pi product shell and configuration panes (`fleet-pi`), and the generative UI engine (`openui`).
 
 ## Purpose
 
-Keep all user interface code in one package so the application at `apps/web` merely composes exports. This prevents UI drift between surfaces, enforces the design system documented in `DESIGN.md`, and makes it straightforward to verify that every visual element follows the Quiet Chrome and Focused Studio principles.
+The package isolates visual presentation from server-side execution and wire protocols:
+
+- **Single UI authority.** All React components live here. Web routes under `apps/web/src/routes/` only compose exports from this package; no React components are allowed in `apps/web/src/components/`.
+- **Wire contract isolation.** Wire schemas and types live in `packages/pi-protocol`. Server code in `apps/web/src/lib/pi/` imports from `packages/pi-protocol` and never imports `agent-elements` or `openui` components.
+- **Visual consistency.** A unified design token architecture based on OKLCH and Tailwind CSS v4 enforces consistent spacing, typography (Inter Variable), surface lift, and theme transitions across light and dark modes.
 
 ## Directory layout
 
+```text
+packages/hax-design/
+├── package.json
+├── ARCHITECTURE.md
+├── scripts/
+│   └── generate-openui-signatures.ts      # OpenUI prompt contract generator
+└── src/
+    ├── styles/
+    │   └── globals.css                    # Core OKLCH semantic tokens & Tailwind v4
+    ├── lib/
+    │   ├── canvas-utils.ts                # Canvas width clamping and theme preferences
+    │   ├── font-weight.ts                 # Optical size and weight utilities
+    │   ├── horizontal-resize.ts           # Pointer-drag horizontal resizing logic
+    │   ├── layout-constants.ts            # Breakpoints (960px, 640px) and heights
+    │   ├── springs.ts                     # Motion spring curves and durations
+    │   ├── stored-width.ts                # LocalStorage width persistence
+    │   ├── utils.ts                       # clsx and tailwind-merge helper
+    │   ├── workspace-path-nav.ts          # Path resolution between workspace/artifacts
+    │   ├── workspace-tree-width.ts        # Split view width boundaries
+    │   └── pi/
+    │       ├── chat-helpers.ts            # Client model and session helper types
+    │       └── model-patterns.ts          # Pattern helper re-exports
+    ├── hooks/
+    │   ├── use-mobile.ts                  # Media query hook for mobile viewports
+    │   └── use-proximity-hover.ts         # Hover boundary detection
+    └── components/
+        ├── [primitives]                   # 30 Base UI / shadcn primitives (button, dialog, etc.)
+        ├── agent-elements/                # Reusable agent chat UI (messages, tools, input)
+        ├── fleet-pi/                      # Fleet Pi product shell, panels, and settings
+        └── openui/                        # Generative UI renderer and component library
 ```
-packages/hax-design/src/
-├── components/
-│   ├── agent-elements/     Generic agent chat components
-│   │   ├── agent-chat.tsx       Root AgentChat shell
-│   │   ├── message-list.tsx     Scrollable message transcript
-│   │   ├── input-bar.tsx        Message composer with actions
-│   │   ├── input/               Sub-components: mode-selector, model-picker, suggestions, popover
-│   │   ├── tools/               Tool part renderers
-│   │   ├── question/            Question prompt renderer
-│   │   ├── user-message.tsx     User message bubble
-│   │   ├── markdown.tsx         Markdown renderer
-│   │   ├── error-message.tsx    Error state card
-│   │   ├── spiral-loader.tsx    Streaming indicator
-│   │   └── types.ts             Shared types
-│   ├── fleet-pi/            Fleet Pi-specific surfaces
-│   │   ├── chat/                FleetPiAgentChat, FleetPiInputBar, tool renderer, stop control
-│   │   ├── layout/              ChatHeader, ChatWorkspaceLayout, right-panel context/registry/shell
-│   │   ├── pi/                  SettingsDialog, resources-panel, workspace-panel, right-panel-launcher
-│   │   ├── primitives/          ChromePillButton, DiscreteTabs, ItemRow, SettingsPane, Surface
-│   │   └── styles/              Token constants, CSS module files
-│   ├── openui/              Generative UI (OpenUI Lang)
-│   │   ├── openui-renderer.tsx  Stream-aware renderer that splits markdown + OpenUI blocks
-│   │   ├── openui-library.tsx   All OpenUI component implementations
-│   │   ├── openui-utils.ts      Content segmenter
-│   │   └── tones.ts             Shared tone/color tokens for OpenUI components
-│   ├── primitives/           shadcn-style base components
-│   │   ├── button.tsx           Button variants
-│   │   ├── card.tsx             Card container
-│   │   ├── dialog.tsx           Modal dialog
-│   │   ├── select.tsx           Select menu
-│   │   ├── input.tsx            Text input
-│   │   ├── tabs.tsx             Tab triggers and panels
-│   │   ├── tabs-subtle.tsx      Quiet-chrome tab variant
-│   │   ├── badge.tsx            Status badge
-│   │   ├── switch.tsx           Toggle switch
-│   │   ├── command.tsx          Command palette (cmdk)
-│   │   ├── field.tsx            Form field with label and error
-│   │   ├── table.tsx            Data table
-│   │   ├── scroll-area.tsx      Scrollable container
-│   │   ├── separator.tsx        Visual divider
-│   │   ├── skeleton.tsx         Loading placeholder
-│   │   ├── chart.tsx            Recharts wrapper
-│   │   └── ...
-│   └── ui/                   Additional Base UI primitives (breadcrumb, sidebar, tabs-primitive)
-├── hooks/                   React hooks (use-mobile, use-right-panel, etc.)
-├── lib/
-│   ├── pi/                     Pi protocol helpers (chat-helpers, chat-protocol re-exports)
-│   ├── canvas-utils.ts         Right-panel canvas state (RightPanel type, panel IDs)
-│   ├── layout-constants.ts     Breakpoints, dimensions, CSS class constants
-│   ├── horizontal-resize.ts    Drag-to-resize logic
-│   ├── workspace-path-nav.ts   Workspace tree path utilities
-│   ├── springs.ts              Framer Motion spring configs
-│   ├── utils.ts                cn() and general utilities
-│   └── shape-context.tsx       Shape context provider
-└── styles/
-    └── globals.css             Tailwind v4 setup, theme variables, CSS imports
-```
+
+## Export map
+
+The `package.json` manifest defines explicit export subpaths for external consumers (primarily `apps/web`):
+
+| Export path | Internal file | Primary contents |
+| --- | --- | --- |
+| `./globals.css` | `./src/styles/globals.css` | Root OKLCH styles, Tailwind layers, font definitions |
+| `./components/fleet-pi/*` | `./src/components/fleet-pi/*` | Shell layout, chat wrapper, panels, primitives, settings |
+| `./components/agent-elements/*` | `./src/components/agent-elements/*` | Message turns, input composer, markdown, tool cards |
+| `./components/openui/*` | `./src/components/openui/*` | OpenUI renderer, component registry, utilities |
+| `./components/*` | `./src/components/*` | Base primitives (Button, Dialog, TabsSubtle, etc.) |
+| `./lib/layout-constants` | `./src/lib/layout-constants.ts` | `CHAT_PANEL_BREAKPOINT_PX`, offsets, and view ratios |
+| `./lib/canvas-utils` | `./src/lib/canvas-utils.ts` | Canvas sizing, theme preferences, and panel types |
+| `./lib/horizontal-resize` | `./src/lib/horizontal-resize.ts` | Pointer event handler for resizable side panels |
+| `./lib/workspace-path-nav` | `./src/lib/workspace-path-nav.ts` | Path normalizers and panel tab routing |
+| `./lib/springs` | `./src/lib/springs.ts` | Standardized enter/exit motion tokens |
+| `./lib/utils` | `./src/lib/utils.ts` | `cn()` utility function |
+| `./lib/pi/chat-helpers` | `./src/lib/pi/chat-helpers.ts` | Helper types for models and active sessions |
+| `./hooks/*` | `./src/hooks/*` | Viewport and interaction hooks |
 
 ## Key abstractions
 
-### Agent-elements
+| Abstraction | Layer | Description |
+| --- | --- | --- |
+| `ChatWorkspaceLayout` | `fleet-pi/layout` | Root application grid managing floating header, chat column, and right panel |
+| `AgentChat` | `agent-elements` | Domain-agnostic chat conversation container and message stream manager |
+| `FleetPiAgentChat` | `fleet-pi/chat` | Fleet Pi chat wrapper configuring tool renderers and input slots |
+| `GenerativeTextRenderer` | `openui` | Text renderer detecting and rendering inline OpenUI generative blocks |
+| `SettingsDialog` | `fleet-pi/pi` | Sidebar-13 styled settings dialog with tabbed configuration panes |
+| `ResizableCanvas` | `fleet-pi/pi` | Desktop panel supporting horizontal drag-resizing with width clamping |
+| `RightPanelProvider` | `fleet-pi/layout` | Composite React Context managing panel tabs, workspace tree, and settings |
+| `ItemRow` | `fleet-pi/primitives` | Standardized row component for list items, settings rows, and controls |
 
-Generic, reusable agent chat components that are not Fleet Pi-specific. The `AgentChat` component at `agent-chat.tsx` is the root shell that composes `MessageList`, `InputBar`, suggestion pills, and slot overrides. `MessageList` renders a scrollable transcript with tool part rendering, streaming indicators, and copy toolbars. `InputBar` provides the composer with textarea, attachment support, and action slots. These components are designed to be usable by any agent chat surface, not just Fleet Pi.
+## Layer model
 
-### Fleet Pi components
+`hax-design` follows a four-tier visual and functional layering architecture:
 
-Fleet Pi-specific layer that wraps agent-elements with Fleet Pi chrome. `FleetPiAgentChat` (`fleet-pi/chat/fleet-pi-agent-chat.tsx`) passes a custom InputBar slot (`FleetPiInputBar`), a custom ToolRenderer (`FleetPiToolRenderer`), and the generative text renderer. The InputBar adds mode selector (Agent/Plan/Harness), model picker, stop control, and Fleet Pi suggestion styling.
+```mermaid
+graph TD
+    AppsWeb[apps/web routes] --> FleetPi[Layer 3: fleet-pi Product Shell]
+    FleetPi --> AgentElements[Layer 2: agent-elements Chat UI]
+    FleetPi --> OpenUI[Layer 4: openui Generative UI]
+    AgentElements --> OpenUI
+    FleetPi --> Primitives[Layer 1: Base Primitives]
+    AgentElements --> Primitives
+    OpenUI --> Primitives
+    Primitives --> DesignTokens[globals.css / tokens.ts]
+    FleetPi --> Protocol[packages/pi-protocol Wire Types]
+```
 
-The layout layer provides `ChatWorkspaceLayout` (grid layout with header row and content + panel columns) and `ChatHeader` (account menu, sessions, new session, documentation link). The right-panel system uses `DiscreteTabs` launcher buttons backed by `RightPanelProvider` context, with panels for Pi Resources, Workspace tree, and Artifacts.
+1. **Layer 1: Base Primitives (`src/components/`).** Accessible headless UI primitives built with `@base-ui/react` and styled via shadcn conventions. Components include `Button`, `Dialog`, `Sidebar`, `TabsSubtle`, `Input`, `Select`, `Table`, and `Card`. They have no dependency on chat or agent concepts.
+2. **Layer 2: Reusable Agent Chat (`src/components/agent-elements/`).** A domain-agnostic agent chat interface. It implements transcript virtualization, auto-scrolling, tool call rendering, status indicators, markdown streaming, and composer mechanics.
+3. **Layer 3: Product Shell (`src/components/fleet-pi/`).** The Fleet Pi environment wrapper. It adds the floating pill header, the responsive 960px layout grid, right-panel tab registries (Resources, Workspace, Artifacts), the multi-section Settings dialog, and file navigation adapters.
+4. **Layer 4: Generative UI (`src/components/openui/`).** An embedded runtime UI engine powered by `@openuidev/react-lang`. It allows the agent to stream interactive React components inline within the chat stream.
 
-### Settings dialog
+## Token and CSS architecture
 
-`packages/hax-design/src/components/fleet-pi/pi/settings-dialog.tsx` implements the full Settings UI with a sidebar-13 shadcn layout. Sections include Appearance, Sandbox, Providers, LLM Models, Skills, and Pi Harness. Settings state is managed through the `RightPanelContext` provider. It composes sub-sections from `config-panel/sections/` (personalization, provider credentials, model defaults, resources, sandbox provider).
+The design system uses a strict hierarchical token model:
 
-### OpenUI (generative UI)
+### 1. Core semantic tokens (`src/styles/globals.css`)
+Defined in OKLCH using a chroma-zero neutral palette (true off-white in light mode, near-black in dark mode):
+- Surfaces: `--background`, `--foreground`, `--card`, `--popover`, `--sidebar`.
+- Status: `--success`, `--warning`, `--info`, `--destructive` (and matching `*-foreground` tokens).
+- Radii: Base `--radius: 0.625rem` (10px), generating `--radius-sm` through `--radius-4xl` and `--radius-pill` (9999px).
 
-The `openui/` directory implements the OpenUI Lang runtime for Fleet Pi. `openui-renderer.tsx` handles an agent response that may contain interleaved Markdown and fenced ````openui code blocks. It segments the content and renders each block through the `Renderer` component from `@openuidev/react-lang`, using the component library defined in `openui-library.tsx`. Component signatures are generated at `packages/pi-protocol/src/openui-signatures.ts`.
+### 2. Agent elements bridge (`src/components/agent-elements/agent-ui.css`)
+Defines the `--an-*` CSS variable namespace using hex codes for tool card backgrounds, borders, and user message bubbles. Scoped action blue (`#3b82f6` light, `#60a5fa` dark) is restricted strictly to chat actions (send button and input focus outlines).
 
-### Design tokens
+### 3. Semantic class tokens (`src/components/fleet-pi/styles/tokens.ts`)
+Composed Tailwind utility strings and Class Variance Authority (CVA) instances:
+- `CHROME_PILL_CLASS`: Shared base styling for header pills and panel launchers.
+- `CHROME_PILL_INACTIVE_CLASS` / `CHROME_PILL_ACTIVE_CLASS`: Implements Quiet Chrome rules.
+- `fleetPiRowSurface`: CVA defining concentric row borders, backgrounds, and hover lift.
+- `HIT_AREA_EXPAND_CLASS` / `HIT_AREA_EXPAND_DENSE_CLASS`: Expands small icon hitboxes to 40×40px.
 
-- **`globals.css`** -- Tailwind v4 setup with `@theme inline` block defining Inter Variable font tokens, radius scale, and CSS custom properties for light/dark color palettes.
-- **`styles/tokens.ts`** -- Fleet Pi-specific CSS class constants for chrome pills, discrete tabs, suggestion items, panel overlays, field controls, and hit-area expanders. Also `fleetPiSectionSurface` and `fleetPiRowSurface` CVA variants for configuration surfaces.
+### 4. Motion tokens (`src/lib/springs.ts`)
+Three standardized animation tiers pairing critically damped enter springs with fast exit tweens:
+- `fast`: enter 80ms (bounce 0), exit 60ms (micro-feedback, button toggles).
+- `moderate`: enter 160ms (bounce 0), exit 120ms (panel expansion, tab swaps).
+- `slow`: enter 240ms (bounce 0.12), exit 160ms (modal overlays, canvas docking).
 
-## Integration points
+All animations honor `prefers-reduced-motion: reduce`.
 
-- **`apps/web/src/routes/`** composes Fleet Pi components (e.g., `index.tsx` uses `FleetPiAgentChat`, `ChatWorkspaceLayout`, `ChatHeader`, `RightPanelLauncherFromContext`).
-- **`agent-elements/`** components are generic and could be extracted for use in other projects.
-- **`fleet-pi/primitives/DiscreteTabs`** is the main tab control for the right-panel launcher and Settings mobile nav.
-- **`fleet-pi/styles/tokens.ts`** is referenced by all Fleet Pi components for consistent chrome styling.
-- **RightPanelContext** (`layout/right-panel-context.tsx`) is consumed by `settings-dialog.tsx`, `workspace-panel.tsx`, and `resources-panel.tsx`.
+## Import and development rules
+
+- **Relative imports internally.** Inside `packages/hax-design`, all imports between modules must be relative (e.g. `import { Button } from "../../button"`). Never import from `@workspace/hax-design` inside itself.
+- **External package imports.** External consumers import through package exports, e.g. `import { ChatWorkspaceLayout } from "@workspace/hax-design/components/fleet-pi/layout/chat-workspace-layout"`.
+- **No app-local components.** `apps/web/src/components/` is prohibited. Any component needed by routes must be declared in `hax-design`.
+- **Wire types come from pi-protocol.** Chat wire types and Zod validation schemas belong in `packages/pi-protocol`. The legacy file `packages/hax-design/src/components/agent-elements/chat-types.ts` is a deprecated re-export.
+- **No inline styles for static properties.** Inline `style` props are permitted only for dynamic CSS variables (such as `--chat-chrome-top`) or real-time measured dimensions (such as resize widths).
+
+## Build and test scripts
+
+The package provides standard monorepo scripts invoked via `pnpm`:
+
+```bash
+# Typecheck TypeScript declarations
+pnpm --filter @workspace/hax-design typecheck
+
+# Lint source code
+pnpm --filter @workspace/hax-design lint
+
+# Format code with Prettier
+pnpm --filter @workspace/hax-design format
+
+# Run Vitest test suite
+pnpm --filter @workspace/hax-design test
+
+# Run Vitest with coverage report
+pnpm --filter @workspace/hax-design test:coverage
+
+# Regenerate OpenUI prompt signatures for pi-protocol
+pnpm --filter @workspace/hax-design generate:openui-signatures
+```
+
+In continuous integration, `pnpm generate:openui-signatures -- --check` verifies that `packages/pi-protocol/src/openui-signatures.ts` matches the component definitions in `openui-library.tsx`.
+
+## Key source files
+
+| File | Role |
+| --- | --- |
+| `packages/hax-design/package.json` | Package dependencies, metadata, and export definitions |
+| `packages/hax-design/src/styles/globals.css` | OKLCH root tokens, Tailwind layers, and typography utilities |
+| `packages/hax-design/src/lib/layout-constants.ts` | Layout dimensions, breakpoints, and header height constants |
+| `packages/hax-design/src/components/fleet-pi/styles/tokens.ts` | CVA surfaces and design tokens for the Fleet Pi shell |
+| `packages/hax-design/src/components/agent-elements/agent-chat.tsx` | Main conversation stream renderer and controller |
+| `packages/hax-design/src/components/fleet-pi/layout/chat-workspace-layout.tsx` | Top-level grid container for the web workspace |
+| `packages/hax-design/src/components/openui/openui-renderer.tsx` | Inline generative UI parser and component dispatcher |
 
 ## Entry points for modification
 
-| File | Purpose |
-|---|---|
-| `components/agent-elements/agent-chat.tsx` | Root chat shell -- modify message list / input bar orchestration |
-| `components/agent-elements/message-list.tsx` | Message rendering -- tool parts, streaming, scroll behavior |
-| `components/agent-elements/input-bar.tsx` | Composer -- text input, attachments, suggestions |
-| `components/fleet-pi/chat/fleet-pi-agent-chat.tsx` | Fleet Pi chat shell wrapping AgentChat |
-| `components/fleet-pi/chat/fleet-pi-input-bar.tsx` | Fleet Pi InputBar with mode/model/stop controls |
-| `components/fleet-pi/pi/settings-dialog.tsx` | Full Settings dialog with nav and sections |
-| `components/fleet-pi/pi/workspace-panel.tsx` | Workspace tree and file preview panel |
-| `components/fleet-pi/pi/right-panel-launcher.tsx` | Right panel launcher and mobile overlay |
-| `components/fleet-pi/layout/chat-header.tsx` | Header chrome (account menu, sessions) |
-| `components/fleet-pi/layout/chat-workspace-layout.tsx` | Shell grid layout |
-| `components/fleet-pi/primitives/discrete-tab.tsx` | Pill-shaped tab triggers |
-| `components/fleet-pi/primitives/chrome-pill.tsx` | Header pill buttons |
-| `components/openui/openui-renderer.tsx` | OpenUI Lang rendering pipeline |
-| `styles/globals.css` | Theme variables and Tailwind config |
-| `lib/pi/chat-helpers.ts` | Mode definitions, model option mapping, session label utilities |
+- **Adding shadcn primitives:** Run `pnpm dlx shadcn@latest add <name> -c packages/hax-design`. The primitive is installed in `packages/hax-design/src/components/`. Use relative imports inside the package.
+- **Adding new tool cards:** Add the tool view in `src/components/agent-elements/tools/`, register its metadata in `tool-registry.ts`, and update dispatch in `tool-renderer.tsx`. If it links to workspace files, wrap it in `fleet-pi-tool-renderer.tsx`.
+- **Adding Settings sections:** Add the section definition to `src/components/fleet-pi/pi/settings-sections.ts`, create the pane component under `src/components/fleet-pi/pi/config-panel/sections/`, and bind it in `settings-dialog-panes.tsx`.
+- **Extending OpenUI components:** Define new component schemas in `src/components/openui/openui-library.tsx` using `defineComponent()`, add them to `openUILibrary`, and run `pnpm generate:openui-signatures` to update the protocol package.
 
-## See also
+## Related links
 
-- [Package overview](packages)
-- [Primitives](primitives)
+- [Agent elements](packages--hax-design--agent-elements)
+- [Product shell](packages--hax-design--fleet-pi-shell)
+- [OpenUI renderer](packages--hax-design--openui)
 - [pi-protocol](packages--pi-protocol)
+- [Web frontend](apps--web--frontend)
 - [Architecture](overview--architecture)
-- [DESIGN.md](../../DESIGN.md) -- full design system specification
-- [Glossary](overview--glossary)
+- [OpenUI feature](features--openui)

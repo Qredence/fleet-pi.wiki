@@ -1,135 +1,162 @@
-# Pi-protocol package
+# pi-protocol
 
-`@workspace/pi-protocol` is the shared type-and-schema package at `packages/pi-protocol/`. It defines everything that crosses the network boundary between the browser chat client and the Fleet Pi server: message structures, stream event types, settings shapes, model selection, provider credentials, and their Zod validation schemas.
+Active contributors: Zachary Bensalem
+
+`@workspace/pi-protocol` is the browser-safe contract between the Fleet Pi server, the browser client, and the UI package. It contains chat wire types, runtime Zod schemas, provider identifiers, model-pattern matching, and the OpenUI prompt contract. It has no React dependency.
 
 ## Purpose
 
-Centralize all wire-format types so that the server, the browser chat client, and the UI components all agree on the shape of every request, response, and streamed event. The package has zero React dependencies, ensuring it can be imported by server-side code without pulling in client-only modules.
+The package exists so three consumers agree on one shape:
+
+- `apps/web/src/lib/pi/` produces and consumes chat events and settings.
+- `packages/hax-design` renders messages, tool parts, and settings forms.
+- The OpenAPI generator and tests validate the same schemas.
+
+If a field appears on the wire, it is defined here first.
 
 ## Directory layout
 
+```text
+packages/pi-protocol/
+├── package.json
+└── src/
+    ├── index.ts
+    ├── chat-protocol.ts          # ChatRequest, modes, plan, settings, ChatStreamEvent
+    ├── chat-protocol.zod.ts      # runtime schemas
+    ├── chat-types.ts             # ChatMessage, ChatMessagePart, ChatToolPart
+    ├── provider-catalog.ts       # provider ids, prefixes, catalog
+    ├── model-patterns.ts         # glob and thinking-level matching
+    ├── openui-prompt.ts          # buildOpenUIPrompt
+    ├── openui-signatures.ts      # generated component signatures
+    ├── hosted-resources.ts       # hosted resource types
+    ├── schemas/
+    │   ├── catalog.ts
+    │   ├── chat.ts
+    │   ├── misc.ts
+    │   ├── settings.ts
+    │   ├── shared.ts
+    │   └── z.ts
+    └── __tests__/
 ```
-packages/pi-protocol/src/
-├── index.ts                  Barrel -- re-exports all public types
-├── chat-types.ts             Core primitive types
-├── chat-protocol.ts          Full API request/response/event types
-├── chat-protocol.zod.ts      Zod schemas for every protocol type
-├── model-patterns.ts         Model matching and glob pattern logic
-├── provider-catalog.ts       Provider credential definitions (16 providers)
-├── openui-prompt.ts          OpenUI Lang prompt builder (buildOpenUIPrompt)
-├── openui-signatures.ts      Generated OpenUI component signatures
-└── __tests__/
-    ├── model-patterns.test.ts
-    └── openui-prompt.test.ts
-```
+
+## Export map
+
+| Export | File | Contents |
+| --- | --- | --- |
+| `.` | `src/index.ts` | Re-exports chat types, chat protocol, model patterns, provider catalog, and the OpenUI prompt |
+| `./chat-types` | `src/chat-types.ts` | `ChatMessage`, `ChatMessagePart`, `ChatToolPart`, tool card payloads |
+| `./chat-protocol` | `src/chat-protocol.ts` | `ChatMode`, `ChatRequest`, `ChatPlanState`, `ChatPiSettings`, `ChatStreamEvent`, `ChatWorkspaceStatus` |
+| `./chat-protocol.zod` | `src/chat-protocol.zod.ts` | Zod schemas for requests, settings, providers, and stream frames |
+| `./model-patterns` | `src/model-patterns.ts` | `isModelPatternEnabled`, `modelMatchesPattern`, `stripThinkingLevel` |
+| `./provider-catalog` | `src/provider-catalog.ts` | Provider entries, infrastructure ids, OCC and custom-provider helpers |
+| `./openui-prompt` | `src/openui-prompt.ts` | `buildOpenUIPrompt` and `OpenUIPromptMode` |
+| `./hosted-resources` | `src/hosted-resources.ts` | Types for hosted extension and resource configuration |
 
 ## Key abstractions
 
-### Core message types (chat-types.ts)
+| Type or function | File | Description |
+| --- | --- | --- |
+| `ChatMode` | `chat-protocol.ts` | `agent`, `plan`, or `harness` |
+| `ChatRequest` | `chat-protocol.ts` | Turn body: message, session identifiers, model, mode, plan action, queue behavior |
+| `ChatStreamEvent` | `chat-protocol.ts` | Discriminated union of NDJSON frames |
+| `ChatMessage` / `ChatToolPart` | `chat-types.ts` | Persisted message and normalized tool part |
+| `ChatPiSettings` | `chat-protocol.ts` | Pi settings exposed through the API |
+| `ChatWorkspaceStatus` | `chat-protocol.ts` | Whether file/shell tools are available and why not |
+| `PI_PROVIDER_CATALOG` | `provider-catalog.ts` | Credential surface shown in Settings |
+| `PI_CUSTOM_PROVIDER_APIS` | `provider-catalog.ts` | Supported custom provider API families |
+| `CUSTOM_PROVIDER_ID_PREFIX` | `provider-catalog.ts` | `custom+` prefix for user-added providers |
+| `OCC_INSTANCE_ID_PREFIX` | `provider-catalog.ts` | `openai-chat-completions+` prefix for named instances |
+| `isModelPatternEnabled` | `model-patterns.ts` | Enabled-model policy; `undefined` allows all, `[]` denies all |
+| `buildOpenUIPrompt` | `openui-prompt.ts` | Mode-specific OpenUI instructions appended to the agent context |
 
-The foundational types that all other protocol types build upon:
+## Protocol shape
 
-- **`ChatMessage`** -- An individual message in a conversation, with `id`, `role` (user or assistant), `parts` (array of text, error, or tool parts), and optional `createdAt` timestamp and `experimental_attachments`.
-- **`ChatMessagePart`** -- A union type of `ChatTextPart` (plain text), `ChatErrorPart` (error title + message), and `ChatToolPart` (generic tool execution with type discriminator, input, output, result).
-- **`ChatToolPart`** -- A flexible tool part with a `type` discriminator string (e.g., `"tool-Read"`, `"tool-Write"`, `"tool-Bash"`), `toolCallId`, `state`, `input`, `output`, and `result`. Uses a passthrough index signature to accommodate tool-specific fields.
+```mermaid
+classDiagram
+    class ChatRequest {
+      message
+      sessionFile
+      sessionId
+      model
+      mode
+      planAction
+      streamingBehavior
+    }
+    class ChatStreamEvent {
+      type
+      +start
+      +delta
+      +thinking
+      +tool
+      +plan
+      +state
+      +queue
+      +compaction
+      +retry
+      +done
+      +error
+    }
+    class ChatMessage {
+      id
+      role
+      parts
+    }
+    class ChatToolPart {
+      type
+      toolCallId
+      state
+      input
+      output
+    }
+    ChatStreamEvent --> ChatMessage : done
+    ChatStreamEvent --> ChatToolPart : tool
+```
 
-### Stream event protocol (chat-protocol.ts)
+`ChatStreamEvent` is the transport contract. `ChatMessage` is the persisted transcript contract. The server normalizes Pi events into the former and finalizes a `ChatMessage` for the `done` frame. See [Transcript and events](primitives--transcript-and-events).
 
-The NDJSON stream delivers `ChatStreamEvent` discriminated unions:
+## Provider identifiers
 
-| Event type | Payload |
-|---|---|
-| `start` | `id`, `runId`, `sessionFile`, `sessionId`, optional `sessionReset`/`diagnostics` |
-| `delta` | Incremental text, optional `messageId` |
-| `tool` | A `ChatToolPart` with optional `messageId` |
-| `plan` | Plan state snapshot (`mode`, `executing`, `completed`, `total`, `todos`) |
-| `state` | Lifecycle state event (`agent_start`, `turn_start`, `message_start`, etc.) |
-| `queue` | Steering and follow-up queue summaries |
-| `thinking` | Thinking text from reasoning models |
-| `compaction` | Session compaction lifecycle (start/end with reason, abort, retry status) |
-| `retry` | Retry lifecycle (start/end with attempt, delay, error) |
-| `done` | Final event with the complete `ChatMessage`, `sessionFile`, `sessionId` |
-| `error` | Error message, optional `runId` |
+`provider-catalog.ts` distinguishes three families:
 
-### Request and response types (chat-protocol.ts)
+- **Native providers** with plain ids such as `openai`, `anthropic`, `google`, `amazon-bedrock`, `openrouter`, and `ollama`.
+- **OpenAI Chat Completions.** The reserved default slot is `openai-chat-completions`; named instances use `openai-chat-completions+<slug>`. Its companion base-URL and model entries are infrastructure ids.
+- **Custom providers.** Any user-added endpoint gets `custom+<slug>` and one of `openai-completions`, `openai-responses`, `anthropic-messages`, or `google-genai`.
 
-- **`ChatRequest`** -- Client-to-server message payload: `message`, `model` (string key or `{provider, id, thinkingLevel}`), `mode` (agent/plan/harness), `planAction`, `streamingBehavior`, session metadata.
-- **`ChatSettingsResponse`** -- Returned by `GET /api/chat/settings`: effective settings, project-local overrides, diagnostics, and an `updateImpact` flag indicating whether a new session or resource reload is needed.
-- **`ChatModelsResponse`** -- Returned by `GET /api/chat/models`: array of `ChatModelInfo` objects with provider, model id, capabilities (reasoning, input modalities), context window, and availability status.
-- **`ChatResourcesResponse`** -- Returned by `GET /api/chat/resources`: arrays of resource info for packages, skills, prompts, extensions, themes, and agent files, plus diagnostics.
+`INFRA_PROVIDER_IDS` excludes sandbox and companion entries from the LLM credential UI. The catalog is intentionally a subset of Pi's full provider list.
 
-### Settings model (chat-protocol.ts)
+## Zod schemas and OpenAPI
 
-`ChatPiSettings` covers all Pi configuration: compaction, default model/provider/thinking level, skill commands, enabled models (string patterns), extensions, packages, prompts, retry, skills, themes, transport, and delivery modes (steering/follow-up). `ChatPiSettingsUpdate` mirrors this with partial fields.
+`chat-protocol.zod.ts` validates request bodies at the route boundary. The same schemas feed `apps/web/scripts/generate-openapi.ts`, which writes `apps/web/openapi.json`; `pnpm generate:docs` turns that into `docs/api.md`.
 
-### Zod schemas (chat-protocol.zod.ts)
-
-Every protocol type has a corresponding Zod schema. Generated OpenAPI metadata (via `@asteasolutions/zod-to-openapi`) annotates each schema with descriptions. Key schemas include:
-
-- `ChatRequestSchema` -- validates the POST body to `/api/chat`
-- `ChatStreamEventSchema` -- union of all 14 event schemas
-- `ChatModelSelectionSchema` -- union of string key or `{provider, id, thinkingLevel}` object
-- `ChatPiSettingsSchema` -- full settings object with compaction, retry, packages
-- `ChatMessagePartSchema` -- union of text, error, and tool parts
-- `WorkspaceTreeNodeSchema` -- recursive lazy schema for file-tree nodes
-
-### Model patterns (model-patterns.ts)
-
-Glob-based model inclusion logic. `isModelPatternEnabled` checks whether a model (identified by id, modelId, name, key, or `provider/modelId` combination) matches a list of patterns. Supports `*` and `?` glob characters and thinking-level stripping (e.g., `gemini-3.5:high` matches `gemini-3.5` without the suffix).
-
-### Provider catalog (provider-catalog.ts)
-
-Defines 16 known provider credential entries including `google` (Gemini), `openai`, `openai-chat-completions`, `anthropic`, `amazon-bedrock`, `google-vertex`, `mistral`, `groq`, `openrouter`, `ollama`, `daytona`, `github-copilot` (OAuth), and `vercel-ai-gateway`. Each entry has an `id`, `name`, `envVarName`, and optional `authType`. The module also exports:
-
-- `INFRA_PROVIDER_IDS` -- providers like `daytona` and OCC companions that are not LLM providers.
-- `LLM_PROVIDER_ENV_SCRUB_IDS` -- provider IDs whose env vars are scrubbed on Vercel deployments.
-- `CREDENTIAL_UI_PROVIDERS` -- providers shown in the Settings UI credential form.
-- `PROVIDER_ENV_SCRUB_VAR_NAMES` -- full list of env var names scrubbed on Vercel.
-
-### OpenUI prompt (openui-prompt.ts, openui-signatures.ts)
-
-`buildOpenUIPrompt(mode)` assembles a complete OpenUI Lang prompt with preamble, base rules, mode-specific rules (plan vs agent), examples, and component signatures. The signatures in `openui-signatures.ts` are auto-generated and should be regenerated with `pnpm generate:openui-signatures` when components change.
+The rule is: change the TypeScript type and the Zod schema together, then update the OpenAPI generator if a route surface changed. Tests in `packages/pi-protocol/src/__tests__/` cover catalog shape, custom-provider ids, model patterns, OCC instances, OpenUI prompt construction, and workspace file schemas.
 
 ## Integration points
 
-- **Chat API route** (`apps/web/src/routes/api/chat.ts`) imports types for request parsing and response serialization.
-- **Chat client** (`apps/web/src/lib/pi/chat-client.ts`) consumes NDJSON events typed as `ChatStreamEvent`.
-- **Browser chat UI** (hax-design) imports `ChatMessage`, `ChatToolPart`, `ChatModelInfo`, `ChatPiSettings` for rendering.
-- **Settings dialog** uses `ChatSettingsResponse`, `ChatProviderInfo`, `ChatPiSettingsUpdate` for state management.
-- **Server lib** (`apps/web/src/lib/pi/`) uses protocol types for session factory, settings bridge, model catalog, and provider management.
-
-## Export map (from package.json)
-
-```json
-{
-  ".": "./src/index.ts",
-  "./chat-types": "./src/chat-types.ts",
-  "./chat-protocol": "./src/chat-protocol.ts",
-  "./chat-protocol.zod": "./src/chat-protocol.zod.ts",
-  "./model-patterns": "./src/model-patterns.ts",
-  "./provider-catalog": "./src/provider-catalog.ts",
-  "./openui-prompt": "./src/openui-prompt.ts"
-}
-```
+- `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` parses `ChatRequestSchema`.
+- `apps/web/src/lib/pi/server-chat-stream.ts` emits `ChatStreamEvent` values.
+- `packages/hax-design/src/components/agent-elements/chat-types.ts` is a deprecated re-export of this package. New code should import `@workspace/pi-protocol` directly.
+- `apps/web/src/lib/pi/mode-context-prompts.ts` calls `buildOpenUIPrompt` for plan execution and harness context.
 
 ## Entry points for modification
 
+To add a stream event, update the union in `chat-protocol.ts`, add a Zod variant in `chat-protocol.zod.ts`, handle it in `apps/web/src/lib/pi/server-chat-stream.ts`, and add a reducer branch in `apps/web/src/lib/pi/chat-stream-state.ts`. To add a provider, update `provider-catalog.ts`, the runtime registration, and the Settings metadata. To change OpenUI syntax, update `openui-prompt.ts` and regenerate signatures with `pnpm generate:openui-signatures`.
+
+## Key source files
+
 | File | Purpose |
-|---|---|
-| `src/chat-types.ts` | Core `ChatMessage`, `ChatToolPart`, `ChatMessagePart` types |
-| `src/chat-protocol.ts` | All API request/response/event types |
-| `src/chat-protocol.zod.ts` | Zod schemas (add new schemas when adding types) |
-| `src/model-patterns.ts` | Model matching logic (glob patterns, thinking level stripping) |
-| `src/provider-catalog.ts` | Provider definitions (add new LLM providers here) |
-| `src/openui-prompt.ts` | OpenUI prompt builder (mode-specific rules, examples) |
-| `src/openui-signatures.ts` | (Generated) component signatures for OpenUI Lang |
-| `src/__tests__/model-patterns.test.ts` | Tests for pattern matching |
-| `src/__tests__/openui-prompt.test.ts` | Tests for prompt assembly |
+| --- | --- |
+| `packages/pi-protocol/src/chat-protocol.ts` | Chat request, plan, settings, and stream types |
+| `packages/pi-protocol/src/chat-protocol.zod.ts` | Runtime validation |
+| `packages/pi-protocol/src/chat-types.ts` | Message and tool-part types |
+| `packages/pi-protocol/src/provider-catalog.ts` | Provider ids and custom-provider helpers |
+| `packages/pi-protocol/src/model-patterns.ts` | Model enablement matching |
+| `packages/pi-protocol/src/openui-prompt.ts` | OpenUI prompt builder |
+| `packages/pi-protocol/src/openui-signatures.ts` | Generated component signatures |
 
-## See also
+## Related pages
 
-- [Package overview](packages)
-- [Primitives](primitives)
-- [hax-design](packages--hax-design)
-- [Architecture](overview--architecture)
-- [Glossary](overview--glossary)
+- [hax-design](hax-design/index.md)
+- [Chat API](apps--web--chat-api)
+- [Provider and model catalog](systems--provider-model-catalog)
+- [Transcript and events](primitives--transcript-and-events)
+- [Provider and model](primitives--provider-and-model)

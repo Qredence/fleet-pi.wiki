@@ -1,147 +1,215 @@
 # Chat API
 
-All chat API endpoints live under `apps/web/src/routes/api/chat/`. The main route is the NDJSON streaming endpoint at `POST /api/chat`. Supporting routes provide models, settings, providers, sessions, and session lifecycle management.
+Active contributors: Zachary Bensalem
+
+The Chat API provides the core HTTP and streaming endpoints for Fleet Pi, centered on `POST /api/chat`. It enables real-time interaction with the Pi agent using newline-delimited JSON (NDJSON) streaming. The endpoint coordinates request authentication, session ownership validation, PII scrubbing, turn queuing, and execution routing between the hosted Cloudflare Durable Object and the local Pi runtime.
 
 ## Purpose
 
-The chat API layer translates HTTP requests into Pi session interactions. It handles authentication, session resolution, streaming responses, and hot-reload of settings and provider credentials.
+The Chat API abstracts conversational turn execution for web and programmatic clients. It streams incremental text tokens, thinking output, tool invocations, plan execution states, and terminal canonical messages, while offering supporting endpoints for session persistence, runtime abortion, interactive question responses, and model configuration.
 
-## Directory layout
+## Directory and Layout
 
-```
-apps/web/src/routes/api/chat/
-├── chat.ts           Main NDJSON streaming endpoint (POST)
-├── models.ts         Model catalog (GET)
-├── settings.ts       Project settings (GET, PATCH)
-├── providers.ts      Provider credential status (GET, POST)
-├── resources.ts      Pi resource listing (GET)
-├── commands.ts       Slash command listing (GET)
-├── session.ts        Session hydrate and delete (GET, DELETE)
-├── sessions.ts       List all sessions (GET)
-├── new.ts            Create new session (POST)
-├── resume.ts         Resume existing session (POST)
-├── abort.ts          Abort streaming session (POST)
-├── question.ts       Answer Pi questionnaire/plan decision (POST)
-├── run.ts            Run detail by ID (GET)
-├── runs.ts           Run list for a session (GET)
-├── provenance.ts     File provenance across sessions (GET)
-└── account.ts        Erase user's Pi mirror data (DELETE)
-```
+The Chat API routes and underlying handlers are distributed across:
 
-## Key abstractions
-
-| Abstraction | File | Role |
-|---|---|---|
-| Main chat route | `routes/api/chat.ts` | Auth, parse request, stream Pi turn via `handleChatTurn` |
-| Model catalog | `routes/api/chat/models.ts` | Returns available and enabled models from Pi's model registry |
-| Settings bridge | `routes/api/chat/settings.ts` | Read/write project Pi settings to `.pi/settings.json` |
-| Providers | `routes/api/chat/providers.ts` | Provider credential status and BYOK API key management |
-| Resources | `routes/api/chat/resources.ts` | Lists loaded skills, prompts, extensions, themes |
-| Commands | `routes/api/chat/commands.ts` | Lists built-in and skill/prompt slash commands |
-| Session lifecycle | `routes/api/chat/{session,sessions,new,resume}.ts` | Create, list, hydrate, and delete sessions |
-| Abort | `routes/api/chat/abort.ts` | Abort an actively streaming session |
-| Question | `routes/api/chat/question.ts` | Answer Pi's questionnaire or plan decision tool |
-| Run provenance | `routes/api/chat/{run,runs,provenance}.ts` | Query run details and file provenance |
-| Account | `routes/api/chat/account.ts` | Erase user's mirrored Pi data from Neon |
-
-## How it works
-
-### NDJSON streaming protocol
-
-The main chat endpoint (`POST /api/chat`) accepts a JSON body with a `message`, optional `sessionFile`/`sessionId`, `mode`, `model`, and `streamingBehavior`. It returns a newline-delimited JSON (NDJSON) stream:
-
-```
-Content-Type: application/x-ndjson; charset=utf-8
-Cache-Control: no-cache
+```text
+apps/web/
+├── src/routes/api/
+│   ├── chat.ts               # POST /api/chat (entry route)
+│   └── chat/                 # Sub-resource route definitions
+│       ├── abort.ts          # POST /api/chat/abort
+│       ├── account.ts        # DELETE /api/chat/account
+│       ├── commands.ts       # GET /api/chat/commands
+│       ├── fork.ts           # POST /api/chat/fork
+│       ├── models.ts         # GET /api/chat/models
+│       ├── models.discover.ts# POST /api/chat/models/discover
+│       ├── new.ts            # POST /api/chat/new
+│       ├── provenance.ts     # GET /api/chat/provenance
+│       ├── providers.ts      # GET, POST, DELETE /api/chat/providers
+│       ├── question.ts       # POST /api/chat/question
+│       ├── resources.ts      # GET /api/chat/resources
+│       ├── resume.ts         # POST /api/chat/resume
+│       ├── run.ts            # GET /api/chat/run
+│       ├── runs.ts           # GET /api/chat/runs
+│       ├── session.ts        # GET, DELETE /api/chat/session
+│       ├── sessions.ts       # GET /api/chat/sessions
+│       └── settings.ts       # GET, PATCH /api/chat/settings
+└── src/lib/pi/
+    ├── chat-runtime/
+    │   ├── handlers/         # Reusable HTTP handlers
+    │   │   ├── post-chat.ts  # POST /api/chat handler logic
+    │   │   ├── abort.ts      # Abort turn handler
+    │   │   ├── question.ts   # Interactive question handler
+    │   │   ├── session.ts    # Single session get/delete
+    │   │   └── sessions.ts   # List sessions handler
+    │   └── router.ts         # Standalone router for legacy Neon Functions
+    ├── handle-chat-turn.ts   # Local JSONL turn orchestrator
+    ├── server-chat-stream.ts # Pi event translation to ChatStreamEvent
+    └── durable/
+        └── hosted-agent-turn.ts # Worker-to-Durable Object dispatcher
 ```
 
-Each line is a `ChatStreamEvent` with a `type` field:
+## `POST /api/chat` Request Contract
 
-| Event type | When emitted | Payload |
-|---|---|---|
-| `start` | Turn begins | `id`, `runId`, `sessionFile`, `sessionId`, optional `diagnostics`, `sessionReset` |
-| `delta` | Assistant text token | `text` |
-| `thinking` | Thinking token | `text` |
-| `tool` | Tool execution | `part` (tool call/result part) |
-| `plan` | Plan state change | `mode`, `executing`, `completed`, `total`, `message`, `state` |
-| `queue` | Follow-up queued | `steering`, `followUp` arrays |
-| `compaction` | Context compaction | `phase`, `reason`, optional `aborted`, `willRetry`, `errorMessage` |
-| `retry` | Auto-retry | `phase`, `attempt`, `maxAttempts`, optional `finalError` |
-| `state` | Agent lifecycle event | `state.name` |
-| `error` | Error occurred | `message`, optional `runId` |
-| `done` | Turn complete | `runId`, `message`, `sessionFile`, `sessionId`, `sessionReset` |
+Chat turns are initiated by sending a JSON payload to `POST /api/chat`. The payload is validated at runtime against `ChatRequestSchema` from `@workspace/pi-protocol/chat-protocol.zod`:
 
-The stream ends when the Pi turn completes or an unrecoverable error occurs.
+```typescript
+export type ChatRequest = {
+  message?: string                     // User prompt text (required for new turn)
+  sessionId?: string                  // Target session ID (durable:* or local UUID)
+  sessionFile?: string                // Optional local session file path
+  model?: ChatModelSelection          // Model override (provider + model id)
+  mode?: "agent" | "plan" | "harness" // Agent operating mode
+  planAction?: "execute" | "refine"   // Action to take on active plan
+  streamingBehavior?: "steer" | "followUp" // Queue mode if turn is active
+  userId?: string                     // Injected by server; stripped if sent by client
+  userEmail?: string                  // Injected by server; stripped if sent by client
+}
+```
 
-### Auth middleware
+### Security & Sanitization
 
-Routes use the `withAuthenticatedChatRequest` wrapper from `apps/web/src/lib/auth/chat-api-auth.ts`. On Vercel (`VERCEL=1`), this requires a valid Better Auth session; in local development, anonymous access is allowed for non-mutating endpoints. Session ownership is verified against the Neon Postgres mirror via `enforceChatSessionOwnership`.
+1. **Identity Sanitization**: Any client-supplied `userId` or `userEmail` in the JSON body is unconditionally deleted. The authenticated identity resolved by `withAuthenticatedChatRequest` (`apps/web/src/lib/auth/chat-api-auth.ts`) is assigned to the body.
+2. **PII Sanitization**: Prompt strings pass through `sanitizePii` (`apps/web/src/lib/pii/sanitizer.ts`), masking sensitive email addresses and phone numbers before dispatching to model providers or logging.
+3. **Ownership Verification**: `enforceChatSessionOwnership` confirms that the requesting user owns the session referenced by `sessionId` or `sessionFile`. If ownership fails, the request immediately terminates with `403 Forbidden` or `404 Not Found`.
 
-### Session resolution
+## NDJSON Event Framing
 
-Each chat request can include a `sessionFile` (path to a JSONL session file) or `sessionId`. The server resolves the session through this flow:
+Responses are streamed using `Content-Type: application/x-ndjson; charset=utf-8` with `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`. Every line is a JSON-encoded `ChatStreamEvent` followed by a newline:
 
-1. **Reuse existing runtime** -- If an in-memory `AgentSessionRuntime` is already active for the given session, it is reused (model selection and plan mode are applied).
-2. **Open existing session file** -- If the session file exists on disk, it is opened via `SessionManager.open()`.
-3. **Create fresh session** -- If no session identifier is provided or the file does not exist, a new session is created.
+| Event `type` | Primary Payload Fields | Description |
+| --- | --- | --- |
+| `start` | `id`, `runId`, `sessionId`, `sessionFile`, `workspace`, `diagnostics` | Emitted when turn processing begins. Declares session identifiers, tool availability status, and initial diagnostic notices. |
+| `delta` | `text`, `messageId` | Incremental assistant text chunk streamed from the model. |
+| `thinking` | `text`, `messageId` | Cumulative reasoning/thinking text chunk emitted when using reasoning models. |
+| `tool` | `part: ChatToolPart` | Emitted on tool lifecycle transitions: execution start, progress updates, and completion with output. |
+| `plan` | `mode`, `executing`, `completed`, `total`, `state` | Updates on plan generation or step execution progress in Plan mode. |
+| `state` | `state: { name: string }` | Lifecycle signals from the underlying engine (`agent_start`, `turn_start`, `agent_settled`). |
+| `queue` | `steering: string[]`, `followUp: string[]` | Reflects queued prompts waiting to interrupt (`steer`) or append after (`followUp`) the active turn. |
+| `compaction` | `phase: "start" \| "end"`, `reason`, `willRetry` | Signals automated transcript context compaction to prevent window overflow. |
+| `retry` | `phase: "start" \| "end"`, `attempt`, `delayMs`, `errorMessage` | Signals transient API failure and automatic exponential backoff retry. |
+| `done` | `runId`, `message: ChatMessage`, `stopReason` | Terminal success event carrying the fully assembled, canonical `ChatMessage`. `stopReason` reflects `"aborted"` or `"error"` if interrupted. |
+| `error` | `message: string`, `runId` | Terminal failure event emitted when an unrecoverable exception occurs. |
 
-The session file path is scoped to a user-specific subdirectory on Vercel (via `resolveVercelUserSessionDir`) or the `.fleet/sessions/` directory in local development.
+## Sequence Diagram: Chat Turn Execution
 
-### Queue and steering
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client as Web Browser
+    participant API as /api/chat (postChatHandler)
+    participant Auth as chat-api-auth
+    participant Durable as UserPiDurable (DO)
+    participant Local as handleChatTurn
+    participant Engine as Pi Coding Agent
 
-When the client includes a `streamingBehavior` of `"steer"` or `"followUp"` and the target session is already streaming, the server queues the prompt on the active session instead of starting a new turn. The response is a short NDJSON stream with a `queue` event indicating the queue state.
+    Client->>API: POST /api/chat { message, sessionId, mode }
+    API->>Auth: withAuthenticatedChatRequest(request)
+    Auth-->>API: Validated authSession (userId)
+    API->>API: Sanitize PII & enforce ownership
 
-### Provider credential management
+    alt Hosted Cloudflare & Durable Session
+        API->>Durable: streamHostedAgentTurn(stub.fetch /agent)
+        Durable->>Engine: Run turn in DO
+        Engine-->>Durable: Pi events (text, tool, thinking)
+        Durable-->>Client: Stream NDJSON frames (start, delta, tool, done)
+    else Local JSONL or Legacy Session
+        API->>Local: handleChatTurn()
+        Local->>Engine: currentSession.prompt()
+        Engine-->>Local: Pi events
+        Local->>Local: Translate via server-chat-stream
+        Local-->>Client: Stream NDJSON frames (start, delta, tool, done)
+    end
+```
 
-The `POST /api/chat/providers` endpoint stores API keys either as environment variables (local dev, via `updateEnvVars`) or in Neon Postgres `pi_user_providers` (Vercel, via `storeUserProviderApiKey`). After saving, it hot-reloads active runtimes so new credentials take effect without restarting the server.
+## Turn Queuing and Abortion
 
-### Settings persistence
+### Follow-Up & Steering Queues
 
-Settings updates (`PATCH /api/chat/settings`) write to `.pi/settings.json` and trigger `hotReloadActiveRuntimes` so all in-memory Pi sessions pick up the change. Resource-setting changes (packages, extensions, skills, prompts, themes) trigger a resource loader reload.
+Clients can dispatch prompts while a turn is already executing by including `streamingBehavior: "steer" | "followUp"`.
+- `"steer"` inserts the message immediately into the agent's attention to redirect ongoing work.
+- `"followUp"` appends the message to execute as a subsequent turn once the current turn settles.
+- In `postChatHandler`, if `streamingBehavior` is present, `queuePromptOnActiveSession` queues the prompt and returns a lightweight NDJSON response containing a single `queue` event frame without creating a secondary streaming turn.
 
-## Integration points
+### Aborting Active Turns
 
-- **`@workspace/pi-protocol`** -- All request/response types and Zod schemas are defined in `packages/pi-protocol`.
-- **`@earendil-works/pi-coding-agent`** -- Pi's `AgentSessionRuntime`, `SessionManager`, and resource loader.
-- **`apps/web/src/lib/pi/handle-chat-turn.ts`** -- The async generator that orchestrates a single chat turn (see [Pi integration](apps--web--pi-integration)).
-- **Neon Postgres** (optional) -- Session mirroring, ownership verification, and provider credential storage.
-- **Better Auth** -- Session-based authentication for Vercel deployments.
+`POST /api/chat/abort` allows users to stop generation immediately:
+- **Hosted Runtime**: `abortHostedAgentTurn` (`apps/web/src/lib/pi/durable/hosted-agent-turn.ts`) posts `/agent/abort` to the user's `UserPiDurable` object. The DO aborts its internal `AbortController` and releases the turn lock.
+- **Local Runtime**: `abortActiveSession` (`apps/web/src/lib/pi/server-runtime.ts`) locates the in-memory runtime and calls `session.abortBash()`, `session.abortRetry()`, `session.abortCompaction()`, and `session.abort()`.
 
-## Entry points for modification
+## Interactive Question Endpoint
 
-| Task | File(s) |
-|---|---|
-| Add a new chat event type | Edit `@workspace/pi-protocol` types, then `server-chat-stream.ts` |
-| Modify auth logic | `apps/web/src/lib/auth/chat-api-auth.ts` |
-| Add a new API route | Create file in `routes/api/chat/` |
-| Change settings persistence | `apps/web/src/lib/pi/runtime/settings-bridge.ts` |
-| Change provider management | `apps/web/src/lib/pi/runtime/provider-catalog.ts` and `routes/api/chat/providers.ts` |
-| Modify session resolution | `apps/web/src/lib/pi/server-sessions.ts` |
+When the agent uses the `questionnaire` tool or reaches a plan decision point, user feedback is submitted via `POST /api/chat/question`.
 
-## Key source files
+The request body conforms to `ChatQuestionAnswerRequestSchema`:
+
+```typescript
+export type ChatQuestionAnswerRequest = {
+  sessionId?: string
+  sessionFile?: string
+  toolCallId?: string
+  answer: {
+    kind: "single" | "multi" | "text" | "skip"
+    questionId?: string
+    selectedIds?: Array<string>
+    text?: string
+  }
+}
+```
+
+The handler `questionChatHandler` (`apps/web/src/lib/pi/chat-runtime/handlers/question.ts`) validates session ownership and resolves the waiting promise:
+- For plan mode decisions (Execute, Refine, Stay), it invokes `answerPlanDecision`.
+- For interactive questionnaire tool calls, it invokes `resolveQuestionnaireAnswer`.
+
+## Supporting APIs
+
+| Group | Route | Methods | Functionality |
+| --- | --- | --- | --- |
+| **Sessions** | `/api/chat/sessions` | `GET` | Lists recent chat sessions with summary metadata and message counts. |
+| | `/api/chat/session` | `GET`, `DELETE` | Retrieves transcript history for a session or marks it as deleted via tombstone. |
+| | `/api/chat/new` | `POST` | Explicitly creates a blank session and returns initialized metadata. |
+| | `/api/chat/resume` | `POST` | Hydrates transcript history and plan state for an existing session. |
+| | `/api/chat/fork` | `POST` | Duplicates conversation history into a new branch (DO fork or JSONL fork). |
+| **Models** | `/api/chat/models` | `GET` | Returns list of configured and available models across all active providers. |
+| | `/api/chat/models/discover`| `POST` | Triggers live remote model discovery against a specific provider API. |
+| **Providers**| `/api/chat/providers` | `GET`, `POST`, `DELETE`| Manages BYOK provider credentials, custom endpoints, and base URLs. |
+| **Settings** | `/api/chat/settings` | `GET`, `PATCH` | Reads and updates user-specific and project-level Pi settings. |
+| **Commands** | `/api/chat/commands` | `GET` | Returns slash commands combining local UI builtins and discovered skill commands. |
+| **Resources**| `/api/chat/resources`| `GET` | Returns available skills, prompts, extensions, and themes. |
+| **Provenance**| `/api/chat/provenance`| `GET` | Exposes audit records of tool executions and file mutations for a run. |
+| **Account** | `/api/chat/account` | `DELETE` | Purges all session transcripts, BYOK keys, and Durable Object storage. |
+
+## Key Abstractions
+
+| Abstraction | Path | Purpose |
+| --- | --- | --- |
+| `postChatHandler` | `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Entry point for `POST /api/chat`, validating input and dispatching turns. |
+| `handleChatTurn` | `apps/web/src/lib/pi/handle-chat-turn.ts` | Turn orchestrator yielding `ChatStreamEvent` frames for local/JSONL sessions. |
+| `streamHostedAgentTurn` | `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Connects Worker requests to the `UserPiDurable` Durable Object. |
+| `createNdjsonResponse` | `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Constructs standard streaming HTTP responses with correct headers. |
+| `answerChatQuestion` | `apps/web/src/lib/pi/server-runtime.ts` | Resolves interactive user answers to agent questionnaires and plan prompts. |
+
+## Key Source Files
 
 | File | Purpose |
-|---|---|
-| `apps/web/src/routes/api/chat.ts` | Main NDJSON streaming endpoint |
-| `apps/web/src/routes/api/chat/models.ts` | Model catalog GET |
-| `apps/web/src/routes/api/chat/settings.ts` | Settings GET/PATCH |
-| `apps/web/src/routes/api/chat/providers.ts` | Providers GET/POST |
-| `apps/web/src/routes/api/chat/resources.ts` | Pi resources GET |
-| `apps/web/src/routes/api/chat/commands.ts` | Slash commands GET |
-| `apps/web/src/routes/api/chat/session.ts` | Session GET/DELETE |
-| `apps/web/src/routes/api/chat/sessions.ts` | Session list GET |
-| `apps/web/src/routes/api/chat/new.ts` | New session POST |
-| `apps/web/src/routes/api/chat/resume.ts` | Resume session POST |
-| `apps/web/src/routes/api/chat/abort.ts` | Abort session POST |
-| `apps/web/src/routes/api/chat/question.ts` | Answer question POST |
-| `apps/web/src/routes/api/chat/run.ts` | Run detail GET |
-| `apps/web/src/routes/api/chat/runs.ts` | Run list GET |
-| `apps/web/src/routes/api/chat/provenance.ts` | File provenance GET |
-| `apps/web/src/routes/api/chat/account.ts` | Account data DELETE |
-| `apps/web/src/lib/auth/chat-api-auth.ts` | Auth middleware and session ownership |
+| --- | --- |
+| `apps/web/src/routes/api/chat.ts` | TanStack Start route definition for `POST /api/chat`. |
+| `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Core turn processing, security filtering, and streaming response generator. |
+| `apps/web/src/lib/pi/server-chat-stream.ts` | Translates raw Pi agent events into wire-format `ChatStreamEvent` frames. |
+| `packages/pi-protocol/src/chat-protocol.ts` | TypeScript type declarations for requests, responses, and stream frames. |
+| `packages/pi-protocol/src/chat-protocol.zod.ts` | Runtime validation schemas for wire payloads. |
 
-## See also
+## Entry Points for Modification
 
-- [Web application](apps--web) -- Overview of the web app
-- [Pi integration](apps--web--pi-integration) -- Server-side Pi runtime management
-- [Plan mode](apps--web--plan-mode) -- Plan mode API interactions
+- **Adding a New Stream Frame Type**: Declare the type in `packages/pi-protocol/src/chat-protocol.ts`, update `ChatStreamEventSchema` in `chat-protocol.zod.ts`, map the event in `apps/web/src/lib/pi/server-chat-stream.ts`, and handle the frame in the client reducer `apps/web/src/lib/pi/chat-stream-state.ts`.
+- **Modifying Turn Abort Logic**: Update `abortChatHandler` in `apps/web/src/lib/pi/chat-runtime/handlers/abort.ts` or the Durable Object handler `#abortAgentTurn` in `apps/web/src/lib/pi/durable/user-pi-durable.ts`.
+- **Adding Chat Sub-Resources**: Add a route file in `apps/web/src/routes/api/chat/` and a corresponding handler in `apps/web/src/lib/pi/chat-runtime/handlers/`.
+
+## Related Links
+
+- [Web app](apps--web)
+- [Pi integration](apps--web--pi-integration)
+- [Durable hosting](apps--web--durable-hosting)
+- [Frontend](apps--web--frontend)
+- [Chat runtime system](systems--chat-runtime)
+- [Wire protocol package](packages--pi-protocol)

@@ -1,0 +1,198 @@
+# Durable hosting
+
+Active contributors: Zachary Bensalem
+
+Fleet Pi runs in production on Cloudflare Workers (`workerd`) paired with Cloudflare Durable Objects and SQLite storage. The architecture hosts conversational transcripts inside a stateful, per-user `UserPiDurable` Durable Object, while using stateless worker isolates to serve HTTP routing, authentication, edge rate limiting, and client assets.
+
+## Purpose
+
+This document explains how Fleet Pi operates within Cloudflare's serverless edge environment. It details the Worker entry point, request lifecycle scoping, rate limit enforcement, transcript storage in Durable Object SQLite, turn concurrency gating, conversational forking, account erasure, and differences from legacy Neon Function hosting.
+
+## Directory and Layout
+
+The durable hosting infrastructure spans:
+
+```text
+apps/web/
+├── wrangler.jsonc            # Cloudflare Workers bindings, DO declarations, and env vars
+├── src/
+│   ├── server.ts             # Cloudflare Worker entry (fetch handler & DO re-export)
+│   └── lib/
+│       ├── runtime/
+│       │   └── request-scope.ts  # AsyncLocalStorage per-request resource scoping
+│       ├── deployment/
+│       │   ├── edge-rate-limit.ts # Edge rate limiter implementation & bindings
+│       │   └── environment.ts     # Deployment target detection (Cloudflare vs Node)
+│       └── pi/
+│           ├── durable/
+│           │   ├── user-pi-durable.ts     # Core UserPiDurable Durable Object class
+│           │   ├── hosted-agent-turn.ts   # Worker-to-DO dispatch and proxy logic
+│           │   ├── durable-session.ts     # durable:* ID formatting and detection
+│           │   ├── durable-binding.ts     # Durable Object namespace stub helpers
+│           │   ├── durable-events.ts      # View diffing and NDJSON translation
+│           │   ├── durable-sandbox-port.ts# Daytona sandbox port for tool calls
+│           │   └── spike-route.ts         # Diagnostic test harness route
+│           └── chat-runtime/handlers/
+│               └── post-chat.ts           # Hosted vs legacy routing branch
+```
+
+## Cloudflare Worker Entry: `apps/web/src/server.ts`
+
+The Worker entry point wraps TanStack Start's server handler to satisfy Cloudflare platform constraints:
+
+```typescript
+export { UserPiDurable } from "@/lib/pi/durable/user-pi-durable"
+
+export default {
+  async fetch(request: Request, ...rest: Array<unknown>) {
+    const limited = await enforceNamedEdgeRateLimit({
+      request,
+      env: rest[0] instanceof Object ? rest[0] : undefined,
+    })
+    if (limited) return limited
+
+    const spike = await handleDurableSpikeRequest(
+      request,
+      rest[0] instanceof Object ? rest[0] : undefined
+    )
+    if (spike) return spike
+
+    return runInRequestScope(() => {
+      bindWorkerEnv(rest[0])
+      return handler.fetch(request, ...rest)
+    })
+  },
+}
+```
+
+### Worker Entry Responsibilities
+
+1. **Durable Object Export**: Re-exports `UserPiDurable` so the Cloudflare runtime can instantiate Durable Object isolates based on `wrangler.jsonc`.
+2. **Edge Rate Limiting**: Intercepts requests before reaching application or auth layers, applying rate limiting rules.
+3. **Diagnostic Spike Routing**: Handles opt-in testing requests directed at `/api/chat/durable-spike`.
+4. **Request Scope Binding**: Stores the Cloudflare `env` object in request-local storage via `runInRequestScope` and `bindWorkerEnv`.
+
+## Request-Scoped Environment and Connection Isolation
+
+Cloudflare Workers prohibit sharing stateful I/O resources (such as active TCP sockets or database connection pools) across separate HTTP requests. Sharing a module-level Postgres pool between requests causes workerd to throw exceptions or hang.
+
+To resolve this, `apps/web/src/lib/runtime/request-scope.ts` uses `AsyncLocalStorage`:
+
+- `runInRequestScope(fn)` creates an isolated `Map` for the active request.
+- `bindWorkerEnv(env)` attaches the Cloudflare worker environment to this map.
+- `requestScoped(key, create)` returns a cached instance of a resource for the duration of the current request, or instantiates a fresh one if absent.
+- Outside of Cloudflare (e.g. local Node.js development or testing), `runInRequestScope` falls back to direct execution and preserves module-level singletons.
+
+## Hosted vs Legacy Routing
+
+When a chat turn reaches `postChatHandler` (`apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts`), it evaluates the deployment environment and session identifier:
+
+- **Hosted Route**: Triggered when `isCloudflareDeployment()` is true AND `!isLegacyChatSession(body)`. A session is hosted if it has a `durable:<conversationId>` prefix or if it is a newly created session on Cloudflare. Execution forwards to `streamHostedAgentTurn`.
+- **Legacy Route**: If the request specifies an explicit file path (`sessionFile`) or an existing UUID without the `durable:` prefix, it falls back to `handleChatTurn` in-process.
+
+## The `UserPiDurable` Durable Object
+
+Fleet Pi creates one `UserPiDurable` instance per user, addressed by the deterministic name `userPiDurableName(userId)` (format `user:{userId}`).
+
+### Architecture and SQLite Storage
+
+`UserPiDurable` (`apps/web/src/lib/pi/durable/user-pi-durable.ts`) extends `DurableObject` from `cloudflare:workers` and uses `@earendil-works/pi-durable/storage/sqlite/cloudflare`:
+
+- **Canonical Transcript**: Unlike local development, where JSONL files are canonical, hosted chat transcripts reside directly inside the Durable Object's SQLite storage.
+- **Fail-Open Postgres Mirror**: The Neon Postgres `pi_sessions` table acts only as an auxiliary projection for UI querying and analytics. If a database mirror write fails on Cloudflare, the turn still succeeds because the DO SQLite storage is authoritative.
+- **Daytona Tool Port**: Tool executions within the DO are proxied to the user's remote Daytona workspace sandbox via `openDaytonaSandboxPort`.
+
+### Turn Concurrency Gate
+
+To prevent race conditions, `UserPiDurable` enforces a mutual-exclusion gate (`#gate`):
+
+```text
+Idle ──> [Acquire Turn Claim] ──> Running Turn ──> [Release Claim] ──> Idle
+  │                                    │
+  ├──> [Incoming Turn (whenBusy)]      ├──> [POST /agent/abort] ──> Aborted
+  │      ├── "steer" -> Inject         │
+  │      └── "followUp" -> Queue       └──> [Incoming Turn (no queue)] ──> 409 Busy
+  └──> [Incoming Fork] ──> Fork Claim ──> Complete ──> Idle
+```
+
+- **Turn Claim**: When `POST /agent` runs, it acquires a `TurnClaim`. If another turn request arrives without queue instructions, the DO responds immediately with `409 Conflict` (agent turn busy).
+- **Steering and Follow-Up**: If `whenBusy: "steer"` or `"followUp"` is specified, the prompt is injected into the active Pi session or placed on the follow-up queue without interrupting current execution.
+- **Forking**: `POST /fork` locks the gate with a `ForkClaim`, copies conversation history in SQLite to a new branch, and returns a fresh `durable:` session ID.
+
+### Tombstone Deletion
+
+Pi Durable 1.2 does not support granular, single-conversation hard deletion in SQLite. To delete an individual session, `DELETE /session?id=...` registers the conversation ID in a tombstone set under `fleet-pi:deleted-conversations`. Subsequent requests to load or resume that conversation return `404 Not Found`.
+
+### Account Erasure
+
+When a user triggers full data erasure via `DELETE /api/chat/account`:
+1. The server calls `eraseUserPiData(userId)` to delete Neon Postgres rows (mirrored sessions, settings, and BYOK credentials).
+2. The server calls `eraseHostedDurableData(userId)` which sends `DELETE /data` to the Durable Object.
+3. The DO aborts any active turn, clears internal queues, and invokes `await this.ctx.storage.deleteAll()`, permanently wiping all conversations and tombstones from SQLite.
+
+## Edge Rate Limiting
+
+Rate limiting is evaluated in `apps/web/src/lib/deployment/edge-rate-limit.ts` before requests reach application routes:
+
+| Rule Name | Target Paths | Limit | Window |
+| --- | --- | --- | --- |
+| `FLEET_PI_CHAT_START` | `/api/chat`, `/api/chat/new`, `/api/chat/resume`, `/api/chat/durable-spike` | 30 requests | 60 seconds |
+| `FLEET_PI_SIGN_IN` | `/api/auth/*` (sign-in, sign-up, callback) | 10 requests | 60 seconds |
+
+In production, rate limits use Cloudflare Workers rate limiting bindings (`env.FLEET_PI_CHAT_START` and `env.FLEET_PI_SIGN_IN`). If bindings are absent or when running under Neon Functions, the system falls back to an in-memory sliding-window bucket capped at 2,048 entries.
+
+## Diagnostic Durable Spike Route
+
+The route `/api/chat/durable-spike` provides an isolated test harness for validating Durable Object lifecycle operations:
+
+- **Deployment Safety**: Disabled by default in production. It executes only when the environment variable `FLEET_PI_DURABLE_SPIKE=1` is explicitly set.
+- **Actions**:
+  - `action: "echo"`: Executes a scripted bash echo to verify tool calling.
+  - `action: "restart"`: Tests harness recovery and re-opening.
+  - `action: "model"`: Runs a model-only completion without workspace tools.
+
+## Comparison: Cloudflare Workers vs. Legacy Neon Function
+
+| Characteristic | Cloudflare Workers (`apps/web`) | Legacy Neon Function (`functions/chat.ts`) |
+| --- | --- | --- |
+| **Runtime** | Cloudflare Workers (`workerd`) | Neon Serverless Function (V8 isolate) |
+| **Transcript Storage** | Durable Object SQLite (`UserPiDurable`) | Ephemeral JSONL in `/tmp/` |
+| **Data Durability** | Transcripts survive isolate teardown | Transcripts lost on isolate recycle; relies on Neon mirror |
+| **Concurrency Control** | Stateful turn claims & turn gate inside DO | In-process active session map (per-isolate only) |
+| **Rate Limiting** | Native Cloudflare rate limiting bindings | In-memory token bucket fallback |
+| **Auth Surface** | Mixed (supports public assets, cookie auth) | Strictly authenticated (`neon-function` surface) |
+
+## Key Abstractions
+
+| Abstraction | Path | Purpose |
+| --- | --- | --- |
+| `server.ts` | `apps/web/src/server.ts` | Worker entry point orchestrating rate limits, request scopes, and DO exports. |
+| `UserPiDurable` | `apps/web/src/lib/pi/durable/user-pi-durable.ts` | Cloudflare Durable Object managing per-user conversation state and SQLite transcripts. |
+| `streamHostedAgentTurn` | `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Proxies chat requests from the Worker to the `UserPiDurable` instance. |
+| `runInRequestScope` | `apps/web/src/lib/runtime/request-scope.ts` | Guarantees connection pool isolation per HTTP request. |
+| `handleDurableSpikeRequest` | `apps/web/src/lib/pi/durable/spike-route.ts` | Opt-in diagnostic testing route for Durable Object verification. |
+
+## Key Source Files
+
+| File | Purpose |
+| --- | --- |
+| `apps/web/wrangler.jsonc` | Cloudflare Worker configuration, DO definitions, and compatibility settings. |
+| `apps/web/src/server.ts` | Cloudflare Workers entry point and handler delegation. |
+| `apps/web/src/lib/pi/durable/user-pi-durable.ts` | Durable Object implementation with SQLite transcript storage. |
+| `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | HTTP communication layer bridging Worker requests to Durable Objects. |
+| `apps/web/src/lib/deployment/edge-rate-limit.ts` | Edge rate limiting policy and binding handlers. |
+
+## Entry Points for Modification
+
+- **Adding Durable Object HTTP Endpoints**: Add route dispatch branches inside `UserPiDurable.fetch` in `apps/web/src/lib/pi/durable/user-pi-durable.ts`.
+- **Adjusting Rate Limits**: Modify the thresholds or windows in `EDGE_RATE_LIMIT_RULES` inside `apps/web/src/lib/deployment/edge-rate-limit.ts`.
+- **Configuring Cloudflare Bindings**: Update bindings in `apps/web/wrangler.jsonc` and expose them through `bindWorkerEnv` in `apps/web/src/server.ts`.
+
+## Related Links
+
+- [Apps overview](apps)
+- [Web app](apps--web)
+- [Chat API](apps--web--chat-api)
+- [Pi integration](apps--web--pi-integration)
+- [Deployment](deployment)
+- [Durable agent runtime system](systems--durable-agent-runtime)

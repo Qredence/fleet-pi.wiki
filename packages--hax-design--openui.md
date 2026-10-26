@@ -1,0 +1,208 @@
+# OpenUI renderer
+
+Active contributors: Zachary Bensalem
+
+`packages/hax-design/src/components/openui/` is Fleet Pi's generative user interface runtime. It inspects agent message streams, parses fenced or bare OpenUI programs, and renders dynamic, interactive React component trees inline within conversational turns.
+
+## Purpose
+
+The OpenUI renderer provides a structured visual output channel for AI agents beyond static markdown:
+
+- **Interactive generative surfaces.** Enables agents to construct interactive forms, comparative metric cards, data tables, and charts rather than verbose text.
+- **Bi-directional conversational feedback.** Buttons and actions in generated UI components can submit follow-up prompts back to the active chat session.
+- **Architectural separation.** The component library is declared once in `hax-design`, while component signatures are extracted at build time into `packages/pi-protocol` for agent system prompts without introducing React dependencies into the wire layer.
+
+## Directory layout
+
+```text
+packages/hax-design/
+├── scripts/
+│   └── generate-openui-signatures.ts   # Extracts component specs into pi-protocol
+└── src/components/openui/
+    ├── inline-renderer.tsx             # Re-exports GenerativeTextRenderer
+    ├── openui-renderer.tsx             # Core parsing, state tracking, and error handling
+    ├── openui-library.tsx              # Registry of 22 OpenUI component definitions
+    ├── openui-utils.ts                 # Fenced block detection and content segmentation
+    ├── tones.ts                        # Semantic status tone mappings (OKLCH tokens)
+    └── __tests__/                      # Parser and component library unit tests
+```
+
+## Key abstractions
+
+| Abstraction | File | Responsibility |
+| --- | --- | --- |
+| `GenerativeTextRenderer` | `openui-renderer.tsx` | High-level text slot segmenting content into markdown and OpenUI blocks |
+| `OpenUIBlock` | `openui-renderer.tsx` | Renders a single OpenUI block with `@openuidev/react-lang` and error fallback |
+| `openUILibrary` | `openui-library.tsx` | Canonical registry of 22 component definitions with Zod property schemas |
+| `segmentOpenUIContent` | `openui-utils.ts` | Regex tokenizer splitting messages into markdown and OpenUI segments |
+| `isOpenUIProgram` | `openui-utils.ts` | Detects whether a string begins with the OpenUI declaration `root =` |
+| `stripOpenUIWrapper` | `openui-utils.ts` | Unwraps ` ```openui ` and ` ```openui-lang ` markdown fences |
+| `OpenUIDiagnostics` | `openui-renderer.tsx` | Expandable error disclosure surfacing syntax and runtime errors |
+| `toneClasses` | `tones.ts` | Maps OpenUI tone identifiers to Fleet Pi's semantic OKLCH status tokens |
+
+## How it works
+
+### 1. Component registry (`openui-library.tsx`)
+
+The registry is built using `createLibrary` and `defineComponent` from `@openuidev/react-lang`. Every component exposes an explicit Zod schema defining its supported props:
+
+```mermaid
+graph TD
+    openUILibrary[openUILibrary: 22 Components] --> Layout[Layout & Structure]
+    openUILibrary --> Content[Content & Typography]
+    openUILibrary --> Data[Data & Feedback]
+    openUILibrary --> Form[Forms & Actions]
+
+    Layout --> Root[Root, Stack, Group, Grid, Card, Modal, Divider]
+    Content --> Typography[Text, Heading, List, CodeBlock, KeyValue]
+    Data --> Metrics[Badge, Callout, Metric, ProgressBar, BarChart, Table]
+    Form --> Controls[Button, Input, Select, Switch]
+```
+
+#### Supported components
+1. **Layout & Structure:**
+   - `Root`: Top-level canvas container with configurable width (`compact`, `normal`, `wide`, `full`) and tone.
+   - `Stack`: Vertical flex layout with configurable spacing (`sm`, `md`, `lg`, `xl`).
+   - `Group`: Horizontal flex layout with wrapping support.
+   - `Grid`: Multi-column layout with 2, 3, or 4 equal columns.
+   - `Card`: Bordered surface with header, title, description, content, and footer.
+   - `Modal`: Interactive dialog overlay for drill-down views.
+   - `Divider`: Subtle horizontal separator rule.
+2. **Content & Typography:**
+   - `Text`: Body prose with tone options (`default`, `muted`, `success`, `warning`, `danger`).
+   - `Heading`: Section titles for levels `h1`, `h2`, `h3`, or `h4`.
+   - `List`: Bulleted or ordered lists with customizable item spacing.
+   - `CodeBlock`: Syntax-highlighted code snippet with optional language tag.
+   - `KeyValue`: Compact label-value pair display.
+3. **Data & Feedback:**
+   - `Badge`: Status pill mapped to semantic tones.
+   - `Callout`: Highlight box with title and descriptive content.
+   - `Metric`: Prominent KPI metric display with subtext.
+   - `ProgressBar`: Horizontal progress indicator (0–100%) with label and value readout.
+   - `Table`: Multi-column table with header and cell styling.
+   - `BarChart`: Interactive chart using Recharts (`CartesianGrid`, `XAxis`, `YAxis`, `Bar`, `ChartTooltip`, and `ChartLegend`).
+4. **Interactive Controls:**
+   - `Button`: Trigger button supporting action messages or conversation continuations.
+   - `Input`: Text input control with reactive state bindings via `useStateField`.
+   - `Select`: Dropdown selection control.
+   - `Switch`: Toggle control for boolean parameters.
+
+### 2. Block detection, segmentation, and rendering
+
+When assistant messages arrive, `GenerativeTextRenderer` evaluates the text content:
+
+```mermaid
+sequenceDiagram
+    participant Stream as Assistant Turn
+    participant Renderer as GenerativeTextRenderer
+    participant Utils as segmentOpenUIContent
+    participant MD as Markdown
+    participant Block as OpenUIBlock
+    participant Engine as @openuidev/react-lang
+
+    Stream->>Renderer: Content string
+    Renderer->>Utils: segmentOpenUIContent(content)
+    Utils-->>Renderer: Array of segments
+
+    loop For each segment
+        alt segment.type === "markdown"
+            Renderer->>MD: Render Streamdown markdown
+        else segment.type === "openui"
+            Renderer->>Block: Render OpenUIBlock(content, blockId)
+            Block->>Engine: Renderer(library=openUILibrary, response=content)
+            Engine-->>Block: Rendered React UI
+        end
+    end
+```
+
+#### Parsing steps:
+1. **Wrapper stripping:** `segmentOpenUIContent` scans for fenced blocks matching:
+   ```text
+   ```openui
+   root = Card(...)
+   ```
+   ```
+   or bare programs starting directly with `root =`.
+2. **Segmentation:** Content is split into an array of `{ type: "markdown", content }` and `{ type: "openui", content }`. If no OpenUI syntax is detected, the renderer bypasses OpenUI logic and mounts standard `Markdown`.
+3. **State retention:** `GenerativeTextRenderer` maintains a persistent `stateByBlock` dictionary keyed by message and block index (`${messageId}:${index}`). As the agent streams additional tokens or as the user interacts with form inputs, component state is preserved across re-renders.
+4. **Action dispatch:** When a user clicks a `Button` that triggers an action:
+   - `BuiltinActionType.ContinueConversation` extracts `params.message` and invokes `onOpenUIAction(message)`.
+   - `FleetPiAgentChat` submits this message as the user's next turn in the conversation.
+5. **Diagnostics and error handling:** If the generated OpenUI syntax contains errors or references variables that were never defined (`meta.unresolved`), `OpenUIDiagnostics` displays an error banner with an expandable details drawer showing the parse error and the raw model output.
+
+### 3. Theme and tonal handling (`tones.ts`)
+
+OpenUI components accept semantic tone props (`default`, `info`, `success`, `warning`, `danger`) rather than ad-hoc color classes:
+
+```typescript
+export const toneClasses: Record<OpenUITone, string> = {
+  default: "border-border bg-card text-card-foreground",
+  info: "border-info/30 bg-info/10 text-info-foreground",
+  success: "border-success/30 bg-success/10 text-success-foreground",
+  warning: "border-warning/30 bg-warning/10 text-warning-foreground",
+  danger: "border-destructive/30 bg-destructive/10 text-destructive",
+}
+```
+
+This guarantees that:
+- Generated interfaces respect active light or dark mode seamlessly.
+- Colors stay synchronized with Fleet Pi's OKLCH status tokens (`--success`, `--warning`, `--info`, `--destructive`).
+- Agents are prevented from outputting unvetted Tailwind palette classes (such as `emerald-500` or `amber-500`).
+
+### 4. Signature generation and contract synchronization
+
+The OpenUI component catalog is communicated to the LLM via its system prompt. To prevent `@workspace/pi-protocol` from depending on React or `@openuidev/react-lang`, component specifications are compiled into static TypeScript:
+
+1. **Extraction script:** `packages/hax-design/scripts/generate-openui-signatures.ts` invokes `openUILibrary.toSpec()`.
+2. **Output file:** Writes the JSON specification to `packages/pi-protocol/src/openui-signatures.ts`:
+   ```typescript
+   // @generated — do not edit
+   import type { PromptSpec } from "@openuidev/lang-core"
+
+   export const openUIPromptSpec = { ... } as PromptSpec
+   ```
+3. **Prompt construction:** In `packages/pi-protocol/src/openui-prompt.ts`, `buildOpenUIPrompt()` converts `openUIPromptSpec` into system instructions guiding the model on how to declare valid `root = ...` programs.
+4. **Continuous Integration validation:** Running:
+   ```bash
+   pnpm generate:openui-signatures -- --check
+   ```
+   verifies that `openui-signatures.ts` matches `openUILibrary`. If a developer modifies a component prop in `openui-library.tsx` without regenerating the protocol file, CI fails.
+
+## Integration points
+
+- **Chat transcript:** Injected into `FleetPiAgentChat` via `fleetPiAgentChatSlots.TextRenderer = GenerativeTextRenderer` (`packages/hax-design/src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx`).
+- **Prompt generator:** Consumed by `packages/pi-protocol/src/openui-prompt.ts` to instruct LLMs during conversation initialization.
+- **User-facing documentation:** For user interaction guidelines and examples, see [OpenUI feature](features--openui).
+
+## Key source files
+
+| File | Purpose |
+| --- | --- |
+| `packages/hax-design/src/components/openui/openui-library.tsx` | Definition of 22 supported components and their Zod schemas |
+| `packages/hax-design/src/components/openui/openui-renderer.tsx` | Core React renderer, state manager, and error diagnostic views |
+| `packages/hax-design/src/components/openui/openui-utils.ts` | Regex tokenization and fenced block segmenter |
+| `packages/hax-design/src/components/openui/tones.ts` | Semantic OKLCH status token bindings for UI components |
+| `packages/hax-design/scripts/generate-openui-signatures.ts` | Code generator emitting `openui-signatures.ts` for pi-protocol |
+| `packages/pi-protocol/src/openui-signatures.ts` | Generated static component specifications |
+| `packages/pi-protocol/src/openui-prompt.ts` | System prompt builder embedding the OpenUI language manual |
+
+## Entry points for modification
+
+- **Adding a new OpenUI component:**
+  1. Define the component in `src/components/openui/openui-library.tsx` using `defineComponent({ name, description, props, render })`.
+  2. Add it to `openUILibrary = createLibrary([...])`.
+  3. Run `pnpm generate:openui-signatures` to update `packages/pi-protocol/src/openui-signatures.ts`.
+  4. Run `pnpm --filter @workspace/hax-design test` to verify library tests pass.
+- **Modifying component props:** Update the Zod schema in `openui-library.tsx` and run `pnpm generate:openui-signatures`.
+- **Adjusting block detection syntax:** Modify regex patterns in `src/components/openui/openui-utils.ts`.
+- **Changing tone colors:** Adjust mappings in `src/components/openui/tones.ts`.
+
+## Related links
+
+- [hax-design](packages--hax-design)
+- [Agent elements](packages--hax-design--agent-elements)
+- [Product shell](packages--hax-design--fleet-pi-shell)
+- [OpenUI feature](features--openui)
+- [pi-protocol](packages--pi-protocol)
+- [Web frontend](apps--web--frontend)
+- [Architecture](overview--architecture)

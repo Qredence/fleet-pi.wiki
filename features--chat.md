@@ -1,136 +1,231 @@
 # Chat
 
-The chat feature is the primary user-facing surface of Fleet Pi. It implements a streaming NDJSON chat protocol between the browser and the Pi AI coding agent runtime, with session persistence, follow-up queuing, abort flow, and memory recall.
+Active contributors: Zachary Bensalem
+
+The Chat subsystem is the primary interactive surface of Fleet Pi. It coordinates the end-to-end conversation flow between the developer and the coding agent: capturing user prompts in an adaptive composer, streaming real-time execution events over HTTP, rendering interactive tool cards and thinking blocks, managing pending questionnaires, and hydrating persistent transcripts across browser reloads.
 
 ## Purpose
 
-Provide a coding-agent chat interface where users send prompts to a Pi agent session and receive streaming responses that include text deltas, thinking blocks, tool executions, plan updates, and compaction events.
+Fleet Pi's chat architecture provides high-transparency agent interaction without the overhead of heavy IDE panels or the opacity of basic conversational LLM wrappers. The chat subsystem is designed to:
 
-## Key source files
+- Deliver low-latency, real-time feedback via typed newline-delimited JSON (NDJSON) streaming.
+- Make tool execution, file edits, thinking traces, and background retries visually legible and interactive.
+- Preserve full conversation continuity and plan state across page reloads and network interruptions.
+- Support runtime steering and follow-up queuing when users send prompts during active turns.
+- Provide clean session boundaries, including scoped localStorage hydration, session forking, and graceful aborts.
 
-| File | Role |
-|---|---|
-| `apps/web/src/lib/pi/use-pi-chat.ts` | Main React hook orchestrating chat lifecycle |
-| `apps/web/src/lib/pi/chat-stream-state.ts` | NDJSON event application to message state |
-| `apps/web/src/lib/pi/chat-client.ts` | HTTP client for all `/api/chat/*` endpoints |
-| `apps/web/src/lib/pi/use-chat-storage.ts` | Session metadata persistence in localStorage |
-| `apps/web/src/lib/pi/use-chat-view.ts` | Computed UI state (session labels, suggestion chips) |
-| `apps/web/src/lib/pi/chat-fetch.ts` | Low-level NDJSON stream reader and fetch helpers |
-| `apps/web/src/lib/pi/handle-chat-turn.ts` | Server-side stream turn logic |
-| `apps/web/src/routes/api/chat.ts` | Server route handler for `/api/chat` |
+![Fleet Pi chat shell with header pills, composer, and empty transcript](../images/web-chat.png)
+
+## Key abstractions
+
+| Abstraction | Wire or domain representation | Primary location | Purpose |
+| --- | --- | --- | --- |
+| **`ChatMessage`** | `{ id, role, parts }` | `packages/pi-protocol/src/chat-types.ts` | Transcript message holding polymorphic parts (text, thinking, tools, plan) |
+| **`ChatMessagePart`** | Union of `text`, `thinking`, `tool-*` | `packages/pi-protocol/src/chat-types.ts` | Discrete content or execution block within an assistant or user message |
+| **`ChatStreamEvent`** | Discriminated union of NDJSON frames | `packages/pi-protocol/src/chat-protocol.ts` | Wire frame emitted during a turn (`start`, `delta`, `tool`, `done`, etc.) |
+| **`ChatStreamSnapshot`** | `{ messages, activityLabel, planLabel, queue, sessionMetadata }` | `apps/web/src/lib/pi/chat-stream-state.ts` | Client reducer state holding active transcript and operational status |
+| **`QueueState`** | `{ steering: string[], followUp: string[] }` | `packages/pi-protocol/src/chat-protocol.ts` | Queued prompts held by the runtime while an agent turn is actively executing |
+| **`ChatWorkspaceStatus`** | `{ toolsAvailable: boolean, reason?: string }` | `packages/pi-protocol/src/chat-protocol.ts` | Tool readiness status sent on turn start (e.g. sandbox warming) |
+| **`PendingQuestion`** | In-flight questionnaire prompt | `apps/web/src/lib/pi/plan-questionnaire.ts` | Awaiting promise blocking agent execution until user provides input |
+| **`StoredChatSessions`** | `Record<"normal" \| "harness", ChatSessionMetadata>` | `apps/web/src/lib/pi/use-chat-storage.ts` | Browser localStorage session pointers segregated by operational scope |
 
 ## How it works
 
-### Streaming NDJSON
+### Sequence diagram: from browser to transcript
 
-When the user sends a message, the browser issues a `POST /api/chat` request with a JSON body containing the message text, optional session metadata, and mode flags. The server responds with a streaming HTTP response where each line is a JSON event.
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant Composer as FleetPiInputBar
+    participant Hooks as usePiChat / Messaging
+    participant Reducer as applyChatStreamEvent
+    participant Client as chatClient (HTTP)
+    participant Route as /api/chat Handler
+    participant Runtime as Pi Runtime / DO
+    participant Transcript as AgentChat / MessageList
 
-The `chat-fetch.ts` module's `readChatStream` function reads the response body line by line, parses each line as JSON, and calls the `onEvent` callback. Event types include:
+    User->>Composer: Types prompt & submits
+    Composer->>Hooks: onSend({ role: "user", content })
+    Hooks->>Hooks: Append optimistic user message
+    Hooks->>Transcript: Render user bubble
+    Hooks->>Client: streamMessage(ChatRequest, onEvent, signal)
+    Client->>Route: POST /api/chat (JSON payload)
+    Route->>Runtime: Authenticate & start agent turn
+    Runtime-->>Route: Raw AgentSessionEvents
 
-- **`start`**: Signals the beginning of a new assistant turn. Contains the assistant ID, session file path, and session ID. The state transition creates a new empty assistant message.
-- **`delta`**: Appends text to the current assistant message. The streaming state machine calls `appendAssistantDelta` to add text to the last assistant message's text part.
-- **`thinking`**: Updates or creates a thinking part on the current assistant message. Shows the model's reasoning process.
-- **`tool`**: Appends a tool call part to the current assistant message. Tool parts include read, write, edit, bash, and plan operations.
-- **`queue`**: Reports steering and follow-up queue states, allowing the UI to display queued follow-up prompts.
-- **`plan`**: Carries a plan label string that the UI displays as a plan status indicator.
-- **`state`**: Carries the Pi agent's internal state name, translated to a human-readable activity label.
-- **`compaction`**: Reports compaction start/finish phases.
-- **`retry`**: Reports retry attempts when the agent's generation fails.
-- **`done`**: Final event containing the complete assistant message object. Resets queue state and clears activity label.
+    loop NDJSON Stream (application/x-ndjson)
+        Route-->>Client: {"type":"start", "id":"...", "sessionId":"..."}
+        Client->>Hooks: onEvent(event)
+        Hooks->>Reducer: applyChatStreamEvent(snapshot, event)
+        Reducer-->>Hooks: Updated snapshot (new assistant placeholder)
+        Hooks->>Transcript: Update UI (activity label, spinner)
 
-### State machine
+        opt Thinking trace
+            Route-->>Client: {"type":"thinking", "text":"..."}
+            Client->>Hooks: onEvent(event)
+            Hooks->>Reducer: Upsert thinking part
+            Hooks->>Transcript: Render / update collapsible thinking block
+        end
 
-The browser-side state is managed by a `ChatStreamTransition` structure in `chat-stream-state.ts`:
+        opt Tool execution
+            Route-->>Client: {"type":"tool", "part":{...}}
+            Client->>Hooks: onEvent(event)
+            Hooks->>Reducer: Upsert tool part (pending/running)
+            Hooks->>Transcript: Render FleetPiToolRenderer (bash/edit/read)
+        end
 
-```
-ChatStreamTransition = {
-  assistantId: string | null   // active assistant message ID
-  snapshot: {
-    activityLabel: string | undefined
-    messages: ChatMessage[]
-    planLabel: string | undefined
-    queue: QueueState
-    sessionMetadata: ChatSessionMetadata
-  }
-}
-```
+        Route-->>Client: {"type":"delta", "text":"..."}
+        Client->>Hooks: onEvent(event)
+        Hooks->>Reducer: Append text delta
+        Hooks->>Transcript: Stream markdown text
 
-The `applyChatStreamEvent` function is a pure reducer: given a transition and an event, it returns the next transition. This makes the streaming logic testable and predictable.
+        opt Queue / Compaction / Retry / Plan
+            Route-->>Client: {"type":"queue"|"compaction"|"retry"|"plan", ...}
+            Client->>Hooks: onEvent(event)
+            Hooks->>Reducer: Update queue indicators / plan card / state labels
+            Hooks->>Transcript: Display status badges & progress
+        end
+    end
 
-### Session persistence
-
-Session state is split between browser and server:
-
-- **Browser**: `use-chat-storage.ts` persists `ChatSessionMetadata` (`sessionFile` and `sessionId`) in localStorage under `fleet-pi-chat-sessions`. The stored metadata survives page refreshes. It also persists the chat mode (`fleet-pi-chat-mode`).
-- **Server**: Pi sessions are persistent JSONL files on the server filesystem. The browser stores only enough metadata to resume a session.
-
-On page load, the hook calls `client.loadSession(storedSession)` with the stored metadata. The server looks up the session file and returns the message history. If the session file is invalid, outside the project root, or missing, the server starts a fresh project-scoped session.
-
-### Transcript hydration
-
-After page refresh, the browser:
-
-1. Reads stored session metadata from localStorage.
-2. Calls `GET /api/chat/session?sessionFile=<path>&sessionId=<id>`.
-3. Receives the full message array and sets it as the initial state.
-4. Sets an activity label like "Started a fresh Pi session" if the session was recreated.
-
-This process is handled by the `loadActiveSession` effect in `use-pi-chat.ts`. During hydration, `setStatus("ready")` is set, and any previous abort controller is cancelled.
-
-### Follow-up queuing
-
-The server supports queuing follow-up prompts. When the user sends a new prompt while the assistant is still streaming, the server holds it in a queue. The `queue` NDJSON event reports:
-
-```typescript
-queue: {
-  steering: string[]    // steering mode prompts
-  followUp: string[]    // follow-up prompts
-}
+    Route-->>Client: {"type":"done", "message":{...}, "stopReason":...}
+    Client->>Hooks: onEvent(event)
+    Hooks->>Reducer: Replace assistant message with canonical message
+    Hooks->>Hooks: setStatus("ready"), store updated session pointer
+    Hooks->>Transcript: Final settled render
 ```
 
-The `usePiChat` hook tracks queue state via `queueRef` and `setQueueSynced`. The UI displays the queue status as an activity label (e.g. "1 follow-up queued"). When a turn completes (`done` event), the queue resets to `EMPTY_QUEUE_STATE`.
+### The composer and input bar
+
+The chat input interface is anchored by `FleetPiInputBar` in `packages/hax-design/src/components/fleet-pi/chat/fleet-pi-input-bar.tsx`, which wraps the generic `InputBar` primitive from `agent-elements`. The composer incorporates:
+
+- **Mode selector:** An inline pill trigger (`ModeSelector`) allowing users to switch between `agent`, `plan`, and `harness` modes. Switching modes immediately changes tool allowlists and context injection rules for subsequent messages.
+- **Model picker:** An inline dropdown (`ModelPicker`) displaying user-curated models. The hook `useSendWhenModelReady` in `apps/web/src/lib/pi/use-send-when-model-ready.ts` buffers input if the user submits while the model catalog is still resolving, dispatching the turn only when selection state settles.
+- **Slash command engine:** When a prompt starts with `/`, `useLocalSlashActions` (`apps/web/src/lib/pi/use-local-slash-actions.ts`) checks against client-handled slash commands:
+  - `/model` opens the model picker dropdown.
+  - `/models`, `/settings`, and `/config` trigger the Settings dialog focused on specific tabs.
+  - `/new` or `/session` reset or inspect the active session pointer.
+  Local slash commands are consumed in the browser without dispatching a network turn to the LLM. Server-side skills and prompts trigger slash autocompletions sourced from `/api/chat/commands`.
+- **Suggestion chips:** Context-sensitive pills rendered above the input via `useChatSuggestions` in `apps/web/src/lib/pi/use-chat-view.ts`. These suggest common next steps (e.g. "Plan a codebase walkthrough" in plan mode, or "Review agent-workspace architecture" in harness mode).
+- **Attachment handling:** The `InputBar` supports image and file attachments via `attachedImages` and `attachedFiles` props, clipboard paste events, and drag-and-drop file regions. Staged images include a fullscreen lightbox preview before dispatch.
+
+### Streaming and frame protocol
+
+Chat turns stream from `POST /api/chat` as `application/x-ndjson`. The client consumes the stream using `readChatStream` in `apps/web/src/lib/pi/chat-fetch.ts`, parsing lines against `ChatStreamEventSchema` (`packages/pi-protocol/src/chat-protocol.zod.ts`).
+
+Every frame is reduced into state by `applyChatStreamEvent` in `apps/web/src/lib/pi/chat-stream-state.ts`:
+
+1. **`start`:** Allocates a new empty assistant message with the assigned `id`, captures `sessionId` and `sessionFile`, and sets initial activity labels or sandbox status.
+2. **`delta`:** Appends text chunks to the active assistant text part.
+3. **`thinking`:** Upserts reasoning tokens into a dedicated thinking part, keeping reasoning separated from conversational text.
+4. **`tool`:** Inserts or updates a `ChatToolPart` reflecting execution phase (`running`, `complete`, `error`), command inputs, and tool outputs.
+5. **`plan`:** Updates plan summary labels and propagates structured plan items to the active `PlanTool` card.
+6. **`state`:** Tracks Pi lifecycle transitions (`agent_start`, `agent_settled`, `turn_start`, `turn_end`).
+7. **`queue`:** Updates in-flight steering and follow-up queues.
+8. **`compaction`:** Emits start and end phases when session token limits trigger context compaction.
+9. **`retry`:** Emits attempt counts and delay intervals when transient provider errors trigger exponential backoff retries.
+10. **`done`:** Finalizes the turn by replacing the in-flight assistant message with the canonical, fully-resolved `ChatMessage` object, resetting queue indicators, and persisting session metadata.
+11. **`error`:** Surfaces fatal turn errors to the UI.
+
+### Tool cards and thinking blocks
+
+Tool calls are rendered as distinct interactive surfaces rather than raw text logs:
+
+- **Thinking blocks:** Reasoning traces emitted by reasoning-capable models (e.g. Gemini 2.5 Flash Thinking, Claude 3.7 Sonnet) render inside collapsible containers. The UI displays live streaming text with an active spinner, collapsing into a compact summary once the thinking phase settles.
+- **Tool renderers:** `FleetPiToolRenderer` in `packages/hax-design/src/components/fleet-pi/chat/fleet-pi-tool-renderer.tsx` inspects `part.toolName` and delegates to specialized components:
+  - `BashTool`: Formatted terminal command output with copy actions and exit code badges.
+  - `ReadTool` / `EditTool` / `WriteTool`: File path headers with syntax-highlighted diffs and line numbers.
+  - `SearchTool`: Glob/grep match previews.
+  - `PlanTool`: Numbered steps with completion checkboxes and decision controls.
+  - `QuestionTool`: Interactive forms for user input.
+  - Generic fallback cards for third-party MCP or experimental tools.
+
+### Activity and state labels
+
+Transient progress is communicated through `activityLabel`, displayed in the chat header and status chrome. Labels reflect:
+
+- Standard agent states (`"Thinking..."`, `"Running bash..."`, `"Applying edit..."`).
+- Context management (`"Compacting session"`, `"Compaction finished"`).
+- Resiliency events (`"Retrying request 1/3"`).
+- Sandbox availability: If a hosted deployment detects that a user has no Daytona credential, `workspaceUnavailableLabel` displays `"Workspace features need a Daytona API key..."`. If a sandbox is still provisioning, it surfaces `"Daytona workspace is still starting..."`.
+
+### Follow-up and steering queue
+
+When a user submits a prompt while a turn is already streaming (`status === "streaming"`), Fleet Pi does not block the user or abort the running turn. Instead, `usePiChatMessaging` routes the input through `queueFollowUp`:
+
+- The message is optimistically appended to the transcript as a user bubble.
+- The request is dispatched with `streamingBehavior: "steer"` or `"followUp"`.
+- In hosted environments, `hostedWhenBusy` checks user settings (`steeringMode`) to decide whether the turn should steer the active model or append to the follow-up queue.
+- The server updates the agent session's queue and emits a `queue` frame (`{ steering: [...], followUp: [...] }`).
+- When the current turn completes, the server automatically processes queued items in sequence without requiring further browser roundtrips.
 
 ### Abort flow
 
-The user can stop the current generation by clicking a stop button. This calls `client.abortSession()` which POSTs to `/api/chat/abort`, and also calls `abortRef.current.abort()` to cancel the HTTP request. The state transitions back to `ready` with an empty queue.
+Users can halt an active turn at any time using `ChatStopControl`:
 
-The abort controller is stored in a ref (`abortRef`) and is also cancelled in the cleanup effect when the component unmounts.
+1. The user clicks the stop button in the composer.
+2. `usePiChat.stop()` immediately cancels the client-side `AbortController` (`abortRef.current?.abort()`), closing the HTTP fetch stream.
+3. Concurrently, a beacon request is posted to `POST /api/chat/abort` via `client.abortSession(sessionMetadata)`.
+4. The server signals the active session's abort controller (`currentSession.abort()`), which halts tool execution and subagent processes.
+5. In local JSONL mode, `sendTerminalFrame` sends a terminal `done` frame with `stopReason: "aborted"` containing partial text generated prior to the interrupt, ensuring no work is lost from the transcript.
 
-### Memory recall
+### Question bar
 
-The chat feature integrates with the agent workspace's memory system. Durable project memory files live in `agent-workspace/memory/project/`:
+When an agent needs human clarification, it calls the `questionnaire` tool. Execution pauses server-side, awaiting human input:
 
-- `architecture.md`
-- `decisions.md`
-- `preferences.md`
-- `open-questions.md`
-- `known-issues.md`
+1. The server emits a `tool` frame with a `tool-Question` part containing question metadata (prompts, options, single/multi select flags, custom text allowance).
+2. `usePendingQuestionBar` in `apps/web/src/lib/pi/use-pending-question-bar.ts` scans the transcript for the most recent unanswered `tool-Question`.
+3. If found, it renders `InputQuestionBar` above the composer text area.
+4. The user selects options or types a custom response and clicks "Continue".
+5. The client posts the selection to `POST /api/chat/question` with `{ toolCallId, answer }`.
+6. The server resolves the pending promise in `pendingQuestions` (`apps/web/src/lib/pi/plan-questionnaire.ts`), and the agent resumes execution.
 
-These files are loaded by the Pi runtime as context and are updated through `workspace_write` tool calls during chat. The chat UI itself does not directly manage memory; it flows through the Pi session context system.
+### Session persistence, hydration, and scope isolation
 
-### Forbidden session recovery
+Fleet Pi maintains resilient session continuity across browser reloads:
 
-When the server returns a 403 for a session that is outside the project root or otherwise forbidden, the `usePiChat` hook runs `runForbiddenSessionRecovery` which:
-
-1. Stores the current messages as a fallback.
-2. Creates a new session.
-3. Resends the last user message.
-4. Updates the session metadata.
-
-This ensures the user does not lose their work when session boundaries change.
+- **Scoped localStorage:** `useChatStorage` (`apps/web/src/lib/pi/use-chat-storage.ts`) isolates session pointers into two separate scopes: `normal` (shared by `agent` and `plan` modes) and `harness` (dedicated to workspace architecture). This guarantees that switching to Harness mode will not pollute general repository coding sessions.
+- **Hydration on mount:** On initial load, `usePiChat` reads the stored pointer from `localStorage` (`fleet-pi-chat-sessions`) and invokes `client.loadSession(storedSession)`.
+- **Self-healing reset:** If a referenced session file is deleted, missing, or belongs to another user, `hydrateChatSession` silently recovers by initializing a fresh session (`sessionReset: true`), avoiding modal error states.
+- **Session listing & switching:** The sessions menu queries `GET /api/chat/sessions`, allowing users to switch between previous conversations via `resumeSession`.
+- **Session forking:** Users can duplicate an existing conversation using `forkSession`. The client posts to `POST /api/chat/fork`, duplicating the conversation history up to the active turn and continuing in a new branched session ID.
 
 ## Integration points
 
-- **Pi runtime**: The chat endpoint creates `AgentSessionRuntime` instances via `createSessionServices` and `handleChatTurn`.
-- **Plan mode**: The `mode` field in the chat request activates plan mode on the server.
-- **Daytona sandbox**: The chat client optionally sends `x-daytona-api-key` header for sandbox operations.
-- **OpenUI**: The chat client renders OpenUI blocks emitted by the Pi agent within the message stream.
-- **Memory**: Chat sessions load workspace memory context through the Pi runtime's resource loader.
+- **Composer and styling:** `FleetPiInputBar` in `packages/hax-design/src/components/fleet-pi/chat/fleet-pi-input-bar.tsx` and tokens in `packages/hax-design/src/components/fleet-pi/styles/tokens.ts`.
+- **Transcript presentation:** `FleetPiAgentChat` and `AgentChat` in `packages/hax-design/src/components/agent-elements/agent-chat.tsx`.
+- **Client state orchestration:** `usePiChat` (`apps/web/src/lib/pi/use-pi-chat.ts`) and messaging loop `usePiChatMessaging` (`apps/web/src/lib/pi/use-pi-chat-messaging.ts`).
+- **Wire schemas:** `packages/pi-protocol/src/chat-protocol.ts` and `packages/pi-protocol/src/chat-protocol.zod.ts`.
+- **API routes:** `apps/web/src/routes/api/chat.ts` and handlers under `apps/web/src/lib/pi/chat-runtime/handlers/`.
+- **Durable Objects:** `apps/web/src/lib/pi/durable/user-pi-durable.ts` on Cloudflare Workers.
+
+## Key source files
+
+| File | Purpose |
+| --- | --- |
+| `packages/pi-protocol/src/chat-protocol.ts` | Wire schemas for `ChatRequest`, `ChatStreamEvent`, and session metadata |
+| `packages/pi-protocol/src/chat-types.ts` | Presentation types for `ChatMessage`, `ChatMessagePart`, and tool parts |
+| `apps/web/src/lib/pi/use-pi-chat.ts` | Top-level React hook managing transcript state, session hydration, and action handlers |
+| `apps/web/src/lib/pi/use-pi-chat-messaging.ts` | Streaming loop handler, follow-up queueing, and stream error recovery |
+| `apps/web/src/lib/pi/chat-stream-state.ts` | Pure functional reducer (`applyChatStreamEvent`) mapping NDJSON frames into transcript snapshots |
+| `apps/web/src/lib/pi/use-chat-storage.ts` | Scoped localStorage manager separating normal and harness session keys |
+| `apps/web/src/lib/pi/use-pending-question-bar.ts` | Inspector hook extracting pending questionnaire parts for the composer |
+| `apps/web/src/lib/pi/use-send-when-model-ready.ts` | Submission buffer preventing prompt dispatch prior to model catalog readiness |
+| `packages/hax-design/src/components/fleet-pi/chat/fleet-pi-input-bar.tsx` | Composed input bar integrating mode, model, stop controls, and suggestions |
+| `packages/hax-design/src/components/agent-elements/tools/plan-tool.tsx` | Plan Card UI rendering progress, todos, and Execute/Refine/Stay controls |
 
 ## Entry points for modification
 
-- To change the NDJSON protocol or add new event types: edit `@workspace/pi-protocol` schemas and `chat-stream-state.ts`.
-- To change session creation or resumption logic: edit `apps/web/src/lib/pi/handle-chat-turn.ts` and `apps/web/src/routes/api/chat.ts`.
-- To change the browser-side message rendering: edit the chat components in `packages/hax-design/src/components/agent-elements/`.
-- To change session storage behavior: edit `apps/web/src/lib/pi/use-chat-storage.ts`.
-- To change suggestion chips: edit `apps/web/src/lib/pi/use-chat-view.ts`.
+- **Adding a new slash command:** Add the command pattern to `slash-commands.ts` and implement client-side navigation or action handling in `apps/web/src/lib/pi/use-local-slash-actions.ts`.
+- **Customizing stream event reduction:** Modify `applyChatStreamEvent` in `apps/web/src/lib/pi/chat-stream-state.ts` to transform or filter incoming NDJSON frames before they reach component state.
+- **Adding new tool card designs:** Implement the UI component under `packages/hax-design/src/components/agent-elements/tools/` and bind it into `PI_TOOL_RENDERERS` in `packages/hax-design/src/components/fleet-pi/pi/tool-renderers.tsx`.
+- **Modifying attachment behavior:** Extend `AttachedFile` / `AttachedImage` types and handlers in `packages/hax-design/src/components/agent-elements/input-bar.tsx`.
+
+## Related links
+
+- [Chat API](apps--web--chat-api) for HTTP request formats, NDJSON stream specifications, and status codes.
+- [Chat runtime](systems--chat-runtime) for server-side runtime caches, turn concurrency limits, and event translation.
+- [Agent elements](packages--hax-design--agent-elements) for low-level message list, bubble, and markdown primitives.
+- [Transcript and events](primitives--transcript-and-events) for underlying session file structures and event schema definitions.
+- [Settings and providers](features--settings-and-providers) for model availability and provider credential configuration.
+- [Modes and plan mode](features--modes-and-plan-mode) for operational restrictions and interactive plan execution flows.

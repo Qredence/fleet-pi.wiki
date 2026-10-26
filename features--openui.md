@@ -1,144 +1,270 @@
 # OpenUI
 
-OpenUI is the inline generative UI system in Fleet Pi. The Pi agent can emit programs written in OpenUI Lang (a declarative DSL), and the chat client renders them as interactive React components using the `@openuidev/react-lang` renderer with a custom component library.
+Active contributors: Zachary Bensalem
 
 ## Purpose
 
-Allow the Pi agent to generate interactive UI components -- cards, forms, charts, tables, dialogs, and more -- directly within the chat transcript, without requiring pre-built templates or manual React component authoring.
+OpenUI lets a Pi model return live React components inside a normal chat
+response. The model writes a small declarative program in a fenced
+```` ```openui ```` block; the browser splits the message into Markdown and
+OpenUI segments and renders each OpenUI segment through
+`@openuidev/react-lang`. The feature is user-facing generative UI, not a
+separate page, route, or stored artifact.
+
+The wire contract stays simple: the assistant message remains a text part. The
+renderer derives structure from the fenced source, so transcripts, session
+mirrors, and hosted Durable storage need no new part type. Component
+definitions and rendering internals are documented in
+`packages/hax-design/openui.md`.
+
+## Key abstractions
+
+| Abstraction | Role |
+| --- | --- |
+| `buildOpenUIPrompt(mode)` | Builds the system prompt fragment that teaches the model OpenUI Lang |
+| Prompt mode | `agent`, `harness`, `plan`, or `plan-execution`; controls rules and action availability |
+| Component signatures | Generated list of names, positional parameters, and descriptions in `openui-signatures.ts` |
+| OpenUI program | A sequence of assignments, always starting with `root = Root(...)` |
+| Fence | A ```` ```openui ```` or ```` ```openui-lang ```` code block |
+| Segment | A Markdown or OpenUI slice produced from one assistant text part |
+| Block id | Stable key `${messageId}:${segmentIndex}` used to retain per-block state |
+| Renderer library | The Zod-validated component registry in `openui-library.tsx` |
+| Action event | A renderer event that becomes a follow-up chat message |
+
+## How it works
+
+### Prompt construction
+
+`packages/pi-protocol/src/openui-prompt.ts` calls `generatePrompt` from
+`@openuidev/lang-core` with `openUIPromptSpec`. The generated prompt contains a
+preamble, base rules, mode rules, two examples, reactive bindings, and
+conditionally tool calls.
+
+Base rules:
+
+- Wrap generative UI in a fenced ```` ```openui ```` block. Do not make the
+  entire response OpenUI unless the user asks for only UI.
+- Start every block with `root = Root(...)`.
+- Use only listed components and never invent names or named arguments.
+- Pass arguments positionally: `Card("Title", child)`, not
+  `Card(title: "Title")`.
+- Prefer Markdown for prose, explanation, and code.
+- Keep blocks compact enough for a chat message.
+- Declare reactive state as `$name = defaultValue` and bind it to inputs.
+- Use `@Count`, `@Sum`, `@Avg`, and `@Filter` for transformations.
+- Compose actions as `Action([...])` with `@Run`, `@Set`, `@Reset`, and related
+  primitives.
+
+Mode rules:
+
+- `plan`: keep the numbered plan in Markdown; OpenUI is only for optional
+  visual summaries, status cards, or small decision aids. Actions are
+  prohibited.
+- `agent`, `harness`, and `plan-execution`: use OpenUI for dashboards,
+  comparisons, progress summaries, result cards, metrics, and interactive
+  forms. Buttons may send conversational messages or action compositions, but
+  not destructive operations.
+
+`bindings: true` enables reactive state, and `toolCalls` is true only for
+`agent` and `plan-execution`. `buildOpenUIPrompt` itself accepts four modes, but
+the current call sites use three: agent mode uses `"agent"`, plan mode without
+execution uses `"plan"`, and plan execution uses `"plan-execution"`. Harness
+mode returns a workspace-management prompt before the OpenUI fragment is
+appended, so it does not use the `"harness"` variant today.
+
+The signatures come from `packages/pi-protocol/src/openui-signatures.ts`, which
+is generated with `pnpm generate:openui-signatures`. The prompt module imports
+only that data and `lang-core`, never React or Recharts, so server-side plan
+mode stays lightweight.
+
+### How the model emits a program
+
+The model responds with prose plus a fenced program. A minimal program:
+
+````text
+```openui
+root = Root([summary])
+summary = Card("Status", Stack([ok, next]))
+ok = Badge("Renderer wired", "success")
+next = Text("Next: validate streamed fenced blocks.", "muted")
+```
+````
+
+Programs are variable assignments. `root` is the entry node. Children can be a
+single node or an array. Reactive variables begin with `$`, and an input such
+as `Input("search", $query)` updates every dependent expression. Actions are
+values passed to `Button`, for example
+`Button("Apply", Action([@Set($query, ""), @ToAssistant("Applied")]))`.
+
+### Fence detection and segmentation
+
+`segmentOpenUIContent` in
+`packages/hax-design/src/components/openui/openui-utils.ts` handles the text:
+
+1. If the trimmed message is a single fenced wrapper, `stripOpenUIWrapper`
+   removes the fence.
+2. If the stripped text starts with `root =`, the whole message is one OpenUI
+   segment.
+3. Otherwise, scan for ```` ```openui ```` or ```` ```openui-lang ```` fences with
+   a case-insensitive regular expression.
+4. Text between fences becomes Markdown segments.
+5. A fenced body that does not start with `root =` remains a Markdown code
+   fence rather than an OpenUI block.
+6. Empty output falls back to one Markdown segment.
+
+This ordering matters during streaming. A partly written program still starts
+with `root =`, so it renders as an OpenUI block while incomplete; a normal code
+fence with an `openui` label but unrelated content stays readable as code.
+
+### Inline rendering and state
+
+`GenerativeTextRenderer` in
+`packages/hax-design/src/components/openui/openui-renderer.tsx` renders the
+segments. If there is exactly one Markdown segment, it returns the existing
+`<Markdown>` component directly. Otherwise it maps segments in order, rendering
+Markdown with `<Markdown>` and OpenUI with `<OpenUIBlock>`.
+
+`<OpenUIBlock>` wraps the `@openuidev/react-lang` `<Renderer>` with:
+
+- `library={openUILibrary}`
+- `response={segment.content}`
+- `isStreaming` passed from the chat message
+- `onAction`, `onStateUpdate`, `onError`, and `onParseResult` callbacks
+
+State is local to the renderer. `GenerativeTextRenderer` keeps a
+`Record<blockId, state>` map, where `blockId` is the message id plus the segment
+index. `Renderer.onStateUpdate` writes into that map, and the stored state is
+passed back as `initialState` on later renders. This preserves an open switch, a
+typed input, or a selected option when the parent message list re-renders. The
+source program remains the only persisted representation; there is no separate
+OpenUI message part in `@workspace/pi-protocol`.
+
+### Actions and fallback behavior
+
+When a component triggers an action, `getActionMessage` decides what reaches
+chat:
+
+- `OpenUrl` produces no chat message.
+- `ContinueConversation` produces its `message` parameter when it is a non-empty
+  string.
+- Any other action produces `event.humanFriendlyMessage` when non-empty.
+
+The resulting string is passed to `onOpenUIAction`. In the app route that is
+wired to the same send path as a typed message, so a button can ask for a
+follow-up turn without user typing. Destructive action types are discouraged at
+the prompt level rather than blocked by the renderer.
+
+Failure handling is layered:
+
+- No OpenUI fence: plain Markdown, no parser involvement.
+- Fence body without `root =`: Markdown code block.
+- Unknown component, wrong arity, or bad prop type: parser or runtime error.
+- Unresolved reference: reported after streaming ends.
+- During streaming: unresolved-reference errors are suppressed so partial
+  programs do not flash an error panel.
+- Any final error: `<OpenUIDiagnostics>` shows a summary, the JSON error list,
+  and the raw model output.
+
+If OpenUI is unavailable or a message is entirely prose, the message still
+renders through the normal Markdown path. The feature degrades to text, not to a
+broken message.
+
+```mermaid
+flowchart LR
+    Mode["Turn mode"] --> Prompt["buildOpenUIPrompt(mode)"]
+    Prompt --> Model["Pi model"]
+    Model -->|"assistant text part"| Text["Message text with fenced block"]
+    Text --> Segment["segmentOpenUIContent()"]
+    Segment -->|"markdown"| Markdown["Markdown renderer"]
+    Segment -->|"openui"| Block["OpenUIBlock"]
+    Block --> Renderer["@openuidev/react-lang Renderer"]
+    Renderer --> Library["openUILibrary (Zod components)"]
+    Renderer -->|"state update"| State["stateByBlock[messageId:index]"]
+    Renderer -->|"action event"| Action["onOpenUIAction(message)"]
+    Action --> Send["Send follow-up chat turn"]
+    Renderer -->|"parse or runtime error"| Diagnostics["OpenUIDiagnostics"]
+```
+
+### Supported components
+
+The library maps OpenUI names to hax-design primitives. Names and signatures
+must match `openui-signatures.ts`.
+
+| Group | Components |
+| --- | --- |
+| Layout | `Root`, `Stack`, `Grid`, `Group`, `Divider` |
+| Text | `Heading`, `Text`, `List`, `CodeBlock`, `KeyValue` |
+| Status and data | `Badge`, `Metric`, `ProgressBar`, `Table`, `BarChart` |
+| Containers | `Card`, `Callout` |
+| Interactive | `Button`, `Input`, `Select`, `Switch`, `Modal` |
+
+Component props are validated with Zod at parse time. `BarChart` uses Recharts
+through the hax-design chart primitives. Exact signatures and rendering details
+live in `packages/hax-design/openui.md`.
+
+### Tests
+
+| Test | Coverage |
+| --- | --- |
+| `packages/pi-protocol/src/__tests__/openui-prompt.test.ts` | Fence rule, `Root`, `Button`, reactive-state rules, plan-mode Markdown-first rule |
+| `packages/hax-design/src/components/openui/__tests__/openui-utils.test.ts` | Wrapper stripping, `root =` detection, mixed segmentation |
+| `packages/hax-design/src/components/openui/__tests__/openui-library.test.tsx` | Library parsing and component rendering |
+| `packages/hax-design/src/components/openui/__tests__/openui-renderer.test.tsx` | Mixed Markdown and OpenUI static rendering |
+| `apps/web/e2e/openui-state-sync.e2e.ts` | Streamed dashboard, switch toggling, reactive metric visibility |
+
+The E2E test mocks model, session, resource, and chat endpoints, streams an
+OpenUI dashboard with a `Switch` bound to a reactive variable, verifies that two
+metrics are visible, toggles the switch, and verifies that both metrics
+disappear. Screenshots are written through `testInfo.outputPath()`.
+
+## Integration points
+
+- `apps/web/src/lib/pi/mode-context-prompts.ts` appends the OpenUI prompt to the
+  agent and plan-execution mode context, and appends the plan variant when plan
+  mode is active without execution. Mode behavior is described in
+  `features/modes-and-plan-mode.md`.
+- `packages/hax-design/src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx`
+  passes `GenerativeTextRenderer` as the chat `TextRenderer`.
+- `apps/web/src/routes/index.tsx` wires `onOpenUIAction` to the normal message
+  send path.
+- `apps/web/src/lib/pi/server-chat-stream.ts` and the NDJSON chat API deliver
+  the assistant text that contains the fenced block. No server-side OpenUI
+  parsing exists.
+- `packages/pi-protocol/src/openui-signatures.ts` must be regenerated when the
+  library changes; the generated file is not hand-edited.
 
 ## Key source files
 
 | File | Role |
-|---|---|
-| `packages/hax-design/src/components/openui/openui-renderer.tsx` | Main renderer: segments content, renders OpenUI blocks with error diagnostics |
-| `packages/hax-design/src/components/openui/openui-library.tsx` | Custom component library with 23 registered components |
-| `packages/hax-design/src/components/openui/openui-utils.ts` | Content segmentation and fence detection utilities |
-| `packages/hax-design/src/components/openui/tones.ts` | Tone classes (default, info, success, warning, danger) for OpenUI components |
-
-## How it works
-
-### Content segmentation
-
-The Pi agent emits OpenUI programs inside fenced code blocks:
-
-````markdown
-Some explanatory text.
-
-```openui
-root = Stack(
-  children: [
-    Heading(text: "Results", level: 2),
-    Card(title: "Analysis", content: ...)
-  ]
-)
-```
-
-More text.
-````
-
-The `segmentOpenUIContent()` function in `openui-utils.ts` splits the assistant's text into alternating markdown and OpenUI segments:
-
-1. Detects fenced blocks with `openui` or `openui-lang` language tags.
-2. Strips the fence markers and passes only the program content.
-3. If the entire content is a single OpenUI program, returns a single segment.
-4. Returns an array of `{ type: "markdown" | "openui", content: string }` segments.
-
-The `stripOpenUIWrapper()` function removes fence markers, and `isOpenUIProgram()` checks if the content starts with `root =`.
-
-### Rendering pipeline
-
-The `GenerativeTextRenderer` component in `openui-renderer.tsx` handles rendering:
-
-1. Calls `segmentOpenUIContent()` to split content into segments.
-2. For markdown segments: renders with the standard `Markdown` component.
-3. For OpenUI segments: renders with `OpenUIBlock`, which wraps `@openuidev/react-lang`'s `Renderer` component.
-4. Each OpenUI block maintains its own state via `stateByBlock`, keyed by `{messageId}:{index}`.
-5. Action events (button clicks, interactions) trigger `onOpenUIAction` callbacks that send messages back to the chat.
-
-### Component library
-
-The OpenUI component library (`openui-library.tsx`) is created via `@openuidev/react-lang`'s `createLibrary()`. It includes 23 components:
-
-| Component | Description |
-|---|---|
-| `Root` | Top-level container (required root component) |
-| `Stack` | Flexbox layout for children (row or column) |
-| `Grid` | CSS grid layout with configurable columns |
-| `Group` | Wrapping horizontal group for items |
-| `Heading` | Section heading (levels 1-4) |
-| `Text` | Body text with tone and size variants |
-| `Button` | Interactive button that triggers actions or messages |
-| `Input` | State-bound text input with reactive value |
-| `Select` | Dropdown selector with reactive state binding |
-| `Switch` | Toggle switch bound to boolean reactive state |
-| `Card` | Chat-sized card container with tone and width variants |
-| `Badge` | Small status badge with tone variants |
-| `Callout` | Highlighted note with Alert styling and tone variants |
-| `KeyValue` | Single label/value row |
-| `Metric` | Compact KPI metric card |
-| `ProgressBar` | Progress indicator with label |
-| `List` | Bulleted or numbered text list |
-| `CodeBlock` | Preformatted code or command output |
-| `Table` | Data table with columns and rows |
-| `BarChart` | Bar chart using Recharts for data visualization |
-| `Divider` | Horizontal divider with optional label |
-| `Modal` | Overlay dialog bound to boolean reactive state |
-
-### Tone system
-
-The tone system (`tones.ts`) provides semantic status coloring for components:
-
-- **Default**: Neutral card/background styling.
-- **Info**: Blue-tinted border and background.
-- **Success**: Green-tinted border and background.
-- **Warning**: Yellow/amber-tinted border and background.
-- **Danger**: Red-tinted border and background (uses destructive variants).
-
-Each component accepts a `tone` prop with appropriate styling applied through `toneClasses`, `textToneClasses`, and `badgeToneClasses` maps.
-
-### Reactive state
-
-OpenUI supports reactive state binding through `@openuidev/react-lang`'s `reactive()` and `useStateField()`:
-
-```openui
-root = Stack(children: [
-  Input(name: "query", value: searchQuery, placeholder: "Search..."),
-  Button(label: "Submit", action: "Search for {searchQuery}")
-])
-```
-
-The `useStateField` hook creates a two-way binding between the UI component and a named state variable. Changes propagate automatically.
-
-### Error handling
-
-The `OpenUIBlock` component catches and displays errors at two levels:
-
-1. **Parse/validation errors**: Reported via `onError` callback from the Renderer (warnings about unresolved references, etc.).
-2. **Runtime errors**: Set via `runtimeErrors` state.
-
-The `OpenUIDiagnostics` component renders error summaries in a collapsible red-bordered section with the raw AI-generated output for debugging.
-
-### Action callbacks
-
-When a user interacts with an OpenUI component (e.g., clicks a button), the `onAction` handler extracts the action message:
-
-- `OpenUrl` actions: ignored (no automatic URL opening).
-- `ContinueConversation` actions: uses the message parameter.
-- All other actions: uses `humanFriendlyMessage` as the message.
-
-The extracted message is passed to the parent `onOpenUIAction` callback, which sends it back to the chat as a new user message.
-
-## Integration points
-
-- **Pi runtime**: The Pi agent's system prompt includes an OpenUI prompt constructed via `buildOpenUIPrompt()` from `@workspace/pi-protocol/openui-prompt`. This instructs the agent on when and how to emit OpenUI programs.
-- **Chat streaming**: OpenUI blocks are rendered within the chat message stream. The `GenerativeTextRenderer` replaces the standard markdown renderer for assistant messages.
-- **Plan execution**: The execution context prompt includes an OpenUI prompt for plan progress visualization.
-- **Signature generation**: OpenUI prompt signatures are regenerated with `pnpm generate:openui-signatures`, which writes to `packages/pi-protocol/src/openui-signatures.ts`.
+| --- | --- |
+| `packages/pi-protocol/src/openui-prompt.ts` | Prompt modes, rules, examples, `buildOpenUIPrompt` |
+| `packages/pi-protocol/src/openui-signatures.ts` | Generated component signatures used by the prompt |
+| `packages/pi-protocol/src/index.ts` | Public export of the prompt builder and mode type |
+| `packages/hax-design/src/components/openui/openui-utils.ts` | Fence stripping, program detection, segmentation |
+| `packages/hax-design/src/components/openui/openui-renderer.tsx` | `GenerativeTextRenderer`, `OpenUIBlock`, diagnostics |
+| `packages/hax-design/src/components/openui/openui-library.tsx` | Component definitions, Zod schemas, library instance |
+| `packages/hax-design/src/components/openui/inline-renderer.tsx` | Re-export used by the product shell |
+| `packages/hax-design/src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx` | Wiring of the renderer into chat |
+| `apps/web/src/lib/pi/mode-context-prompts.ts` | Mode-specific prompt injection |
+| `apps/web/e2e/openui-state-sync.e2e.ts` | Reactive state end-to-end check |
 
 ## Entry points for modification
 
-- To add a new OpenUI component: define it with `defineComponent()` and register it in the library array in `packages/hax-design/src/components/openui/openui-library.tsx`.
-- To change the rendering pipeline or error display: edit `packages/hax-design/src/components/openui/openui-renderer.tsx`.
-- To change content segmentation logic: edit `packages/hax-design/src/components/openui/openui-utils.ts`.
-- To add or modify tone classes: edit `packages/hax-design/src/components/openui/tones.ts`.
-- To change the Pi agent's OpenUI prompt: edit `packages/pi-protocol/src/openui-prompt.ts`.
+- Add or change prompt rules in
+  `packages/pi-protocol/src/openui-prompt.ts`; update the prompt test.
+- Add a component in
+  `packages/hax-design/src/components/openui/openui-library.tsx`, then run
+  `pnpm generate:openui-signatures` and update the library tests.
+- Change fence syntax or fallback behavior in
+  `packages/hax-design/src/components/openui/openui-utils.ts`.
+- Change state retention or diagnostics in
+  `packages/hax-design/src/components/openui/openui-renderer.tsx`.
+- Change mode routing in `apps/web/src/lib/pi/mode-context-prompts.ts`.
+
+## Related links
+
+- [OpenUI renderer](../packages/hax-design/openui.md)
+- [Modes and plan mode](./modes-and-plan-mode.md)
+- [Chat](./chat.md)
+- [Agent elements](../packages/hax-design/agent-elements.md)
+- [Transcript and events](../primitives/transcript-and-events.md)
