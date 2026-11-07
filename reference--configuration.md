@@ -47,7 +47,6 @@ Runtime capacity is capped at 50 concurrent sessions (`MAX_CONCURRENT_RUNTIMES`)
 | `AUTH_DATABASE_PATH` | No | Local Better Auth SQLite path |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | No | Google login; hidden when absent |
 | `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH` | No | Force auth on the chat runtime without other hosted markers |
-| `FLEET_PI_CHAT_RUNTIME_CORS_ORIGINS` | Legacy | Comma-separated browser origins for the Function runtime |
 
 `BETTER_AUTH_SECRET` remains required under Managed Auth because BYOK provider keys are encrypted with AES-256-GCM derived from it. Losing the secret makes stored provider keys unreadable.
 
@@ -118,7 +117,7 @@ Without the key, capture calls are no-ops. Analytics is browser-only.
 
 The Worker is named `fleet-pi-web` and runs with `nodejs_compat` on compatibility date `2026-10-09`. The Durable Object class `UserPiDurable` is exported with SQLite storage. Preview deployments bind the same class but use a separate trust zone and an allowlisted secret set.
 
-There is no R2 binding. Neon Object Storage is limited to the private `fleet-pi-spike` proof bucket and is not used for transcripts or `agent-workspace`.
+There is no R2 binding. Neon Object Storage is limited to the private `fleet-pi-spike` proof bucket declared in `neon.ts` (`preview.buckets`) and is not used for transcripts or `agent-workspace`. The bucket name is historical; it has nothing to do with the removed Durable Object spike route.
 
 ## Pi settings
 

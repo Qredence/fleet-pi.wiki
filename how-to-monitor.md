@@ -130,7 +130,7 @@ pnpm verify-deployment-readiness
 
 The check validates required secrets, database roles, RLS, migrations, trust-zone markers, and preview isolation. It fails closed on missing Cloudflare credentials and on owner-role runtime URLs.
 
-For a release, the sequence is documented in `docs/runbooks/deployment-release-gate.md`. The `cloudflare-release-gate` CI job enforces the same checks.
+For a release, the sequence is documented in `docs/runbooks/deployment-release-gate.md`. The `cloudflare-release-gate` CI job in `.github/workflows/ci.yml` and the `deploy-readiness` job in `.circleci/config.yml` enforce the same checks. The CircleCI job needs no credentials; its migration probes self-skip unless `FLEET_PI_CHAT_MIGRATION_DATABASE_URL` is set in the CircleCI project.
 
 ## What is missing
 

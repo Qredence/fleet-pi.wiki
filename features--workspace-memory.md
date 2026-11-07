@@ -14,8 +14,8 @@ the agent starts reading files.
 The canonical transcript is separate. A Pi JSONL file or a hosted `UserPiDurable`
 transcript records what was said; `agent-workspace/memory/` records what should
 still be true later. The workspace contract, seeding policy, and section kinds
-are defined in `systems/workspace-system.md` and
-`primitives/agent-workspace-contract.md`.
+are defined in [workspace-system](systems--workspace-system) and
+[agent-workspace-contract](primitives--agent-workspace-contract).
 
 ## Key abstractions
 
@@ -161,7 +161,7 @@ flowchart TD
 
 - `apps/web/src/lib/pi/mode-context-prompts.ts` composes the mode prompt that
   follows the workspace boot section. Mode boundaries are covered in
-  `features/modes-and-plan-mode.md`.
+  [modes-and-plan-mode](features--modes-and-plan-mode).
 - `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts` seeds missing stubs
   and computes workspace health without overwriting existing files.
 - `apps/web/src/lib/workspace/server.ts` owns tree, file, item, search, and
@@ -171,7 +171,7 @@ flowchart TD
 - `.pi/extensions/workspace-context.ts`, `.pi/extensions/workspace-index.ts`, and
   `.pi/extensions/workspace-write.ts` are the runtime bridge between Pi turns
   and the durable workspace. Extension loading is described in
-  `systems/extensions.md`.
+  [extensions](systems--extensions).
 - Daytona mounts only `agent-workspace/` at the sandbox workspace path, so the
   same memory files travel with the user's sandbox.
 

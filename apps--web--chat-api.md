@@ -2,7 +2,7 @@
 
 Active contributors: Zachary Bensalem
 
-The Chat API provides the core HTTP and streaming endpoints for Fleet Pi, centered on `POST /api/chat`. It enables real-time interaction with the Pi agent using newline-delimited JSON (NDJSON) streaming. The endpoint coordinates request authentication, session ownership validation, PII scrubbing, turn queuing, and execution routing between the hosted Cloudflare Durable Object and the local Pi runtime.
+The Chat API provides the core HTTP and streaming endpoints for Fleet Pi, centered on `POST /api/chat`. It enables real-time interaction with the Pi agent using newline-delimited JSON (NDJSON) streaming. The endpoint coordinates request authentication, session ownership validation, PII scrubbing, turn queuing, and execution routing between the hosted Cloudflare Durable Object and the local Pi runtime. Every endpoint is a TanStack Start file route that calls a handler directly, so there is no shared HTTP router, dispatcher, or CORS layer between the route and the handler.
 
 ## Purpose
 
@@ -10,7 +10,7 @@ The Chat API abstracts conversational turn execution for web and programmatic cl
 
 ## Directory and Layout
 
-The Chat API routes and underlying handlers are distributed across:
+Chat API routes are TanStack Start file routes. Each route file declares `createFileRoute` with a `server.handlers` block and calls the handler for that endpoint: usually a shared function in `apps/web/src/lib/pi/chat-runtime/handlers/`, and for models, commands, resources, settings, and providers a module-local handler defined in the route file. There is no router or dispatcher layer.
 
 ```text
 apps/web/
@@ -36,18 +36,50 @@ apps/web/
 │       └── settings.ts       # GET, PATCH /api/chat/settings
 └── src/lib/pi/
     ├── chat-runtime/
-    │   ├── handlers/         # Reusable HTTP handlers
+    │   ├── handlers/         # Plain handler functions called by route files
     │   │   ├── post-chat.ts  # POST /api/chat handler logic
     │   │   ├── abort.ts      # Abort turn handler
+    │   │   ├── fork.ts       # Conversation fork handler
+    │   │   ├── new.ts        # New session handler
     │   │   ├── question.ts   # Interactive question handler
+    │   │   ├── resume.ts     # Session resume handler
+    │   │   ├── run.ts        # Single run provenance handler
+    │   │   ├── runs.ts       # Run list handler
     │   │   ├── session.ts    # Single session get/delete
     │   │   └── sessions.ts   # List sessions handler
-    │   └── router.ts         # Standalone router for legacy Neon Functions
+    │   ├── session-read.ts   # Hosted-first session read and local hydration
+    │   └── session-request.ts # Session body parsing and ownership checks
     ├── handle-chat-turn.ts   # Local JSONL turn orchestrator
     ├── server-chat-stream.ts # Pi event translation to ChatStreamEvent
+    ├── provenance-query.ts   # Provenance response builders
+    ├── run-provenance.ts     # Run provenance recording
     └── durable/
-        └── hosted-agent-turn.ts # Worker-to-Durable Object dispatcher
+        ├── hosted-agent-turn.ts # Worker-to-Durable Object dispatcher
+        └── user-pi-durable.ts   # The Durable Object itself
 ```
+
+## Route Inventory
+
+| Method | Path | Source File |
+| --- | --- | --- |
+| `POST` | `/api/chat` | `apps/web/src/routes/api/chat.ts` |
+| `POST` | `/api/chat/abort` | `apps/web/src/routes/api/chat/abort.ts` |
+| `DELETE` | `/api/chat/account` | `apps/web/src/routes/api/chat/account.ts` |
+| `GET` | `/api/chat/commands` | `apps/web/src/routes/api/chat/commands.ts` |
+| `POST` | `/api/chat/fork` | `apps/web/src/routes/api/chat/fork.ts` |
+| `GET` | `/api/chat/models` | `apps/web/src/routes/api/chat/models.ts` |
+| `POST` | `/api/chat/models/discover` | `apps/web/src/routes/api/chat/models.discover.ts` |
+| `POST` | `/api/chat/new` | `apps/web/src/routes/api/chat/new.ts` |
+| `GET` | `/api/chat/provenance` | `apps/web/src/routes/api/chat/provenance.ts` |
+| `GET`, `POST`, `DELETE` | `/api/chat/providers` | `apps/web/src/routes/api/chat/providers.ts` |
+| `POST` | `/api/chat/question` | `apps/web/src/routes/api/chat/question.ts` |
+| `GET` | `/api/chat/resources` | `apps/web/src/routes/api/chat/resources.ts` |
+| `POST` | `/api/chat/resume` | `apps/web/src/routes/api/chat/resume.ts` |
+| `GET` | `/api/chat/run` | `apps/web/src/routes/api/chat/run.ts` |
+| `GET` | `/api/chat/runs` | `apps/web/src/routes/api/chat/runs.ts` |
+| `GET`, `DELETE` | `/api/chat/session` | `apps/web/src/routes/api/chat/session.ts` |
+| `GET` | `/api/chat/sessions` | `apps/web/src/routes/api/chat/sessions.ts` |
+| `GET`, `PATCH` | `/api/chat/settings` | `apps/web/src/routes/api/chat/settings.ts` |
 
 ## `POST /api/chat` Request Contract
 
@@ -72,6 +104,7 @@ export type ChatRequest = {
 1. **Identity Sanitization**: Any client-supplied `userId` or `userEmail` in the JSON body is unconditionally deleted. The authenticated identity resolved by `withAuthenticatedChatRequest` (`apps/web/src/lib/auth/chat-api-auth.ts`) is assigned to the body.
 2. **PII Sanitization**: Prompt strings pass through `sanitizePii` (`apps/web/src/lib/pii/sanitizer.ts`), masking sensitive email addresses and phone numbers before dispatching to model providers or logging.
 3. **Ownership Verification**: `enforceChatSessionOwnership` confirms that the requesting user owns the session referenced by `sessionId` or `sessionFile`. If ownership fails, the request immediately terminates with `403 Forbidden` or `404 Not Found`.
+4. **Auth Gate**: `isChatAuthRequired` (`apps/web/src/lib/auth/chat-api-auth.ts`) requires auth on Cloudflare deployments, when Neon Managed Auth is configured, or when `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH=1` is set explicitly.
 
 ## NDJSON Event Framing
 
@@ -113,7 +146,7 @@ sequenceDiagram
         Durable->>Engine: Run turn in DO
         Engine-->>Durable: Pi events (text, tool, thinking)
         Durable-->>Client: Stream NDJSON frames (start, delta, tool, done)
-    else Local JSONL or Legacy Session
+    else Local JSONL Session
         API->>Local: handleChatTurn()
         Local->>Engine: currentSession.prompt()
         Engine-->>Local: Pi events
@@ -186,7 +219,8 @@ The handler `questionChatHandler` (`apps/web/src/lib/pi/chat-runtime/handlers/qu
 | `postChatHandler` | `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Entry point for `POST /api/chat`, validating input and dispatching turns. |
 | `handleChatTurn` | `apps/web/src/lib/pi/handle-chat-turn.ts` | Turn orchestrator yielding `ChatStreamEvent` frames for local/JSONL sessions. |
 | `streamHostedAgentTurn` | `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Connects Worker requests to the `UserPiDurable` Durable Object. |
-| `createNdjsonResponse` | `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Constructs standard streaming HTTP responses with correct headers. |
+| `createNdjsonResponse` | `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Module-private helper that builds the streaming NDJSON response with its headers. |
+| `readOrHydrateSession` | `apps/web/src/lib/pi/chat-runtime/session-read.ts` | Reads a hosted durable session, or hydrates the local Pi session otherwise. |
 | `answerChatQuestion` | `apps/web/src/lib/pi/server-runtime.ts` | Resolves interactive user answers to agent questionnaires and plan prompts. |
 
 ## Key Source Files
@@ -201,9 +235,9 @@ The handler `questionChatHandler` (`apps/web/src/lib/pi/chat-runtime/handlers/qu
 
 ## Entry Points for Modification
 
-- **Adding a New Stream Frame Type**: Declare the type in `packages/pi-protocol/src/chat-protocol.ts`, update `ChatStreamEventSchema` in `chat-protocol.zod.ts`, map the event in `apps/web/src/lib/pi/server-chat-stream.ts`, and handle the frame in the client reducer `apps/web/src/lib/pi/chat-stream-state.ts`.
+- **Adding a New Stream Frame Type**: Declare the type in `packages/pi-protocol/src/chat-protocol.ts`, update `ChatStreamEventSchema` in `packages/pi-protocol/src/chat-protocol.zod.ts`, map the event in `apps/web/src/lib/pi/server-chat-stream.ts`, and handle the frame in the client reducer `apps/web/src/lib/pi/chat-stream-state.ts`.
 - **Modifying Turn Abort Logic**: Update `abortChatHandler` in `apps/web/src/lib/pi/chat-runtime/handlers/abort.ts` or the Durable Object handler `#abortAgentTurn` in `apps/web/src/lib/pi/durable/user-pi-durable.ts`.
-- **Adding Chat Sub-Resources**: Add a route file in `apps/web/src/routes/api/chat/` and a corresponding handler in `apps/web/src/lib/pi/chat-runtime/handlers/`.
+- **Adding Chat Sub-Resources**: Add a route file in `apps/web/src/routes/api/chat/` that calls a handler in `apps/web/src/lib/pi/chat-runtime/handlers/`. Route files are the only mount point; nothing else needs registering.
 
 ## Related Links
 

@@ -18,6 +18,17 @@ flowchart LR
 
 `apps/web` depends on both workspace packages. `hax-design` depends on `pi-protocol` for shared types. `pi-protocol` depends on neither and has no React dependency, which is what keeps it safe to import in the browser and in server code.
 
+## Direct dependency footprint
+
+| Manifest | Direct dependencies and devDependencies |
+| --- | ---: |
+| Root `package.json` | 16 |
+| `apps/web/package.json` | 49 |
+| `packages/hax-design/package.json` | 32 |
+| `packages/pi-protocol/package.json` | 7 |
+
+The root manifest carries the shared toolchain: `turbo`, `typescript`, `vite-plus`, `husky`, `lint-staged`, `syncpack`, `knip`, `jscpd`, and the Neon CLI. Removing the ESLint and Prettier trees took about a dozen entries out of the root and every workspace manifest; adding `vite-plus` put one back.
+
 ## Runtime dependencies
 
 ### Agent runtime
@@ -41,7 +52,7 @@ The Pi packages are pinned to the `1.2.0` line in several places. `pi-durable` a
 | `@tanstack/react-router` | File-based routing |
 | `@tanstack/react-query` | Client data fetching |
 | `vite` | Dev server and build |
-| `nitro` | Server build target |
+| `nitro` | Server build target, transitive through TanStack Start |
 | `react`, `react-dom` | React 19 |
 
 The Cloudflare build swaps the server target through `FLEET_PI_TARGET=cloudflare` and `@cloudflare/vite-plugin`. Route generation is owned by `@tanstack/router-plugin`; `src/routeTree.gen.ts` is generated and must not be edited.
@@ -87,7 +98,7 @@ The Daytona SDK is dynamically imported where possible so the Worker bundle does
 | `next-themes` | Theme switching |
 | `@fontsource-variable/inter` | Inter Variable font |
 
-OpenUI uses `@openuidev/lang-core` and `@openuidev/react-lang`. The project deepens its own library in `packages/hax-design/src/components/openui/` rather than adopting `@openuidev/react-ui`.
+OpenUI uses `@openuidev/lang-core` ^1.1.0 and `@openuidev/react-lang` ^1.1.0, upgraded from the 0.2.x line on 2026-11-07 (`46ca6b52`). The project deepens its own library in `packages/hax-design/src/components/openui/` rather than adopting `@openuidev/react-ui`. Lang 1.1 changed the action model: one action is a bare step, several run in order inside `Action([...])`, generated UI cannot call host tools, and `@OpenUrl` is ignored by the host. `packages/hax-design/src/components/openui/openui-library.tsx` exports `triggerButtonAction(triggerAction, label, action)` for that shape.
 
 ### Observability
 
@@ -102,10 +113,9 @@ OpenUI uses `@openuidev/lang-core` and `@openuidev/react-lang`. The project deep
 
 | Tool | Role |
 | --- | --- |
-| `turbo` | Task runner across workspaces |
-| `typescript` | Type checking, version 6 |
-| `eslint` | Linting, flat config |
-| `prettier` + `prettier-plugin-tailwindcss` | Formatting and class sorting |
+| `turbo` | Task runner across workspaces, ^2.11.10 |
+| `typescript` | Type checking, ^7.0.2 |
+| `vite-plus` | The `vp` CLI: Oxlint and Oxfmt in one static-analysis host, pinned at 1.4.0 |
 | `vitest` | Unit and Worker tests |
 | `@vitest/coverage-v8` | Coverage |
 | `@playwright/test` | End-to-end tests |
@@ -119,7 +129,11 @@ OpenUI uses `@openuidev/lang-core` and `@openuidev/react-lang`. The project deep
 | `@cloudflare/vitest-plugin` | Worker test environment |
 | `rollup-plugin-visualizer` | Bundle report |
 
-`pnpm tech-debt` runs `scripts/scan-tech-debt.sh`. `pnpm validate-agents-md` executes every backticked `pnpm` command in `AGENTS.md` to ensure the instructions still work.
+ESLint, Prettier, `prettier-plugin-tailwindcss`, and `@typescript-eslint/*` were removed on 2026-11-01 (`fe5d5d1d`). Format and lint policy now lives only in the `fmt` and `lint` blocks of the root `vite.config.ts`, and `.syncpackrc` marks the retired packages `isBanned`. Root scripts map to it: `pnpm lint` is `vp check --no-fmt`, `pnpm format` is `vp fmt`, and `pnpm format:check` is `vp fmt --check`.
+
+`tsx` was replaced by `vpx` from `vite-plus` for TypeScript scripts (`7e533f18`). Scripts such as `generate:openapi`, `chat:migrate`, and `verify-deployment-readiness` invoke `vpx <script>.ts`.
+
+`pnpm tech-debt` runs `scripts/scan-tech-debt.sh`. `pnpm validate-agents-md` executes every backticked `pnpm` command in `AGENTS.md` to ensure the instructions still work. `pnpm guard:no-eslint-prettier` fails if a retired config file reappears.
 
 ## Dependency overrides
 
@@ -152,10 +166,12 @@ The `diff` override handles GHSA-73rr-hh4g-fpgx, a low-severity advisory arrivin
 
 | Runtime | Version |
 | --- | --- |
-| Node | `>=22.19` |
+| Node | 24.22.2 (`.nvmrc`); `engines` allows `^22.18.0 \|\| ^24.11.0 \|\| >=26.0.0` |
 | pnpm | `11.1.3` |
+| TypeScript | `^7.0.2` |
 | Worker compatibility date | `2026-10-09` |
 | Worker flag | `nodejs_compat` |
+| CircleCI image | `cimg/node:24.22.2` |
 
 The Cloudflare build must keep `tslib@2` beside traced `@daytona/*` packages. A `tslib@1` copy breaks decorators at runtime.
 

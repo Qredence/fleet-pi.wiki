@@ -26,10 +26,22 @@ Fleet Pi's chat architecture provides high-transparency agent interaction withou
 | **`ChatStreamSnapshot`** | `{ messages, activityLabel, planLabel, queue, sessionMetadata }` | `apps/web/src/lib/pi/chat-stream-state.ts` | Client reducer state holding active transcript and operational status |
 | **`QueueState`** | `{ steering: string[], followUp: string[] }` | `packages/pi-protocol/src/chat-protocol.ts` | Queued prompts held by the runtime while an agent turn is actively executing |
 | **`ChatWorkspaceStatus`** | `{ toolsAvailable: boolean, reason?: string }` | `packages/pi-protocol/src/chat-protocol.ts` | Tool readiness status sent on turn start (e.g. sandbox warming) |
-| **`PendingQuestion`** | In-flight questionnaire prompt | `apps/web/src/lib/pi/plan-questionnaire.ts` | Awaiting promise blocking agent execution until user provides input |
+| **`PendingQuestion`** | In-flight questionnaire prompt (module-local type plus the `pendingQuestions` map) | `apps/web/src/lib/pi/plan-questionnaire.ts` | Awaiting promise blocking agent execution until user provides input |
 | **`StoredChatSessions`** | `Record<"normal" \| "harness", ChatSessionMetadata>` | `apps/web/src/lib/pi/use-chat-storage.ts` | Browser localStorage session pointers segregated by operational scope |
+| **`normalizeSessionLabel`** | `(label: string) => string` | `packages/pi-protocol/src/session-label.ts` | Trims whitespace and collapses exact half-string duplication, so `"abcabc"` becomes `"abc"` |
 
 ## How it works
+
+### Two runtimes behind one route
+
+`apps/web/src/routes/api/chat.ts` is a TanStack Start file route whose `POST` handler calls `postChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` directly. There is no intermediate runtime router and no separate deployable unit: `apps/web` is the only Worker, and every API endpoint is a file route under `apps/web/src/routes/`.
+
+`postChatHandler` picks one of two turn runtimes. On Cloudflare, a session that is not addressed by a local `sessionFile` and not carrying a non-`durable:` id goes to the hosted runtime; everything else stays local. The predicate is `isLegacyChatSession` in `apps/web/src/lib/pi/durable/durable-session.ts`.
+
+- **Local JSONL.** `handleChatTurn` in `apps/web/src/lib/pi/handle-chat-turn.ts` runs the Pi session in the Worker, appends to Pi JSONL session files, and maps Pi events to NDJSON frames through `apps/web/src/lib/pi/server-chat-stream.ts`. This is the path for local development and for any session addressed by `sessionFile` or a non-`durable:` id.
+- **Hosted.** `streamHostedAgentTurn` in `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` forwards the turn to the user's `UserPiDurable` Durable Object, which owns the transcript in SQLite. This is the path on Cloudflare for `durable:` session ids.
+
+The other chat handlers are plain functions in the same directory, `abort`, `fork`, `new`, `post-chat`, `question`, `resume`, `run`, `runs`, and `session`, mounted by their own routes under `apps/web/src/routes/api/chat/`.
 
 ### Sequence diagram: from browser to transcript
 
@@ -41,8 +53,8 @@ sequenceDiagram
     participant Hooks as usePiChat / Messaging
     participant Reducer as applyChatStreamEvent
     participant Client as chatClient (HTTP)
-    participant Route as /api/chat Handler
-    participant Runtime as Pi Runtime / DO
+    participant Route as POST /api/chat
+    participant Runtime as postChatHandler / handleChatTurn or UserPiDurable
     participant Transcript as AgentChat / MessageList
 
     User->>Composer: Types prompt & submits
@@ -167,7 +179,7 @@ Users can halt an active turn at any time using `ChatStopControl`:
 2. `usePiChat.stop()` immediately cancels the client-side `AbortController` (`abortRef.current?.abort()`), closing the HTTP fetch stream.
 3. Concurrently, a beacon request is posted to `POST /api/chat/abort` via `client.abortSession(sessionMetadata)`.
 4. The server signals the active session's abort controller (`currentSession.abort()`), which halts tool execution and subagent processes.
-5. In local JSONL mode, `sendTerminalFrame` sends a terminal `done` frame with `stopReason: "aborted"` containing partial text generated prior to the interrupt, ensuring no work is lost from the transcript.
+5. On the local JSONL runtime, `sendTerminalFrame` in `apps/web/src/lib/pi/server-chat-stream.ts` sends a terminal `done` frame with `stopReason: "aborted"` containing partial text generated prior to the interrupt, ensuring no work is lost from the transcript.
 
 ### Question bar
 
@@ -187,8 +199,9 @@ Fleet Pi maintains resilient session continuity across browser reloads:
 - **Scoped localStorage:** `useChatStorage` (`apps/web/src/lib/pi/use-chat-storage.ts`) isolates session pointers into two separate scopes: `normal` (shared by `agent` and `plan` modes) and `harness` (dedicated to workspace architecture). This guarantees that switching to Harness mode will not pollute general repository coding sessions.
 - **Hydration on mount:** On initial load, `usePiChat` reads the stored pointer from `localStorage` (`fleet-pi-chat-sessions`) and invokes `client.loadSession(storedSession)`.
 - **Self-healing reset:** If a referenced session file is deleted, missing, or belongs to another user, `hydrateChatSession` silently recovers by initializing a fresh session (`sessionReset: true`), avoiding modal error states.
-- **Session listing & switching:** The sessions menu queries `GET /api/chat/sessions`, allowing users to switch between previous conversations via `resumeSession`.
+- **Session listing & switching:** The sessions menu queries `GET /api/chat/sessions`, allowing users to switch between previous conversations via `resumeSession`. Each row's `firstMessage` runs through `normalizeSessionLabel` from `packages/pi-protocol/src/session-label.ts` in `apps/web/src/lib/pi/server-sessions.ts`, and the active label in `apps/web/src/lib/pi/use-chat-view.ts` uses the same helper.
 - **Session forking:** Users can duplicate an existing conversation using `forkSession`. The client posts to `POST /api/chat/fork`, duplicating the conversation history up to the active turn and continuing in a new branched session ID.
+- **Runtime split:** Local sessions round-trip through Pi JSONL files served by `apps/web/src/lib/pi/server-sessions.ts`. Hosted sessions carry a `durable:` id, and their transcript lives only in `apps/web/src/lib/pi/durable/user-pi-durable.ts`.
 
 ## Integration points
 
@@ -196,8 +209,8 @@ Fleet Pi maintains resilient session continuity across browser reloads:
 - **Transcript presentation:** `FleetPiAgentChat` and `AgentChat` in `packages/hax-design/src/components/agent-elements/agent-chat.tsx`.
 - **Client state orchestration:** `usePiChat` (`apps/web/src/lib/pi/use-pi-chat.ts`) and messaging loop `usePiChatMessaging` (`apps/web/src/lib/pi/use-pi-chat-messaging.ts`).
 - **Wire schemas:** `packages/pi-protocol/src/chat-protocol.ts` and `packages/pi-protocol/src/chat-protocol.zod.ts`.
-- **API routes:** `apps/web/src/routes/api/chat.ts` and handlers under `apps/web/src/lib/pi/chat-runtime/handlers/`.
-- **Durable Objects:** `apps/web/src/lib/pi/durable/user-pi-durable.ts` on Cloudflare Workers.
+- **API route:** `apps/web/src/routes/api/chat.ts`, which calls `postChatHandler` in `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts`. Sibling handlers for abort, fork, new, question, resume, run, runs, and session live in the same directory.
+- **Durable Objects:** `apps/web/src/lib/pi/durable/user-pi-durable.ts` and the turn entry point `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` on Cloudflare Workers.
 
 ## Key source files
 
@@ -208,6 +221,10 @@ Fleet Pi maintains resilient session continuity across browser reloads:
 | `apps/web/src/lib/pi/use-pi-chat.ts` | Top-level React hook managing transcript state, session hydration, and action handlers |
 | `apps/web/src/lib/pi/use-pi-chat-messaging.ts` | Streaming loop handler, follow-up queueing, and stream error recovery |
 | `apps/web/src/lib/pi/chat-stream-state.ts` | Pure functional reducer (`applyChatStreamEvent`) mapping NDJSON frames into transcript snapshots |
+| `apps/web/src/lib/pi/handle-chat-turn.ts` | Local JSONL turn runtime: session lifecycle, Pi event translation, terminal frames |
+| `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Hosted turn runtime: forwards the turn to `UserPiDurable` and streams its NDJSON |
+| `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | `POST /api/chat` orchestration: auth, validation, runtime selection, provenance recorder |
+| `packages/pi-protocol/src/session-label.ts` | `normalizeSessionLabel` used for session list and active-session labels |
 | `apps/web/src/lib/pi/use-chat-storage.ts` | Scoped localStorage manager separating normal and harness session keys |
 | `apps/web/src/lib/pi/use-pending-question-bar.ts` | Inspector hook extracting pending questionnaire parts for the composer |
 | `apps/web/src/lib/pi/use-send-when-model-ready.ts` | Submission buffer preventing prompt dispatch prior to model catalog readiness |
@@ -216,7 +233,7 @@ Fleet Pi maintains resilient session continuity across browser reloads:
 
 ## Entry points for modification
 
-- **Adding a new slash command:** Add the command pattern to `slash-commands.ts` and implement client-side navigation or action handling in `apps/web/src/lib/pi/use-local-slash-actions.ts`.
+- **Adding a new slash command:** Add the command pattern to `apps/web/src/lib/pi/slash-commands.ts` and implement client-side navigation or action handling in `apps/web/src/lib/pi/use-local-slash-actions.ts`.
 - **Customizing stream event reduction:** Modify `applyChatStreamEvent` in `apps/web/src/lib/pi/chat-stream-state.ts` to transform or filter incoming NDJSON frames before they reach component state.
 - **Adding new tool card designs:** Implement the UI component under `packages/hax-design/src/components/agent-elements/tools/` and bind it into `PI_TOOL_RENDERERS` in `packages/hax-design/src/components/fleet-pi/pi/tool-renderers.tsx`.
 - **Modifying attachment behavior:** Extend `AttachedFile` / `AttachedImage` types and handlers in `packages/hax-design/src/components/agent-elements/input-bar.tsx`.

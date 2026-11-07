@@ -56,14 +56,17 @@ The repository uses squash-style merge commits with conventional prefixes (`feat
 | OpenUI signatures | `pnpm generate:openui-signatures` |
 | Generated docs | `pnpm generate:docs` |
 
-The full CI matrix is in `.github/workflows/ci.yml`: setup, lint, typecheck, syncpack, test, build, knip, jscpd, tech-debt, agents-md validation, e2e smoke, and the Cloudflare release gate.
+The full CI matrix is in `.github/workflows/ci.yml`: setup, lint, typecheck, syncpack, test, build, knip, jscpd, tech-debt, agents-md validation, e2e smoke, and the Cloudflare release gate. CircleCI mirrors those gates in `.circleci/config.yml` and adds the deployment-readiness job.
 
 ## Release process
 
 - Releases are tags on `main`. The latest tag at the time of this wiki is `v0.5.7` (2026-07-30).
 - Deployment uses `pnpm build:cloudflare` and `wrangler deploy`, gated by `pnpm verify-deployment-readiness`.
+- GitHub Actions auto-deploys the Worker on every `main` push through `.github/workflows/cloudflare.yml`.
+- CircleCI adds a separate, approval-gated production redeploy that records a deployment for tracking and rollback. It never runs unattended, so it cannot race the GitHub Actions deploy. It deploys the approved commit, which may not be `HEAD`.
+- Rollback uses `.circleci/rollback.yml`, which runs `wrangler rollback <version> --name fleet-pi-web --yes` and needs the `fleet-pi-deploy` context.
 - The release runbook is `docs/runbooks/deployment-release-gate.md`.
-- Migrations are separate from provisioning: `pnpm neon:deploy` provisions services; `pnpm auth:migrate` and `pnpm chat:migrate` apply schema and grants.
+- Migrations are separate from provisioning: `pnpm neon:deploy` provisions Managed Auth and AI Gateway; `pnpm auth:migrate` and `pnpm chat:migrate` apply schema and grants.
 - Owner-only repair tools (`quarantine-orphan-sessions`, `remap-auth-user-ids`) require dry-run output and explicit approval before `--purge`.
 
 ## Security reports

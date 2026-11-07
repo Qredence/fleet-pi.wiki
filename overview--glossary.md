@@ -13,9 +13,8 @@ Fleet Pi uses a specific vocabulary for runtime, persistence, and workspace conc
 | **Chat run** | One streamed execution of a user turn inside a Pi session. A session can contain many runs. |
 | **Chat turn** | The server-side unit that handles one prompt through completion, including tool calls and the final message. |
 | **Durable session** | A hosted session whose id starts with `durable:`. Its transcript lives in the user's Durable Object. |
-| **Legacy JSONL session** | A Pi session file served by the local runtime or the Neon Function. |
+| **Local JSONL session** | A Pi session file served by `handleChatTurn`. Used in local development and for non-durable ids. |
 | **UserPiDurable** | The per-user Durable Object that stores hosted conversations and executes hosted turns. |
-| **Neon Function** | The legacy serverless chat runtime in `functions/chat.ts`, used only when `VITE_FLEET_PI_CHAT_RUNTIME_URL` is set. |
 | **Session mirror** | The Neon `pi_*` projection of session, run, event, tool, and file-mutation data. Not canonical on Cloudflare. |
 | **Projection** | Derived query data that can be regenerated. Includes the Neon mirror and `agent-workspace/indexes/`. |
 | **Provenance** | The recorded trail of runs, tool executions, and file mutations, including canonical paths and content digests. |
@@ -75,7 +74,7 @@ Fleet Pi uses a specific vocabulary for runtime, persistence, and workspace conc
 | **Hosted deployment** | `FLEET_PI_DEPLOYMENT=cloudflare`, which enables fail-closed auth, mirror ownership, org-key scrubbing, and BYOK-only sandboxes. |
 | **RLS** | Postgres row-level security. `pi_*` tables use `FORCE ROW LEVEL SECURITY` and `app.current_user_id`. |
 | **Ownership probe** | A restricted SECURITY DEFINER function used to check session or run ownership without leaking rows. |
-| **Spike route** | `POST /api/chat/durable-spike`, served only when `FLEET_PI_DURABLE_SPIKE=1`. It is a scripted harness, not production chat. |
+| **Hosted harness** | The in-Durable-Object Pi harness (`apps/web/src/lib/pi/durable/hosted-harness.ts`). Formerly named `spike-harness`; the "spike" naming is gone. |
 
 ## UI and protocol terms
 

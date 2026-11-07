@@ -34,7 +34,7 @@ The first frame should be `start`, followed by `delta`/`tool`/`state` frames, th
 
 ### 401 Unauthorized
 
-Auth is required because one of these is true: the app is on Cloudflare, a Neon Auth URL is configured, the request is on the Neon Function surface, or `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH=1`.
+Auth is required because one of these is true: the app is on Cloudflare, a Neon Auth URL is configured, or `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH=1` is set. `isChatAuthRequired` in `apps/web/src/lib/auth/chat-api-auth.ts` is the single policy.
 
 - Verify the session cookie or `Authorization: Bearer` token.
 - For Bearer tokens, check `NEON_AUTH_JWKS_URL` and `NEON_AUTH_ISSUER`.
@@ -78,7 +78,7 @@ OpenAI Chat Completions: the base URL must be HTTPS (localhost allowed locally),
 
 ### Session resets to a fresh conversation
 
-The stored `sessionFile` is missing, outside the session directory, or not readable. `isUsableSessionFile` checks realpath containment, and the router silently starts a fresh project-scoped session.
+The stored `sessionFile` is missing, outside the session directory, or not readable. `isUsableSessionFile` in `apps/web/src/lib/pi/server-sessions.ts` checks realpath containment, and a failed check starts a fresh project-scoped session without surfacing an error.
 
 - Inspect `localStorage` keys `fleet-pi-chat-sessions` and `fleet-pi-chat-mode`.
 - Confirm `FLEET_PI_REPO_ROOT` points at the expected project.
@@ -86,7 +86,7 @@ The stored `sessionFile` is missing, outside the session directory, or not reada
 
 ### Mirror write failures
 
-When `FLEET_PI_CHAT_DATABASE_URL` is set, session data is mirrored asynchronously. A mirror failure is logged and, on the local JSONL path, does not fail the turn. Legacy Neon Function JSONL is ephemeral, so a mirror failure there does fail the turn.
+When `FLEET_PI_CHAT_DATABASE_URL` is set, session data is mirrored asynchronously. A mirror failure is logged and, on the local JSONL path, does not fail the turn. On Cloudflare the Durable Object transcript is the source of truth, so a mirror failure is logged and does not fail the turn either; ownership and RLS errors fail closed there instead.
 
 - Check the pooled `fleet_pi_app` URL and the Neon project status.
 - Confirm the role is not the owner and RLS is enabled.

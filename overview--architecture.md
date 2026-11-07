@@ -16,7 +16,7 @@ graph LR
         Workspace[Workspace APIs]
         Settings[Settings and provider APIs]
     end
-    subgraph LocalRuntime["Local / legacy runtime"]
+    subgraph LocalRuntime["Local runtime"]
         Pi[Pi AgentSessionRuntime]
         JSONL[(Pi JSONL)]
         Mirror[(Neon pi_* mirror)]
@@ -68,6 +68,8 @@ Locally, the same app runs under Vite. Sessions are Pi JSONL files on disk, auth
 6. Otherwise `handleChatTurn` creates or reuses a Pi `AgentSessionRuntime`, attaches the plan-mode extension, prompts the session, normalizes Pi events into `ChatStreamEvent` frames, and syncs the mirror after the turn.
 7. The response is `application/x-ndjson`. The browser reducer in `apps/web/src/lib/pi/chat-stream-state.ts` applies each event to the current message state.
 
+Every route is a TanStack Start file route under `apps/web/src/routes/`. The `chat-runtime/handlers/` modules are plain functions that the route files call; there is no separate HTTP dispatcher.
+
 ### Hosted turn internals
 
 `UserPiDurable` (`apps/web/src/lib/pi/durable/user-pi-durable.ts`) is one Durable Object per user. It:
@@ -106,6 +108,8 @@ The Pi session factory (`apps/web/src/lib/pi/runtime/session-factory.ts`) regist
 
 The rule is recorded in [ADR 0001](background--design-decisions): databases are projections, files are canonical. The one hosted exception is the transcript: on Cloudflare the Durable Object is the canonical transcript and Neon is a projection.
 
+The chat Postgres pool is capped at 5 connections. It serves the Worker mirror, session ownership checks, and recovery. It no longer has a Neon Function consumer.
+
 ## Mode and tool boundaries
 
 `apps/web/src/lib/pi/mode-context-prompts.ts` defines the tool catalog per mode, and `apps/web/src/lib/pi/plan-mode.ts` installs the extension that enforces it:
@@ -130,13 +134,14 @@ Bash in Plan and Harness modes is filtered by `evaluatePlanCommand` in `apps/web
 
 `apps/web/wrangler.jsonc` declares the `fleet-pi-web` Worker, the `USER_PI_DURABLE` binding, SQLite-backed Durable Object storage, and two rate limits (sign-in and chat start). The Worker sets `FLEET_PI_DEPLOYMENT=cloudflare`, which makes `isHostedDeployment()` true.
 
-The legacy Neon Function in `functions/chat.ts` reuses the chat runtime router for JSONL sessions when `VITE_FLEET_PI_CHAT_RUNTIME_URL` points at it. It enforces auth and CORS but does not serve new hosted sessions.
+GitHub Actions deploys the Worker on every `main` push through `.github/workflows/cloudflare.yml`. CircleCI runs the same validation gates and adds an approval-gated production redeploy with rollback; see [Deployment](deployment).
 
 ## Key source files
 
 | File | Purpose |
 | --- | --- |
 | `apps/web/src/server.ts` | Worker entry, rate limits, request scope, Durable Object export |
+| `apps/web/src/routes/api/chat.ts` | `POST /api/chat` TanStack Start route |
 | `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Auth, validation, ownership, runtime routing, NDJSON |
 | `apps/web/src/lib/pi/handle-chat-turn.ts` | Local turn orchestration |
 | `apps/web/src/lib/pi/server-runtime.ts` | Runtime cache, TTL, session creation, abort |

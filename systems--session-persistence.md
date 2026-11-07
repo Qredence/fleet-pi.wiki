@@ -2,7 +2,7 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi implements a tiered session persistence architecture. Chat sessions originate as local newline-delimited JSON (JSONL) files managed by `@earendil-works/pi-coding-agent`. In hosted and multi-tenant environments, these sessions synchronize into a relational Postgres schema on Neon with strict row-level security (RLS). Hosted deployments on Cloudflare Workers supplement this with SQLite-backed Durable Objects (`UserPiDurable`) for canonical transcript storage, treating Neon as a queryable projection and cold-start recovery cache.
+Fleet Pi implements a tiered session persistence architecture. Chat sessions originate as local newline-delimited JSON (JSONL) files managed by `@earendil-works/pi-coding-agent`. In hosted and multi-tenant environments, these sessions synchronize into a relational Postgres schema on Neon with strict row-level security (RLS). Hosted Agent sessions on Cloudflare Workers instead keep their canonical transcript in SQLite-backed Durable Objects (`UserPiDurable`); Neon then serves only the Worker mirror, ownership checks, and cold-start recovery for local sessions.
 
 ## Purpose
 
@@ -63,7 +63,7 @@ On local filesystems, sessions are stored as `.jsonl` files where each line is a
 - **Line 0 (`SessionHeader`)**: `{ type: "session", version: 3, id: "<uuid>", timestamp: "...", cwd: "..." }`.
 - **Subsequent lines (`SessionEntry`)**: User messages, model responses with tool call arrays, tool results, and custom extension events.
 - **Local development path**: `.fleet/sessions/` within the repository root.
-- **Hosted ephemeral path**: In hosted environments (such as Neon Functions or Daytona containers), `resolveHostedUserSessionDir` scopes sessions under `/tmp/.fleet/sessions/<userId>/`.
+- **Hosted ephemeral path**: In hosted environments, `resolveHostedUserSessionDir` scopes sessions under `/tmp/.fleet/sessions/<userId>/`. Hosted Agent sessions never use this path, because their transcript lives in the Durable Object.
 
 ### SessionManager lifecycle and path confinement
 
@@ -125,7 +125,7 @@ The mirror schema (`apps/web/src/lib/db/chat-postgres-schema.ts`) decomposes ses
 
 - **Entry extraction**: `extractPiSessionMirrorInput` parses the session header and entries, determines `createdAt`/`updatedAt` bounds, and extracts previews via `findFirstMessagePreview`.
 - **Normalization**: `mapSessionEntryToMirrorRow` normalizes entries via `normalizeEntry`.
-- **Trust zone behavior**: On Cloudflare Workers or Neon Functions (`shouldFailClosedOnFunctionMirrorWrite()`), a failed mirror write throws an error and fails the turn, preventing unpersisted state loss on ephemeral containers. In local development, failures log a warning and allow the turn to proceed.
+- **Trust zone behavior**: On Cloudflare Workers, `shouldFailClosedOnFunctionMirrorWrite()` returns true, so a failed mirror write throws and fails the turn, preventing unpersisted state loss on ephemeral containers. In local development the same guard returns false, so failures log a warning and allow the turn to proceed.
 - **Metrics**: `mirrorMetrics` increments `attempts`, `successes`, and `failures` for diagnostics.
 
 ### Cold-start recovery from mirror
@@ -174,6 +174,12 @@ Multi-tenant security is enforced at the database level:
   - `missing`: The session ID does not exist.
 - **Probe verification**: `verifySessionOwnership` executes with 3-attempt exponential backoff (100ms, 200ms, 400ms) to withstand transient network drops.
 
+### Chat mirror pool
+
+`createChatPostgresPool()` in `apps/web/src/lib/db/pi-session-ownership-db.ts` caps the pool at 5 connections (`max: 5`), with a 30-second idle timeout and a 5-second connection timeout. `getChatPostgresPool()` returns a request-scoped pool inside a Cloudflare Worker request and a module-scope pool elsewhere.
+
+The pool now serves three consumers only: the Worker mirror, session ownership checks, and cold-start recovery. The retired Neon Function chat runtime was a fourth consumer and is gone. `docs/runbooks/deployment-release-gate.md` records the scoped-down reading under "Chat mirror Postgres pool (NEON-013)".
+
 ### Deletion and account erasure
 
 Fleet Pi guarantees that deleted transcripts cannot leak or be restored from mirror caches:
@@ -217,7 +223,7 @@ graph TD
         ChatState["Chat Stream Reducer"]
     end
 
-    subgraph LocalEngine["Local / Neon Function Runtime"]
+    subgraph LocalEngine["Local runtime"]
         SessionMgr["SessionManager\n(@earendil-works/pi-coding-agent)"]
         JSONLFiles["Local /tmp JSONL\n(.fleet/sessions/*.jsonl)"]
         Recovery["Session Recovery\n(pi-session-recovery.ts)"]
@@ -233,7 +239,6 @@ graph TD
     subgraph HostedRuntime["Cloudflare Workers (Hosted)"]
         UserDO["UserPiDurable\n(Durable Object)"]
         DOSQLite[("DO SQLite Storage\n(pi-durable)")]
-        DOProjection["projectDurableTurn\n(fail-open projection)"]
     end
 
     LocalStorage -.->|Pointers: sessionId / scope| ChatState
@@ -243,8 +248,6 @@ graph TD
 
     ChatState -->|Hosted turn| UserDO
     UserDO <-->|Transcripts & Views| DOSQLite
-    UserDO -.->|Async write| DOProjection
-    DOProjection -.->|Fail-open mirror| RelationalDB
 
     JSONLFiles -.->|Missing on cold start| Recovery
     Recovery -->|Query owned entries| RelationalDB

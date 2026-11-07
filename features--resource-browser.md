@@ -4,7 +4,7 @@ Active contributors: Zachary Bensalem
 
 The Resource browser is the Pi Resources panel in the right canvas. It shows what the current Pi runtime can actually load: skills, prompts, extensions, packages, themes, and the AGENTS context files that shape a session. It is a read-only inventory. Installation happens through the `resource_install` tool or Settings, not from this panel.
 
-This page covers the panel, the resource catalog API, and the install lifecycle. For extension internals see `systems/extensions.md`, for the full file tree see `features/workspace-memory.md`, and for the shell see `apps/web/frontend.md`.
+This page covers the panel, the resource catalog API, and the install lifecycle. For extension internals see [extensions](systems--extensions), for the full file tree see [workspace-memory](features--workspace-memory), and for the shell see [frontend](apps--web--frontend).
 
 ## Purpose
 
@@ -147,7 +147,7 @@ The workspace tree is also the fallback signal for new skills, as described abov
 - `apps/web/src/lib/pi/workspace-resource-catalog.ts` supplies overlay entries and activation metadata.
 - `.pi/extensions/resource-install.ts` exposes the install tool; `.pi/extensions/lib/resource-install.ts` performs the writes.
 - `apps/web/src/lib/pi/slash-commands.ts` turns active skills and prompts into InputBar slash commands when `enableSkillCommands` is on.
-- `features/workspace-memory.md` covers the non-resource parts of the same workspace tree.
+- [workspace-memory](features--workspace-memory) covers the non-resource parts of the same workspace tree.
 
 ## Key source files
 
@@ -178,10 +178,10 @@ The workspace tree is also the fallback signal for new skills, as described abov
 
 ## Related links
 
-- `systems/provider-model-catalog.md`
-- `systems/extensions.md`
-- `features/workspace-memory.md`
-- `apps/web/frontend.md`
-- `security.md`
-- `packages/hax-design/fleet-pi-shell.md`
-- `api/workspace-and-platform-endpoints.md`
+- [provider-model-catalog](systems--provider-model-catalog)
+- [extensions](systems--extensions)
+- [workspace-memory](features--workspace-memory)
+- [frontend](apps--web--frontend)
+- [security](security)
+- [fleet-pi-shell](packages--hax-design--fleet-pi-shell)
+- [workspace-and-platform-endpoints](api--workspace-and-platform-endpoints)

@@ -26,6 +26,7 @@ A change is done when:
 - Hosted behavior is explicit: auth, ownership, RLS, Daytona BYOK, and org-key scrubbing still hold.
 - Docs are updated when setup, public behavior, or architecture changes.
 - Generated files are regenerated from their sources rather than hand-edited.
+- `pnpm format:check`, `pnpm lint`, and `pnpm guard:no-eslint-prettier` pass. Do not add an ESLint or Prettier config; Oxlint and Oxfmt are configured in the root `vite.config.ts`.
 - The pre-commit hook passes without `--no-verify`.
 
 ## Pull request process
@@ -45,6 +46,7 @@ Start with the smallest lane that covers the change:
 
 ```zsh
 pnpm lint
+pnpm format:check
 pnpm typecheck
 pnpm --filter web test
 pnpm validate-agents-md
@@ -63,7 +65,7 @@ pnpm generate:docs
 pnpm generate:openui-signatures
 ```
 
-CI runs the full set in `.github/workflows/ci.yml`. The Cloudflare release gate additionally builds the Worker and runs `pnpm verify-deployment-readiness`.
+CI runs the full set in `.github/workflows/ci.yml`. The Cloudflare release gate additionally builds the Worker and runs `pnpm verify-deployment-readiness`. `.circleci/config.yml` mirrors the same gates on a separate pipeline.
 
 ## Review expectations
 

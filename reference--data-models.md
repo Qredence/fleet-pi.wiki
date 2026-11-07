@@ -21,7 +21,9 @@ User ids are stored as `TEXT` in `pi_*` tables. The schema tests enforce that id
 
 ## Pi session JSONL
 
-Local and legacy sessions are Pi JSONL files. Each line is a session entry. Entries form a tree through parent ids, which is what allows branches and plan decisions without rewriting earlier history.
+Local sessions are Pi JSONL files. Each line is a session entry. Entries form a tree through parent ids, which is what allows branches and plan decisions without rewriting earlier history.
+
+Session preview labels are normalized by `normalizeSessionLabel` in `packages/pi-protocol/src/session-label.ts` before display or persistence. It trims whitespace and collapses exact half-string duplication, so `"abcabc"` becomes `"abc"`. Callers are `apps/web/src/lib/pi/server-sessions.ts` (when building `firstMessage`) and `apps/web/src/lib/pi/use-chat-view.ts` (with an empty result falling back to `"Session"`). `packages/hax-design/src/lib/pi/chat-helpers.ts` re-exports it for UI code.
 
 Fields observed in the mirror schema and session code:
 

@@ -8,7 +8,7 @@ Verified cleanup candidates, ordered by value and risk. Each one names the evide
 
 ### 1. Remove the stale checked-in wiki
 
-**Evidence:** `docs/wiki/` holds 37 pages generated against commit `a080f5e0fae9af7d00ee479f56d51b44e6c64863` on 2026-05-22. The current `droid-wiki/` has 64 pages against `134394e`. Both describe the same product, and `docs/wiki` links are referenced from `SECURITY.md` and `AGENTS.md`.
+**Evidence:** `docs/wiki/` holds 37 pages generated against commit `a080f5e0fae9af7d00ee479f56d51b44e6c64863` on 2026-05-22. The current `droid-wiki/` has 64 pages against `a4e1a2fe`. Both describe the same product, and `docs/wiki` links are referenced from `SECURITY.md` and `AGENTS.md`.
 
 **Why it matters:** Two wikis disagree about runtimes, deployment, and settings. A reader cannot tell which is current. Search results will surface both.
 
@@ -16,39 +16,29 @@ Verified cleanup candidates, ordered by value and risk. Each one names the evide
 
 **Risk:** Low. The content is generated and reproducible. Inbound links need updating.
 
-### 2. Retire the legacy chat Function entry when unused
+### 2. Reconcile the retired chat runtime in prose docs
 
-**Evidence:** `functions/chat.ts` is five lines that delegate to `handleChatRuntimeRequest`. The hosted Worker is the production path. `docs/adr/0002` is superseded, and the Function exists for the legacy Neon runtime.
+**Evidence:** `functions/chat.ts`, the chat-runtime router (`apps/web/src/lib/pi/chat-runtime/router.ts`), `apps/web/src/lib/auth/chat-auth-surface.ts`, `apps/web/src/lib/pi/chat-runtime-url.ts`, `apps/web/src/lib/pi/durable/spike-route.ts`, and `apps/web/src/lib/pi/durable/durable-projection.ts` were all deleted on 2026-10-26 (`9757bf98`) and 2026-11-07 (`a4e1a2fe`). `pnpm-workspace.yaml` lists only `apps/web`, `packages/hax-design`, and `packages/pi-protocol`. `CHANGELOG.md` and parts of `docs/wiki/` still describe the Function and the `FLEET_PI_DURABLE_SPIKE` flag.
 
-**Why it matters:** Two entry points mean two deployment shapes, two auth assumptions, and a legacy JSONL path that still needs tests.
+**Why it matters:** The code no longer has two entry points, but a reader of the stale prose will plan around a runtime that does not exist.
 
-**Smallest safe action:** Confirm no deployment or client uses `VITE_FLEET_PI_CHAT_RUNTIME_URL`. Remove `functions/chat.ts`, the Function build config, and the legacy router branch in one change. Keep `handleChatRuntimeRequest` if local development still needs it.
+**Smallest safe action:** Purge the Function and spike references from `CHANGELOG.md` history notes only where they present as current, and resolve the wiki duplication in item 1. Do not reintroduce compatibility shims for the removed paths; nothing imports them.
 
-**Risk:** Medium. Removing it before confirming traffic breaks a fallback deployment.
+**Risk:** Low. Documentation-only.
 
-### 3. Move the Durable Object spike harness out of the production bundle
+### 3. Recheck the hosted harness size after the rename
 
-**Evidence:** `apps/web/src/lib/pi/durable/spike-harness.ts` is 875 lines, among the largest files in the repo. The route is served only when `FLEET_PI_DURABLE_SPIKE=1`.
+**Evidence:** `apps/web/src/lib/pi/durable/hosted-harness.ts` is 881 lines, among the largest files in the repo. It is the renamed `spike-harness.ts` and now runs as the production hosted path, with no `FLEET_PI_DURABLE_SPIKE` route guard.
 
-**Why it matters:** Diagnostic code ships in the Worker bundle and is easy to mistake for production behavior. It also carries its own tests and fixtures.
+**Why it matters:** The file grew as diagnostic code and is now load-bearing production code. The size is not itself the problem; the mix of turn orchestration, file sync, and tool wiring in one module is.
 
-**Smallest safe action:** Move the harness to a scripts-only package or a dev-only entry, or confirm the bundler tree-shakes it when the flag is unset and document that. Keep the route guard.
+**Smallest safe action:** Extract one seam at a time from `apps/web/src/lib/pi/durable/hosted-harness.ts`, with the durable tests as the contract. `apps/web/src/lib/pi/durable/hosted-extensions.ts` and `apps/web/src/lib/pi/durable/hosted-tool-registry.ts` are the pattern to follow.
 
-**Risk:** Low to medium. The harness is useful for Durable Object debugging; deleting it outright loses that tool.
+**Risk:** Medium. This is the hosted chat path; require test parity before and after.
 
-### 4. Remove the deprecated `agent-elements/chat-types.ts` re-export
+### 4. Clean local env backups from the working tree
 
-**Evidence:** `packages/hax-design/src/components/agent-elements/chat-types.ts` is a deprecated re-export of `@workspace/pi-protocol/chat-types`. AGENTS.md says server code never imports `agent-elements` or OpenUI components.
-
-**Why it matters:** Two import paths for the same types make it unclear which is canonical and keep a UI package dependency in type-only code.
-
-**Smallest safe action:** Run an import audit, migrate remaining consumers to `@workspace/pi-protocol/chat-types`, then delete the re-export. Add a lint rule or a test that rejects new imports from the deprecated path.
-
-**Risk:** Low. Type-only change, caught by `pnpm typecheck`.
-
-### 5. Clean local env backups from the working tree
-
-**Evidence:** The repository root contains `.env`, `.env.bak`, `.env.local`, `.env.local.bak`, and `.env.local.bak-setup-20261017065610`. `.gitignore` covers `.env` and `.env.*` except `.env.example`, so these are untracked local files.
+**Evidence:** The repository root contains `.env`, `.env.bak`, and `.env.local`, alongside the tracked `.env.example`. `.gitignore` covers `.env` and `.env.*` except `.env.example`, so these are untracked local files.
 
 **Why it matters:** Backup files with credentials persist on disk and can be copied into artifacts, screenshots, or support bundles. They also make it unclear which env file is active.
 
@@ -58,17 +48,17 @@ Verified cleanup candidates, ordered by value and risk. Each one names the evide
 
 ## Medium value, medium risk
 
-### 6. Split the largest first-party modules
+### 5. Split the largest first-party modules
 
-**Evidence:** `apps/web/src/lib/db/workspace-provenance.ts` is 909 lines with hand-rolled SQL and row mapping. `apps/web/src/lib/pi/run-provenance.ts` is 697 lines covering stream recording, filesystem snapshots, diffing, and finalization. `apps/web/src/lib/db/workspace-projection.ts` is 822 lines with embedded migrations.
+**Evidence:** `apps/web/src/lib/db/workspace-provenance.ts` is 910 lines with hand-rolled SQL and row mapping. `apps/web/src/lib/pi/run-provenance.ts` is 698 lines covering stream recording, filesystem snapshots, diffing, and finalization. `apps/web/src/lib/db/workspace-projection.ts` is 825 lines with embedded migrations.
 
-**Why it matters:** These are the files most likely to change during a persistence or provenance fix. Large mixed-responsibility modules are hard to review and test in isolation.
+**Why it matters:** These are the files most likely to change during a persistence or provenance fix. Large mixed-responsibility modules are hard to review and test in isolation. Lint no longer flags them: the Oxc migration in `vite.config.ts` set `complexity` to 85 and `max-lines` to 1200, so the size argument has to be made on review merit rather than on a failing check.
 
 **Smallest safe action:** Extract one seam at a time: row mapping from queries, snapshot/diff from recording, migration runner from projection queries. Keep public exports stable.
 
 **Risk:** Medium. Pure refactors in persistence code can hide behavior changes. Require test parity before and after.
 
-### 7. Reduce the two-runtime test matrix
+### 6. Reduce the two-runtime test matrix
 
 **Evidence:** Local JSONL and hosted Durable Object runtimes share the protocol but not the storage. Tests cover both in `apps/web/src/lib/pi/__tests__` and `apps/web/src/lib/pi/durable/__tests__`.
 
@@ -78,7 +68,7 @@ Verified cleanup candidates, ordered by value and risk. Each one names the evide
 
 **Risk:** Medium. A shared test that hides runtime differences is worse than duplication.
 
-### 8. Decide the fate of write-only mutation detail
+### 7. Decide the fate of write-only mutation detail
 
 **Evidence:** `pi_file_mutations` stores before/after digests, sizes, tool call ids, and event sequences. A schema comment says only `mutation_count` is read; no product query uses the detail.
 
@@ -88,7 +78,7 @@ Verified cleanup candidates, ordered by value and risk. Each one names the evide
 
 **Risk:** Medium. Dropping detail loses forensic data; exposing it adds a new read surface that needs ownership checks.
 
-### 9. Consolidate documentation entry points
+### 8. Consolidate documentation entry points
 
 **Evidence:** `README.md`, `docs/README.md`, `docs/quickstart.md`, `CONTEXT.md`, `AGENTS.md`, and the wikis overlap on setup, architecture, and deployment. Generated docs (`docs/api.md`, `docs/architecture.md`, `docs/project-structure.md`) add another layer.
 
@@ -100,9 +90,9 @@ Verified cleanup candidates, ordered by value and risk. Each one names the evide
 
 ## Lower priority
 
-### 10. Extract repeated settings-row and list rendering
+### 9. Extract repeated settings-row and list rendering
 
-**Evidence:** `packages/hax-design/src/components/sidebar.tsx` is 729 lines and `openui-library.tsx` is 723. Settings panels repeat flat `ItemRow` patterns.
+**Evidence:** `packages/hax-design/src/components/sidebar.tsx` is 731 lines and `packages/hax-design/src/components/openui/openui-library.tsx` is 737. Settings panels repeat flat `ItemRow` patterns.
 
 **Why it matters:** UI duplication drifts visually and makes a design-token change touch many files.
 
@@ -110,7 +100,7 @@ Verified cleanup candidates, ordered by value and risk. Each one names the evide
 
 **Risk:** Low to medium. Premature abstraction can make simple rows harder to read.
 
-### 11. Revisit vendored extension size
+### 10. Revisit vendored extension size
 
 **Evidence:** `.pi/extensions/vendor/subagents/index.ts` is 1,018 lines and `.pi/extensions/vendor/filechanges/index.ts` is 744. Both are vendored and tracked with `UPSTREAM.md`.
 
@@ -120,24 +110,23 @@ Verified cleanup candidates, ordered by value and risk. Each one names the evide
 
 **Risk:** Low. The files are upstream-owned; local edits should be minimal.
 
-### 12. Remove the four stale debt markers
+### 11. Remove the single stale debt marker
 
-**Evidence:** Four TODO/FIXME/HACK/XXX markers remain, including a `TODO(PR 3: ...)` in `apps/web/src/lib/pi/__tests__/chat-event-contract.test.ts`.
+**Evidence:** One TODO marker remains in the audited first-party source: a `TODO(PR 3: ...)` note in `apps/web/src/lib/pi/__tests__/chat-event-contract.test.ts`. The Oxc migration cleared the rest; `pnpm tech-debt` now reports a single marker.
 
 **Why it matters:** A pinned TODO can outlive its PR and read as unfinished work.
 
-**Smallest safe action:** Convert each marker to an issue with a source link, or update the comment to explain why the behavior is permanent.
+**Smallest safe action:** Convert the marker to an issue with a source link, or update the comment to explain why the pinned behavior is permanent.
 
 **Risk:** Low.
 
 ## Suggested order
 
 1. Confirm the wiki publication target and archive `docs/wiki/`.
-2. Verify legacy Function traffic, then retire it.
+2. Purge the retired Function and spike references from currently-worded prose.
 3. Clean env backups after rotation.
-4. Audit and remove the deprecated chat-types re-export.
-5. Decide whether the spike harness stays in the bundle.
-6. Plan the persistence refactors with test parity.
+4. Plan the persistence and hosted-harness refactors with test parity.
+5. Resolve the last debt marker.
 
 ## Related pages
 

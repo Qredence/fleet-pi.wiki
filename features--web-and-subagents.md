@@ -45,7 +45,7 @@ The authoritative local allowlist is
 repositories into `/tmp/pi-github-repos`, which is a side effect inconsistent
 with Plan mode's read-only contract. `subagent` is Agent-only because it can
 spawn workers with write and edit tools. Mode boundaries and plan execution are
-described in `features/modes-and-plan-mode.md`.
+described in [modes-and-plan-mode](features--modes-and-plan-mode).
 
 ## How it works
 
@@ -216,7 +216,7 @@ flowchart LR
 
 - `.pi/settings.json` loads `npm:pi-web-access` alongside the other Pi packages.
   Workspace-installed resources use `resource_install`; see
-  `systems/extensions.md`.
+  [extensions](systems--extensions).
 - `apps/web/src/lib/pi/mode-context-prompts.ts` publishes the per-mode tool
   allowlists and appends them to the mode prompt.
 - `apps/web/src/lib/pi/plan-mode.ts` and `command-policy.ts` enforce Plan mode's

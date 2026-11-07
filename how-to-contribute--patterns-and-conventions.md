@@ -41,7 +41,7 @@ On Cloudflare the transcript is the exception: `UserPiDurable` SQLite is canonic
 
 - Use `withAuthenticatedChatRequest` from `apps/web/src/lib/auth/chat-api-auth.ts` for session-scoped chat APIs.
 - Use `enforceChatSessionOwnership` for session-scoped operations and `enforceRunOwnership` for runs.
-- Keep `auth-mode.ts` client-safe. Server-only imports such as `node:async_hooks` and `chat-auth-surface` belong in `chat-api-auth.ts`.
+- Keep `auth-mode.ts` client-safe. Server-only imports such as `node:async_hooks` belong in `apps/web/src/lib/auth/chat-api-auth.ts`.
 - On hosted deployments, mirror writes require an authenticated owner. `assertMirrorOwnerForPersistence` fails closed instead of writing orphan rows.
 - BYOK secrets are encrypted with AES-GCM using `BETTER_AUTH_SECRET` and stored in `pi_user_providers`. Never log decrypted keys.
 
@@ -117,8 +117,33 @@ Do not swallow a failure that changes the user's data. Do not turn a recoverable
 
 - One lockfile: the root `pnpm-lock.yaml`. Never create nested lockfiles.
 - Use `pnpm syncpack` to check version drift and `pnpm syncpack:fix` to correct it.
-- The Husky pre-commit hook runs Prettier and `eslint --fix` on staged files. Fix lint errors rather than bypassing the hook.
+- The Husky pre-commit hook runs `vp fmt` and `vp lint --fix` on staged files through lint-staged. Fix lint errors rather than bypassing the hook.
 - `pnpm-workspace.yaml` holds security floors and minimum release-age waivers. Overrides carry a comment with the reason and a review date. Keep both current.
+
+## Formatting and lint policy
+
+Formatting is Oxfmt, configured in the `fmt` block of the root `vite.config.ts`. The settings are:
+
+- 80-character print width, 2-space indent, no semicolons, ES5 trailing commas, double quotes, LF line endings.
+- Import order and Tailwind class order are handled by Oxfmt, not by a lint rule or a manual pass. Import groups run `builtin`, `external`, `internal`, `parent`, `sibling`, `index`, `type`; `@workspace/`, `~/`, `@/`, and `#` count as internal. Tailwind classes are sorted against `packages/hax-design/src/styles/globals.css`, including class strings passed to `cn` and `cva`.
+- `package.json` sorting is off, so manifests keep their ordering.
+
+Linting is Oxlint, configured in the `lint` block of the same file. The posture is:
+
+- `correctness` rules are errors. `suspicious` rules are warnings, and warnings do not fail the build.
+- Complexity is capped at 85, file length at 1200 lines, and function length at 460 lines.
+- `no-restricted-imports` keeps `@/components/*` out of `apps/web` and `@workspace/hax-design/*` out of `packages/hax-design`.
+- `unicorn/prefer-node-protocol` requires the `node:` prefix on Node builtins.
+
+A `fmt` or `lint` block in a nested `vite.config.ts` replaces the root block instead of merging, so new static-analysis policy goes in the root `vite.config.ts`. Do not add `.prettierrc`, `.prettierignore`, or an `eslint.config.*`; `pnpm guard:no-eslint-prettier` fails if one appears.
+
+Naming is review policy, not a lint rule. The retired `@typescript-eslint/naming-convention` rule is gone, so reviewers enforce these directly:
+
+- `camelCase` for variables, functions, and object keys.
+- `PascalCase` for types, components, and component-shaped factory results such as `const Badge = ...`.
+- `SCREAMING_SNAKE_CASE` only for true module constants.
+- Prefix booleans with `is`/`has`/`should`/`can` where the name would otherwise be ambiguous.
+- Use `_` only for a deliberately unused parameter. That case is exempt from `no-underscore-dangle`.
 
 ## Naming and paths
 

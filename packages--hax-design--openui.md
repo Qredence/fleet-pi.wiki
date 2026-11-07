@@ -27,6 +27,36 @@ packages/hax-design/
     └── __tests__/                      # Parser and component library unit tests
 ```
 
+## Language version
+
+The renderer targets OpenUI lang 1.1. `@openuidev/react-lang` is `^1.1.0` in `packages/hax-design/package.json`, and `@openuidev/lang-core` is `^1.1.0` in `packages/pi-protocol/package.json` (plus a dev dependency in `hax-design` for `PromptSpec`). The upgrade replaced the older single "Action Compositions" guidance with the explicit `ACTION_RULES` block in `packages/pi-protocol/src/openui-prompt.ts`.
+
+### Action rules
+
+`ACTION_RULES` in `packages/pi-protocol/src/openui-prompt.ts` states three rules that shape every generated `Button`:
+
+| Rule | Meaning |
+| --- | --- |
+| One action is a bare step | `Button("Explain", @ToAssistant("Explain this chart"))` or `Button("Clear", @Set($searchQuery, ""))` |
+| Several actions run in order inside `Action([...])` | `Button("Apply Filters", Action([@Set($searchQuery, ""), @ToAssistant("Applying search filters")]))` |
+| Generated UI cannot call host tools | Buttons may change `$variables` or send a follow-up message only |
+
+`@OpenUrl` is not supported: the prompt tells the model not to use it, and the host ignores link actions. In Plan mode, `PLAN_RULES` replaces `ACTION_RULES` entirely: keep the plan in Markdown and do not use OpenUI actions.
+
+The prompt also covers reactive state (`$name = defaultValue` bound through `Input` and `Select`), the `@`-prefixed builtin functions (`@Count`, `@Sum`, `@Avg`, `@Filter`), positional arguments, and the requirement that an OpenUI block starts with `root = Root(...)`. `buildOpenUIPrompt(mode)` assembles these rule sets and examples per mode (`agent`, `harness`, `plan`, `plan-execution`).
+
+### Button action dispatch
+
+`openui-library.tsx` exports `triggerButtonAction(triggerAction, label, action)`, the single place where a `Button` click becomes an action. It receives the `useTriggerAction()` handle and normalizes three shapes:
+
+| `action` value | Behavior |
+| --- | --- |
+| String | Trims it and triggers it as a message, falling back to `label` when empty |
+| `null` or `undefined` | Triggers `label` as a message |
+| Parsed action object (including `Action([...])`) | Passes the action to the trigger as the third argument |
+
+`ButtonDef` calls it from `onClick` after reading `action: actionSchema()` from `@openuidev/react-lang`, where `actionSchema` is imported as `action as actionSchema`.
+
 ## Key abstractions
 
 | Abstraction | File | Responsibility |
@@ -34,6 +64,7 @@ packages/hax-design/
 | `GenerativeTextRenderer` | `openui-renderer.tsx` | High-level text slot segmenting content into markdown and OpenUI blocks |
 | `OpenUIBlock` | `openui-renderer.tsx` | Renders a single OpenUI block with `@openuidev/react-lang` and error fallback |
 | `openUILibrary` | `openui-library.tsx` | Canonical registry of 22 component definitions with Zod property schemas |
+| `triggerButtonAction` | `openui-library.tsx` | Normalizes a `Button` action (string, `null`, or parsed `Action([...])`) into a trigger call |
 | `segmentOpenUIContent` | `openui-utils.ts` | Regex tokenizer splitting messages into markdown and OpenUI segments |
 | `isOpenUIProgram` | `openui-utils.ts` | Detects whether a string begins with the OpenUI declaration `root =` |
 | `stripOpenUIWrapper` | `openui-utils.ts` | Unwraps ` ```openui ` and ` ```openui-lang ` markdown fences |
@@ -61,31 +92,31 @@ graph TD
 
 #### Supported components
 1. **Layout & Structure:**
-   - `Root`: Top-level canvas container with configurable width (`compact`, `normal`, `wide`, `full`) and tone.
-   - `Stack`: Vertical flex layout with configurable spacing (`sm`, `md`, `lg`, `xl`).
-   - `Group`: Horizontal flex layout with wrapping support.
-   - `Grid`: Multi-column layout with 2, 3, or 4 equal columns.
-   - `Card`: Bordered surface with header, title, description, content, and footer.
-   - `Modal`: Interactive dialog overlay for drill-down views.
-   - `Divider`: Subtle horizontal separator rule.
+   - `Root`: Top-level canvas container. Must be the first line (`root = Root(...)`).
+   - `Stack`: Flex layout with `direction` (`row`, `column`) and gap (`sm`, `md`, `lg`, `xl`).
+   - `Group`: Wrapping horizontal group for badges, buttons, or short items.
+   - `Grid`: CSS grid with `cols` from 1 to 12 (default 2).
+   - `Card`: Surface with `title`, children `content`, `tone`, and `width` (`compact`, `normal`, `wide`, `full`).
+   - `Modal`: Dialog overlay bound to a boolean reactive state.
+   - `Divider`: Separator rule with an optional label.
 2. **Content & Typography:**
-   - `Text`: Body prose with tone options (`default`, `muted`, `success`, `warning`, `danger`).
-   - `Heading`: Section titles for levels `h1`, `h2`, `h3`, or `h4`.
-   - `List`: Bulleted or ordered lists with customizable item spacing.
-   - `CodeBlock`: Syntax-highlighted code snippet with optional language tag.
-   - `KeyValue`: Compact label-value pair display.
+   - `Text`: Body prose with `tone` (`default`, `muted`, `success`, `warning`, `danger`) and `size` (`sm`, `md`, `lg`).
+   - `Heading`: Section titles for levels 1 through 4.
+   - `List`: Bulleted or ordered list from a string array (`ordered` flag).
+   - `CodeBlock`: Preformatted code with an optional language tag.
+   - `KeyValue`: Compact label/value row.
 3. **Data & Feedback:**
    - `Badge`: Status pill mapped to semantic tones.
-   - `Callout`: Highlight box with title and descriptive content.
-   - `Metric`: Prominent KPI metric display with subtext.
-   - `ProgressBar`: Horizontal progress indicator (0–100%) with label and value readout.
-   - `Table`: Multi-column table with header and cell styling.
-   - `BarChart`: Interactive chart using Recharts (`CartesianGrid`, `XAxis`, `YAxis`, `Bar`, `ChartTooltip`, and `ChartLegend`).
+   - `Callout`: Alert with title and content, using `tone` for the variant.
+   - `Metric`: KPI card with `label`, `value`, optional `trend`, and `tone`.
+   - `ProgressBar`: Horizontal progress indicator (0 to 100) with label and value readout.
+   - `Table`: Column headings plus rows of string cells.
+   - `BarChart`: Recharts bar chart from `title`, optional `description`, `xAxisKey`, `series`, and `data`.
 4. **Interactive Controls:**
-   - `Button`: Trigger button supporting action messages or conversation continuations.
-   - `Input`: Text input control with reactive state bindings via `useStateField`.
-   - `Select`: Dropdown selection control.
-   - `Switch`: Toggle control for boolean parameters.
+   - `Button`: Trigger with `label`, `variant`, and an optional action (see action rules above).
+   - `Input`: Text input bound to a reactive string via `useStateField`.
+   - `Select`: Dropdown bound to a reactive string with `options`.
+   - `Switch`: Toggle bound to a reactive boolean.
 
 ### 2. Block detection, segmentation, and rendering
 
@@ -125,9 +156,10 @@ sequenceDiagram
    or bare programs starting directly with `root =`.
 2. **Segmentation:** Content is split into an array of `{ type: "markdown", content }` and `{ type: "openui", content }`. If no OpenUI syntax is detected, the renderer bypasses OpenUI logic and mounts standard `Markdown`.
 3. **State retention:** `GenerativeTextRenderer` maintains a persistent `stateByBlock` dictionary keyed by message and block index (`${messageId}:${index}`). As the agent streams additional tokens or as the user interacts with form inputs, component state is preserved across re-renders.
-4. **Action dispatch:** When a user clicks a `Button` that triggers an action:
-   - `BuiltinActionType.ContinueConversation` extracts `params.message` and invokes `onOpenUIAction(message)`.
+4. **Action dispatch:** A `Button` click runs through `triggerButtonAction` (described above), which calls the `useTriggerAction()` handle from `@openuidev/react-lang`. `OpenUIBlock` then receives the resulting `ActionEvent`:
+   - `BuiltinActionType.ContinueConversation` extracts the human-friendly message and invokes `onOpenUIAction(message)`.
    - `FleetPiAgentChat` submits this message as the user's next turn in the conversation.
+   - `@Set` actions update reactive `$variables` without producing a message, and link actions (`@OpenUrl`) are ignored by the host.
 5. **Diagnostics and error handling:** If the generated OpenUI syntax contains errors or references variables that were never defined (`meta.unresolved`), `OpenUIDiagnostics` displays an error banner with an expandable details drawer showing the parse error and the raw model output.
 
 ### 3. Theme and tonal handling (`tones.ts`)
@@ -166,7 +198,7 @@ The OpenUI component catalog is communicated to the LLM via its system prompt. T
    ```bash
    pnpm generate:openui-signatures -- --check
    ```
-   verifies that `openui-signatures.ts` matches `openUILibrary`. If a developer modifies a component prop in `openui-library.tsx` without regenerating the protocol file, CI fails.
+   verifies that `openui-signatures.ts` matches `openUILibrary`. If a developer modifies a component prop in `openui-library.tsx` without regenerating the protocol file, CI fails. The generated file is excluded from the Sonar duplication gate through `sonar.cpd.exclusions` in `sonar-project.properties`, and the script drops `schema` from `toSpec()` so only the prompt spec is written.
 
 ## Integration points
 
@@ -178,7 +210,7 @@ The OpenUI component catalog is communicated to the LLM via its system prompt. T
 
 | File | Purpose |
 | --- | --- |
-| `packages/hax-design/src/components/openui/openui-library.tsx` | Definition of 22 supported components and their Zod schemas |
+| `packages/hax-design/src/components/openui/openui-library.tsx` | Definition of 22 supported components, their Zod schemas, and `triggerButtonAction` |
 | `packages/hax-design/src/components/openui/openui-renderer.tsx` | Core React renderer, state manager, and error diagnostic views |
 | `packages/hax-design/src/components/openui/openui-utils.ts` | Regex tokenization and fenced block segmenter |
 | `packages/hax-design/src/components/openui/tones.ts` | Semantic OKLCH status token bindings for UI components |
@@ -189,8 +221,8 @@ The OpenUI component catalog is communicated to the LLM via its system prompt. T
 ## Entry points for modification
 
 - **Adding a new OpenUI component:**
-  1. Define the component in `src/components/openui/openui-library.tsx` using `defineComponent({ name, description, props, render })`.
-  2. Add it to `openUILibrary = createLibrary([...])`.
+  1. Define the component in `src/components/openui/openui-library.tsx` using `defineComponent({ name, description, props, component })`.
+  2. Add it to `openUILibrary = createLibrary({ components: [...] })`.
   3. Run `pnpm generate:openui-signatures` to update `packages/pi-protocol/src/openui-signatures.ts`.
   4. Run `pnpm --filter @workspace/hax-design test` to verify library tests pass.
 - **Modifying component props:** Update the Zod schema in `openui-library.tsx` and run `pnpm generate:openui-signatures`.

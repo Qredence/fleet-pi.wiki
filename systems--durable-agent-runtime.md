@@ -12,7 +12,6 @@ On serverless Cloudflare Workers, requests are short-lived, stateless, and lack 
 - **Durable transcripts**: Complete transcripts and tool calls persist directly to DO SQLite via `@earendil-works/pi-durable/storage/sqlite/cloudflare`.
 - **Concurrency control and queueing**: An internal turn gate serializes turns and forks while enabling live steering and follow-up prompts to queue during active turns.
 - **Isolated sandbox execution**: Tools run against remote Daytona sandboxes over an abstracted port, leaving worker memory untouched.
-- **Fail-open projection**: Background relational projections (e.g. Neon Postgres) run asynchronously without blocking or failing the turn stream.
 
 ## Directory layout
 
@@ -20,23 +19,22 @@ The Durable agent runtime subsystem is implemented under `apps/web/src/lib/pi/du
 
 ```text
 apps/web/src/lib/pi/durable/
-├── user-pi-durable.ts          # Core Durable Object class, turn gate, SQLite lifecycle, HTTP router
+├── user-pi-durable.ts          # Core Durable Object class, turn gate, SQLite lifecycle, route dispatch
 ├── user-pi-durable.worker.ts   # Worker export wrapper for Cloudflare deployment
 ├── hosted-agent-turn.ts        # Worker-side adapter; resolves config, formats payload, proxies to DO
 ├── durable-session.ts          # Session ID prefixing ('durable:') and conversion helpers
 ├── durable-events.ts           # Translates Pi Durable conversation views to protocol ChatStreamEvents
-├── durable-projection.ts       # Fail-open projection wrapper for asynchronous sinks
 ├── durable-model.ts            # Pi AI model factory, provider configuration, gateway compat
 ├── durable-model-resolve.ts    # Resolves user BYOK keys, custom providers, and OCC/Neon Gateway
 ├── durable-loop-settings.ts    # Loop config (compaction, retry, queueing, thinking levels)
 ├── durable-sandbox.ts          # Evaluates Daytona sandbox readiness and user volume context
-├── durable-sandbox-port.ts     # Constructs SpikeSandboxPort from Daytona SDK connection details
+├── durable-sandbox-port.ts     # Constructs a HostedSandboxPort from Daytona SDK connection details
 ├── durable-mcp.ts              # MCP HTTPS validation, SSRF checks, and tool namespacing
 ├── hosted-tool-registry.ts     # Per-mode tool allowlists, path validation, mutation guardrails
 ├── hosted-extensions.ts        # Filters and exports approved hosted agent extensions
-├── spike-harness.ts            # In-memory and test harness for Pi Durable execution
-├── spike-daytona.ts            # Daytona filesystem and process adapter for tool execution
-├── spike-route.ts              # Opt-in diagnostic endpoint (/api/chat/durable-spike)
+├── hosted-harness.ts           # Harness factory, scripted sandbox port, and tool wiring
+├── hosted-sandbox.ts           # Daytona-backed HostedSandboxPort and path confinement
+├── hosted-sandbox-env.ts       # HostedSandboxPort contract and ExecutionEnv adapter
 └── durable-binding.ts          # Type-safe client stubs for Durable Object bindings
 ```
 
@@ -50,7 +48,7 @@ apps/web/src/lib/pi/durable/
 | `TurnClaim` | State tracking an in-flight turn, containing lifecycle phase (`pending` or `active`), `conversationId`, `handedOff` boolean, `abortController`, and `settled` promise. |
 | `DurableAgentModelConfig` | Resolved configuration for the model provider (`provider`, `modelId`, `apiKey`, `baseUrl`, `api`). |
 | `DurableViewDiff` | In-memory diff accumulator tracking streamed text chunks, tool call lifecycle states, and compaction tokens during a turn. |
-| `SpikeSandboxPort` | Abstract execution surface defining `read(path)`, `write(path, content)`, and `exec(command)` implemented by `daytonaSandboxPort`. |
+| `HostedSandboxPort` | Abstract execution surface defining `read(path)`, `write(path, content)`, and `exec(command)` in `apps/web/src/lib/pi/durable/hosted-sandbox-env.ts`, implemented by `daytonaSandboxPort`. |
 | `DurableLoopSettings` | Configuration extracted from project settings governing compaction token limits, exponential retry thresholds, queue modes, and thinking levels. |
 | `HostedMcpServer` | Schema for user-defined Model Context Protocol endpoints verified for HTTPS and public routability. |
 
@@ -67,9 +65,9 @@ constructor(ctx: DurableObjectState, env: unknown) {
 }
 ```
 
-The `#open` method opens the SQLite database through `@earendil-works/pi-durable/storage/sqlite/cloudflare` (`openDurableObjectSqliteStorage`). It then initializes an instance of `Harness` from `@earendil-works/pi-durable` configured with the active sandbox port and model definitions. 
+The `#open` method opens the SQLite database through `@earendil-works/pi-durable/storage/sqlite/cloudflare` (`openDurableObjectSqliteStorage`). It then calls `openHostedHarness` from `apps/web/src/lib/pi/durable/hosted-harness.ts` with the active sandbox port, the tool mode, and the model definitions.
 
-Subsequent turns reuse the cached harness. If the sandbox connection parameters, model credentials, or loop options change between turns, `#ensureHarness` detects the configuration shift and reopens the harness with the updated configuration.
+Subsequent turns reuse the cached harness. `#ensureHarness` compares the loop key from `hostedHarnessKey`, the model config, the sandbox port key, and the tool mode; when any of them changes it reopens the harness with the new configuration.
 
 ### Concurrency control and turn gating
 
@@ -133,30 +131,16 @@ The Worker communicates with `UserPiDurable` by issuing a `POST /agent` request 
 5. **Completion frame**: Emits `{ type: "done", runId, sessionId, message }` packing the full reconstructed `ChatMessage`, or flags `stopReason: "aborted"` if cancelled.
 6. **Transcript reconstruction**: For resting-state reads (`/session`), `messagesFromEntries` converts stored SQLite entries into `ChatMessage` lists directly.
 
-### Fail-open projection
+### Neon independence
 
-Transcripts and runs can mirror to Neon Postgres for indexing and search. Because DO SQLite is canonical on Workers, `apps/web/src/lib/pi/durable/durable-projection.ts` wraps mirror synchronization fail-open:
-
-```typescript
-export async function projectDurableTurn(
-  project: () => Promise<void>
-): Promise<void> {
-  try {
-    await project()
-  } catch {
-    return
-  }
-}
-```
-
-Postgres connection hiccups, timeouts, or RLS errors are absorbed without failing the live chat turn.
+Hosted reads never depend on Neon. The Durable Object SQLite database is canonical on Workers; the Worker mirror and session ownership checks stay best effort so a Postgres hiccup cannot fail a live turn. There is no projection module between the DO and Postgres, and no `projectDurableTurn` wrapper in the current tree.
 
 ### Sandbox port and Daytona execution
 
-Tools run inside Daytona sandboxes rather than the Worker runtime. `apps/web/src/lib/pi/durable/durable-sandbox-port.ts` constructs a `SpikeSandboxPort` using the Daytona SDK:
+Tools run inside Daytona sandboxes rather than the Worker runtime. `apps/web/src/lib/pi/durable/durable-sandbox-port.ts` builds a `HostedSandboxPort` from the Daytona SDK:
 
-- **Readiness check**: `readHostedSandboxStatus` checks cache and API to confirm sandbox state is `started`.
-- **Port abstraction**: `openDaytonaSandboxPort` connects to Daytona and wraps it with `daytonaSandboxPort` (`apps/web/src/lib/pi/durable/spike-daytona.ts`).
+- **Readiness check**: `readHostedSandboxStatus` in `apps/web/src/lib/pi/durable/durable-sandbox.ts` checks the cache and the Daytona API to confirm sandbox state is `started`.
+- **Port abstraction**: `openDaytonaSandboxPort` connects to Daytona and wraps it with `daytonaSandboxPort` (`apps/web/src/lib/pi/durable/hosted-sandbox.ts`). The port contract lives in `apps/web/src/lib/pi/durable/hosted-sandbox-env.ts` as `HostedSandboxPort`, and `createHostedExecutionEnv` adapts it to Pi Durable's `ExecutionEnv`.
 - **Path confinement**: Operations anchor to `USER_VOLUME_ROOT` (`/home/daytona/agent-workspace`). `resolveHostedSandboxPath` blocks directory traversal.
 
 ### Model resolution
@@ -209,13 +193,9 @@ graph TD
 1. **Per-session tombstoning (`DELETE /session`)**: If a session is actively executing, the turn is aborted and settled. The conversation UUID is appended to a JSON array under the DO KV key `fleet-pi:deleted-conversations`. Listings (`GET /sessions`) and reads (`GET /session`) consult `#readDeletedConversations` and hide or return 404 for tombstoned sessions.
 2. **Account erasure (`DELETE /data`)**: Invoked by `DELETE /api/chat/account`. Aborts any active turn, waits for completion, discards the in-memory harness, and calls `ctx.storage.deleteAll()`. It then re-executes `#open("sandbox")` to re-initialize a completely clean, empty SQLite instance.
 
-### Diagnostic spike harness
+### Diagnostic harness methods
 
-When `FLEET_PI_DURABLE_SPIKE=1` is configured on a Cloudflare Worker deployment, `apps/web/src/lib/pi/durable/spike-route.ts` mounts `POST /api/chat/durable-spike`. This authenticated diagnostic route allows verifying DO lifecycle events and simulated Daytona executions using pre-canned actions:
-
-- `echo`: Runs a scripted bash command (`echo fleet-pi-spike`) against the harness.
-- `model`: Sends a prompt to the model and verifies assistant responses without running bash tools.
-- `restart`: Reopens the harness to simulate a Durable Object restart and validates transcript replay.
+The Durable Object exposes test-only RPC methods for harness verification: `rootConversation`, `scriptedBashEcho`, `restart`, `beginHangingRead`, `beginHangingBash`, `replayRead`, `replayBash`, `modelOnlyReply`, and `storageOwner`. They drive `createScriptedSandboxPort` from `apps/web/src/lib/pi/durable/hosted-harness.ts` and are reached from tests rather than from a public HTTP route. There is no `POST /api/chat/durable-spike` endpoint and no `FLEET_PI_DURABLE_SPIKE` flag in the current tree.
 
 ## Sequence diagram: hosted agent turn
 
@@ -250,7 +230,6 @@ sequenceDiagram
 
     DO-->>Browser: { type: "done", message: { ... } }
     Note over DO: Release TurnClaim (settled)
-    Note over Worker: Async projectDurableTurn (fail-open to Neon)
 ```
 
 ## Durable Object routes and operations
@@ -270,7 +249,7 @@ The `UserPiDurable.fetch` handler routes incoming requests based on path and met
 ## Integration points
 
 - **Worker entry point**: `apps/web/src/server.ts` exports `UserPiDurable` so Cloudflare Workers can bind and route to it.
-- **Chat handler**: `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` detects `durable:` sessions and routes execution to `streamHostedAgentTurn`.
+- **Chat handler**: `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` sends any Cloudflare request whose session is not a legacy JSONL session (`isLegacyChatSession`) to `streamHostedAgentTurn`.
 - **Session endpoints**: `apps/web/src/lib/pi/chat-runtime/handlers/session.ts` forwards reads and single-session deletes to `readHostedDurableSession` and `deleteHostedDurableSession`.
 - **Account endpoint**: `apps/web/src/routes/api/chat/account.ts` calls `eraseHostedDurableData` to trigger `DELETE /data` on the user's DO.
 - **Daytona client**: Connects via `apps/web/src/lib/daytona/user-sandbox.ts` to attach user-specific compute sandboxes.
@@ -283,11 +262,12 @@ The `UserPiDurable.fetch` handler routes incoming requests based on path and met
 | `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Worker-to-DO client interface for streaming turns, reading sessions, and deleting data. |
 | `apps/web/src/lib/pi/durable/durable-events.ts` | Transformation logic translating Pi Durable conversation entries into standardized wire protocol events. |
 | `apps/web/src/lib/pi/durable/durable-session.ts` | Core string manipulation utilities for `durable:` prefix identification. |
-| `apps/web/src/lib/pi/durable/durable-projection.ts` | Error-tolerant asynchronous wrapper for optional relational projections. |
+| `apps/web/src/lib/pi/durable/hosted-sandbox-env.ts` | `HostedSandboxPort` contract and `createHostedExecutionEnv` adapter for tool execution. |
+| `apps/web/src/lib/pi/durable/hosted-sandbox.ts` | Daytona-backed port implementation with volume path confinement. |
+| `apps/web/src/lib/pi/durable/hosted-harness.ts` | Harness factory, scripted sandbox port, and mode-based tool wiring. |
 | `apps/web/src/lib/pi/durable/durable-model-resolve.ts` | Resolves BYOK provider secrets and configures model endpoints for DO execution. |
 | `apps/web/src/lib/pi/durable/durable-loop-settings.ts` | Parses and normalizes project loop settings into `HarnessSettings`. |
 | `apps/web/src/lib/pi/durable/hosted-tool-registry.ts` | Enforces tool mode constraints and workspace boundary validation. |
-| `apps/web/src/lib/pi/durable/spike-route.ts` | Diagnostic HTTP handler for verifying Durable Object mechanics. |
 
 ## Entry points for modification
 

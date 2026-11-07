@@ -83,6 +83,12 @@ On Cloudflare, user sandboxes use only the user's Daytona key stored in `pi_user
 
 `sanitizePii` in `apps/web/src/lib/pii/sanitizer.ts` removes email addresses and phone numbers from user prompts before logging or forwarding. Request logs are structured Pino records with a request id. Do not add message bodies, tool output, provider keys, cookies, or JWTs to logs.
 
+## Child-process PATH hardening
+
+`scripts/verify-neon-backend.mjs` shells out to `neon` and `pnpm`. A caller-supplied `PATH` could otherwise select a different binary inside a script that runs during the release gate.
+
+The script deletes the inherited `PATH` from the child environment, rebuilds it from a fixed directory list, and resolves each pinned binary to an absolute path with `resolveBinary` before calling `execFileSync`. The comment in the source states the reason directly: a bare name is still resolved through `PATH`, so rebuilding the variable is not enough on its own.
+
 ## CSRF, rate limits, and webhooks
 
 - Cookie-based workspace reindex requires a CSRF token from `GET /api/workspace/reindex`.

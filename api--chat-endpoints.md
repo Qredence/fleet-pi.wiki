@@ -2,7 +2,34 @@
 
 The chat API owns conversations, runs, settings, providers, and catalogs. Most routes require ownership when auth is enabled, and all session-scoped paths validate that the caller owns the session or run.
 
+Every chat endpoint is a TanStack Start file route under `apps/web/src/routes/api/chat/`. Each file exports a `Route` and forwards to a plain handler function; there is no HTTP router, dispatcher, or CORS layer between the route file and the handler. NDJSON responses are produced by `postChatHandler` itself with `Cache-Control: no-cache`, `Content-Type: application/x-ndjson; charset=utf-8`, and `X-Content-Type-Options: nosniff`.
+
 The canonical schemas live in `packages/pi-protocol/src/chat-protocol.ts` and `packages/pi-protocol/src/chat-protocol.zod.ts`. Field-level generated documentation is in `docs/api.md`.
+
+## Route inventory
+
+This table matches the files in `apps/web/src/routes/api/chat/`.
+
+| Route file | Methods | Handler origin |
+| --- | --- | --- |
+| `apps/web/src/routes/api/chat.ts` | `POST` | `postChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` |
+| `apps/web/src/routes/api/chat/abort.ts` | `POST` | `abortChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/abort.ts` |
+| `apps/web/src/routes/api/chat/account.ts` | `DELETE` | Inline handler in the route file, using `eraseUserPiData` and `eraseHostedDurableData` |
+| `apps/web/src/routes/api/chat/commands.ts` | `GET` | `chatCommandsHandler` in the route file |
+| `apps/web/src/routes/api/chat/fork.ts` | `POST` | `forkChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/fork.ts` |
+| `apps/web/src/routes/api/chat/models.ts` | `GET` | `chatModelsHandler` in the route file |
+| `apps/web/src/routes/api/chat/models.discover.ts` | `POST` | `chatModelsDiscoverHandler` in the route file |
+| `apps/web/src/routes/api/chat/new.ts` | `POST` | `newChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/new.ts` |
+| `apps/web/src/routes/api/chat/provenance.ts` | `GET` | `chatProvenanceHandler` in the route file |
+| `apps/web/src/routes/api/chat/providers.ts` | `GET`, `POST`, `DELETE` | Inline handlers in the route file |
+| `apps/web/src/routes/api/chat/question.ts` | `POST` | `questionChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/question.ts` |
+| `apps/web/src/routes/api/chat/resources.ts` | `GET` | `chatResourcesHandler` in the route file |
+| `apps/web/src/routes/api/chat/resume.ts` | `POST` | `resumeChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/resume.ts` |
+| `apps/web/src/routes/api/chat/run.ts` | `GET` | `getChatRunHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/run.ts` |
+| `apps/web/src/routes/api/chat/runs.ts` | `GET` | `listChatRunsHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/runs.ts` |
+| `apps/web/src/routes/api/chat/session.ts` | `GET`, `DELETE` | `getChatSessionHandler` and `deleteChatSessionHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/session.ts` |
+| `apps/web/src/routes/api/chat/sessions.ts` | `GET` | `listChatSessionsHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/sessions.ts` |
+| `apps/web/src/routes/api/chat/settings.ts` | `GET`, `PATCH` | `chatSettingsGetHandler` and `chatSettingsPatchHandler` in the route file |
 
 ## POST /api/chat
 
@@ -24,8 +51,8 @@ The handler in `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts`:
 2. Strips client-supplied `userId` and `userEmail`, then injects the authenticated values.
 3. Sanitizes the prompt with `apps/web/src/lib/pii/sanitizer.ts`.
 4. Enforces session ownership.
-5. Routes to `streamHostedAgentTurn` on Cloudflare for non-legacy sessions, or to `handleChatTurn` for local/legacy JSONL sessions.
-6. Returns NDJSON with `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
+5. Routes to `streamHostedAgentTurn` on Cloudflare when the request is not a legacy JSONL session, or to `handleChatTurn` for local and legacy JSONL sessions.
+6. Returns NDJSON with `Cache-Control: no-cache`, `Content-Type: application/x-ndjson; charset=utf-8`, and `X-Content-Type-Options: nosniff`.
 
 ### Response events
 
@@ -62,7 +89,7 @@ When `streamingBehavior` is set and a live runtime is already streaming, `postCh
 | --- | --- |
 | `GET /api/chat/session?sessionFile=&sessionId=` | Hydrates metadata and messages. An invalid, outside, or missing file creates a fresh session with `sessionReset: true` rather than returning an error. |
 | `DELETE /api/chat/session?sessionFile=&sessionId=` | Deletes the owned mirror row and best-effort ephemeral JSONL. Hosted sessions are tombstoned. |
-| `GET /api/chat/sessions` | Lists sessions for the user. Hosted sessions come from the Durable Object; legacy sessions come from the mirror or filesystem. |
+| `GET /api/chat/sessions` | Lists sessions for the user. Hosted sessions come from the Durable Object; JSONL sessions come from the mirror or filesystem. |
 | `POST /api/chat/new` | Creates a new session. On Cloudflare it returns a `durable:` id. |
 | `POST /api/chat/resume` | Body-based hydration equivalent to the GET route. |
 | `POST /api/chat/fork` | Forks a hosted Durable Object conversation. Returns `400` for a non-hosted conversation. |
@@ -78,6 +105,8 @@ Session hydration logic is in `apps/web/src/lib/pi/chat-runtime/session-read.ts`
 | `GET /api/chat/provenance?sessionId=` | Query provenance rows, optionally filtered by path, tool, or mutation kind |
 
 The recorder is `apps/web/src/lib/pi/run-provenance.ts`; the database sinks are `apps/web/src/lib/db/provenance-sink.ts` and `apps/web/src/lib/db/workspace-provenance.ts`. On Cloudflare these reads are owner-scoped. See [Provenance](systems--provenance).
+
+`apps/web/src/routes/api/chat/provenance.ts` is a file route with an inline `chatProvenanceHandler`; when `isHostedDeployment()` is true it restricts results to session ids returned by `fetchUserSessionIds(userId)` before running the query.
 
 ## Settings
 

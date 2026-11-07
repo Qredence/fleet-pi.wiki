@@ -6,7 +6,7 @@ These are the domain objects that appear across the app, the runtime, the UI, an
 
 | Object | Definition | Canonical store | Primary types |
 | --- | --- | --- | --- |
-| Session | A persisted conversation identified by a session file and id, or a `durable:` id | Pi JSONL locally, `UserPiDurable` hosted | `ChatSessionMetadata`, `ChatSessionInfo`, `DurableSessionId` |
+| Session | A persisted conversation identified by a session file and id, or a `durable:` id | Pi JSONL locally, `UserPiDurable` hosted | `ChatSessionMetadata`, `ChatSessionInfo`, `durableSessionId` |
 | Run | One streamed execution of a turn | `pi_runs` and the JSONL entries | `ChatRunStopReason`, run records |
 | Transcript | The ordered messages and parts of a conversation | JSONL or Durable Object SQLite | `ChatMessage`, `ChatMessagePart` |
 | Event | A frame emitted while a run is in progress | NDJSON stream, `pi_run_events` | `ChatStreamEvent` |
@@ -43,6 +43,8 @@ A projection may be rebuilt. A transient object may disappear. Only canonical st
 On Cloudflare, the transcript moves from the filesystem to the Durable Object. That object is canonical for hosted sessions, while Neon remains a projection. This is the explicit exception recorded in `docs/adr/0004-user-controlled-transcript-deletion.md`.
 
 ## Where each object is defined
+
+Transcript and tool shapes have exactly one definition: `ChatMessage`, `ChatMessagePart`, and `ChatToolPart` come from `packages/pi-protocol/src/chat-types.ts`. `packages/hax-design` no longer carries a local `chat-types.ts`; its agent-elements modules import the protocol types directly, and `packages/hax-design/src/components/agent-elements/types.ts` only declares component prop types such as `AgentChatProps`, `ChatSlots`, and `ModelOption`.
 
 | Object | Type or contract | Implementation |
 | --- | --- | --- |

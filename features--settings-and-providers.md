@@ -4,7 +4,7 @@ Active contributors: Zachary Bensalem
 
 Fleet Pi keeps every user-editable runtime choice in one Settings dialog: appearance, Daytona credentials, LLM provider credentials, the curated chat model list, skills, agent-loop behavior, and Pi harness resources. Provider credentials are managed separately from project settings so a settings save never carries a secret.
 
-This page covers the dialog and the provider/model plumbing behind it. For the registry internals see `systems/provider-model-catalog.md`, for resource loading see `systems/extensions.md`, and for the browser shell see `apps/web/frontend.md`.
+This page covers the dialog and the provider/model plumbing behind it. For the registry internals see [provider-model-catalog](systems--provider-model-catalog), for resource loading see [extensions](systems--extensions), and for the browser shell see [frontend](apps--web--frontend).
 
 ## Purpose
 
@@ -100,7 +100,7 @@ The source of truth depends on the runtime:
 - Local signed-in users with a chat database: the same `pi_user_providers` rows, mirroring hosted behavior.
 - Anonymous or local development without database-backed users: a gitignored file store under `.fleet/`, or environment variables for catalog providers.
 
-The pane's description states the boundary directly: locally, keys live in `.env.local`; deployed, they are encrypted in the account. Project settings never store API keys. `security.md` covers the encryption and tenancy boundary.
+The pane's description states the boundary directly: locally, keys live in `.env.local`; deployed, they are encrypted in the account. Project settings never store API keys. [security](security) covers the encryption and tenancy boundary.
 
 ### OpenAI Chat Completions and custom providers
 
@@ -125,7 +125,7 @@ The pane groups the curated list and the add candidates by provider and offers a
 ### Appearance, sandbox, and agent loop
 
 - Appearance currently contains the theme selector (`system`, `light`, `dark`) from `PersonalizationSection`. Theme preference is a client preference used by the browser shell.
-- Sandbox configures the per-user Daytona API key. It reads `/api/sandbox/settings` for key presence, sandbox readiness, and volume name, and saves through the provider mutation. Organization Daytona keys do not back user sandboxes.
+- Sandbox configures the per-user Daytona API key. The pane receives a `loadSandboxStatus` callback from the right-panel settings context, which is wired to `loadSandboxRuntimeStatus` in `apps/web/src/lib/pi/sandbox-runtime-status.ts`. That helper calls `GET /api/sandbox/settings` and returns `{ keyPresent, sandboxReady, volumeName }`, or `null` when the response is not usable. Saves go through the provider mutation. Organization Daytona keys do not back user sandboxes.
 - Agent loop edits compaction thresholds, retry counts and delays, default thinking level (`off` through `max`), steering and follow-up delivery modes, code mode plus inline budget, and MCP server definitions. MCP entries require a name and an HTTPS URL; headers are `Name=value` lines.
 
 ![Fleet Pi Settings dialog showing the Agent loop pane](../images/web-settings-agent-loop.png)
@@ -158,17 +158,17 @@ Selecting or submitting these commands does not send a prompt. Other resource an
 | --- | --- | --- | --- |
 | Appearance | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/personalization-section.tsx` | Client shell | Browser theme preference |
 | Sandbox | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/sandbox-provider-section.tsx` | `/api/chat/providers`, `/api/sandbox/settings` | User provider secret (Daytona) |
-| Providers | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/provider-credentials-section.tsx` plus `provider-credential-picker.tsx`, `provider-credential-editor.tsx`, `provider-credential-list.tsx` | `apps/web/src/routes/api/chat/providers.ts` | `pi_user_providers`, local file store, or env |
-| LLM Models | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/model-defaults-section.tsx` | `settings.ts`, `models.ts`, `models.discover.ts` | `enabledModels` in project settings; provider model ids in provider rows |
-| Skills | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/resources-section.tsx` | `settings.ts`, `resources.ts` | `skills`, `enableSkillCommands` |
-| Pi Harness | same `resources-section.tsx` with `scope="harness"` | `settings.ts`, `resources.ts` | `packages`, `extensions`, `prompts`, `themes` |
-| Agent loop | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/agent-loop-section.tsx` | `settings.ts` | Compaction, retry, thinking, steering, code mode, MCP settings |
+| Providers | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/provider-credentials-section.tsx` plus `provider-credential-picker.tsx`, `provider-credential-editor.tsx`, `provider-credential-list.tsx` in the same directory | `apps/web/src/routes/api/chat/providers.ts` | `pi_user_providers`, local file store, or env |
+| LLM Models | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/model-defaults-section.tsx` | `apps/web/src/routes/api/chat/settings.ts`, `apps/web/src/routes/api/chat/models.ts`, `apps/web/src/routes/api/chat/models.discover.ts` | `enabledModels` in project settings; provider model ids in provider rows |
+| Skills | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/resources-section.tsx` | `apps/web/src/routes/api/chat/settings.ts`, `apps/web/src/routes/api/chat/resources.ts` | `skills`, `enableSkillCommands` |
+| Pi Harness | same `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/resources-section.tsx` with `scope="harness"` | `apps/web/src/routes/api/chat/settings.ts`, `apps/web/src/routes/api/chat/resources.ts` | `packages`, `extensions`, `prompts`, `themes` |
+| Agent loop | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/agent-loop-section.tsx` | `apps/web/src/routes/api/chat/settings.ts` | Compaction, retry, thinking, steering, code mode, MCP settings |
 
 ## Integration points
 
 - `apps/web/src/routes/index.tsx` composes `SettingsDialog`, passes `initialTab`, and supplies those actions through `RightPanelProvider`.
 - `apps/web/src/lib/pi/chat-queries.ts` owns the React Query keys and cache invalidation for settings, providers, models, resources, and commands.
-- `apps/web/src/routes/api/chat/settings.ts` authenticates, parses with Zod, and delegates to `settings-bridge.ts`.
+- `apps/web/src/routes/api/chat/settings.ts` authenticates, parses with Zod, and delegates to `apps/web/src/lib/pi/runtime/settings-bridge.ts`.
 - `apps/web/src/routes/api/chat/providers.ts` owns credential validation, custom instance allocation, and hot reload triggers.
 - `apps/web/src/lib/pi/runtime/provider-catalog.ts` decides which rows appear configured, using environment and database state.
 - `apps/web/src/lib/pi/runtime/session-factory.ts` consumes the merged settings through `SettingsManager` when a session starts.
@@ -186,6 +186,7 @@ Selecting or submitting these commands does not send a prompt. Other resource an
 | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/use-provider-credentials-controller.ts` | Add/update/remove provider flow. |
 | `packages/hax-design/src/components/fleet-pi/pi/config-panel/shared/provider-metadata.ts` | Provider labels, OCC/custom detection, refresh rules. |
 | `packages/hax-design/src/components/fleet-pi/pi/config-panel/shared/model-patterns.ts` | Curated-list predicates and pattern rewriting. |
+| `packages/pi-protocol/src/model-patterns.ts` | The only `model-patterns` module; `packages/hax-design` has no copy. |
 | `apps/web/src/routes/api/chat/settings.ts` | GET/PATCH settings route. |
 | `apps/web/src/routes/api/chat/providers.ts` | GET/POST/DELETE provider route and validation. |
 | `apps/web/src/routes/api/chat/models.ts` | `scope=enabled` versus `scope=all`. |
@@ -193,23 +194,24 @@ Selecting or submitting these commands does not send a prompt. Other resource an
 | `apps/web/src/lib/pi/runtime/settings-bridge.ts` | Load, merge, persist, hot reload. |
 | `apps/web/src/lib/pi/runtime/durable-project-settings.ts` | Database-backed overrides and portability. |
 | `apps/web/src/lib/pi/runtime/provider-catalog.ts` | Provider configured status. |
+| `apps/web/src/lib/pi/sandbox-runtime-status.ts` | Browser-side sandbox status read (`keyPresent`, `sandboxReady`, `volumeName`). |
 | `apps/web/src/lib/pi/runtime/discover-provider-models.ts` | Remote model listing. |
 | `apps/web/src/lib/pi/slash-commands.ts` | UI builtins and Settings tab mapping. |
 
 ## Entry points for modification
 
-- Add a settings pane: extend `SettingsSectionId` and `SETTINGS_SECTIONS`, add a pane factory in `settings-dialog-panes.tsx`, and add the field to `ChatPiSettings` plus the update schema.
-- Change credential rules: edit the validator in `apps/web/src/routes/api/chat/providers.ts` and the matching editor in `provider-credential-editor.tsx`.
-- Change discovery behavior: edit `discover-provider-models.ts` or the per-provider list helpers in `openai-models-list.ts`.
-- Change the composer model list: update `model-catalog.ts` and `explicit-enabled-model-ids.ts` rather than the UI.
-- Fix a save or reload gap: trace `updateChatSettings` through `hot-reload.ts` and the active runtime map.
+- Add a settings pane: extend `SettingsSectionId` and `SETTINGS_SECTIONS`, add a pane factory in `packages/hax-design/src/components/fleet-pi/pi/settings/settings-dialog-panes.tsx`, and add the field to `ChatPiSettings` plus the update schema.
+- Change credential rules: edit the validator in `apps/web/src/routes/api/chat/providers.ts` and the matching editor in `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/provider-credential-editor.tsx`.
+- Change discovery behavior: edit `apps/web/src/lib/pi/runtime/discover-provider-models.ts` or the per-provider list helpers in `apps/web/src/lib/pi/runtime/openai-models-list.ts`.
+- Change the composer model list: update `apps/web/src/lib/pi/runtime/model-catalog.ts` and `apps/web/src/lib/pi/runtime/explicit-enabled-model-ids.ts` rather than the UI.
+- Fix a save or reload gap: trace `updateChatSettings` through `apps/web/src/lib/pi/runtime/hot-reload.ts` and the active runtime map.
 
 ## Related links
 
-- `systems/provider-model-catalog.md`
-- `systems/extensions.md`
-- `features/workspace-memory.md`
-- `apps/web/frontend.md`
-- `security.md`
-- `api/chat-endpoints.md`
-- `packages/pi-protocol.md`
+- [provider-model-catalog](systems--provider-model-catalog)
+- [extensions](systems--extensions)
+- [workspace-memory](features--workspace-memory)
+- [frontend](apps--web--frontend)
+- [security](security)
+- [chat-endpoints](api--chat-endpoints)
+- [pi-protocol](packages--pi-protocol)

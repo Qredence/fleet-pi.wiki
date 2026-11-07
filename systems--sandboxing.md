@@ -63,6 +63,12 @@ The adapter replaces host-local builtins rather than adding a second set. Plan m
 
 The stock `npm:@daytona/pi` package is CLI-only. The web resource loader excludes it (`apps/web/src/lib/pi/exclude-stock-daytona-pi.ts`) so it cannot collide with the adapter. Do not list it in the project `.pi/settings.json`. Keeping it in a personal `~/.pi` config for local `pi --daytona` is fine outside this repository, but it conflicts with the adapter when both load.
 
+## Sandbox status in the UI
+
+The client reads sandbox state from `GET /api/sandbox/settings`. `loadSandboxRuntimeStatus()` in `apps/web/src/lib/pi/sandbox-runtime-status.ts` fetches that route and returns `{ keyPresent, sandboxReady, volumeName }` when the response body carries a non-empty `volumeName`; it returns `null` for a non-OK response, a non-object body, or a missing volume name. `keyPresent` maps from `daytonaApiKeyConfigured` and `sandboxReady` from `sandboxReady`.
+
+The companion UI component is `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/sandbox-runtime-status.ts`, which renders the resolved status in the config panel. The server side of the route is `apps/web/src/routes/api/sandbox/settings.ts`, which calls `readHostedSandboxStatus` from `apps/web/src/lib/pi/durable/durable-sandbox.ts`.
+
 ## Credentials
 
 Provider credentials reach the sandbox in one of two ways.
@@ -95,7 +101,7 @@ Org keys are scrubbed from the Worker process before session creation (`captureA
 | Sandbox idle | Local cache evicts after 15 minutes; Daytona auto-stops per org policy |
 | Account deletion | Erase hosted storage; the Daytona volume is deleted only by explicit user action or an operator reset |
 
-Failures surface as `daytona_credential_required` when no user key is available and `daytona_sandbox_not_ready` when provisioning has not completed. Both leave the chat usable with host-local tools where policy allows.
+Failures surface as `daytona_credential_required` when no user key is available and `daytona_sandbox_not_ready` when provisioning has not completed. Both leave the chat usable with host-local tools where policy allows. The config panel shows the same state through `loadSandboxRuntimeStatus()` and its `keyPresent` and `sandboxReady` fields.
 
 ## Security properties
 
@@ -122,6 +128,7 @@ The sandbox is isolation for tool execution and files, not a security boundary f
 | `apps/web/src/lib/daytona/sync-daytona-secrets.ts` | Upsert org Secrets and build the create-time secrets map |
 | `apps/web/src/lib/daytona/resolve-user-sandbox-context.ts` | Resolve the per-surface sandbox context and workspace FS |
 | `apps/web/src/lib/daytona/harness-write-target.ts` | Route harness writes to the sandbox workspace |
+| `apps/web/src/lib/pi/sandbox-runtime-status.ts` | `loadSandboxRuntimeStatus` reads `GET /api/sandbox/settings` for the config panel |
 | `apps/web/src/lib/workspace/workspace-fs.ts` | `WorkspaceFS` abstraction for local and sandbox paths |
 | `.pi/extensions/daytona-sandbox.ts` | Fleet adapter: tool registration, status, preview |
 | `apps/web/src/lib/pi/exclude-stock-daytona-pi.ts` | Exclude stock `@daytona/pi` from the web loader |

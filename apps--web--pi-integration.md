@@ -2,7 +2,7 @@
 
 Active contributors: Zachary Bensalem
 
-The Pi integration layer in `apps/web/src/lib/pi/` connects Fleet Pi to the underlying `@earendil-works/pi-coding-agent` engine. It manages the lifecycle of agent sessions, creates dependency-injected session services, dynamically configures LLM models, enforces plan mode restrictions, and handles transcript persistence using JSONL files and Postgres projections.
+The Pi integration layer in `apps/web/src/lib/pi/` connects Fleet Pi to the underlying `@earendil-works/pi-coding-agent` engine. It manages the lifecycle of agent sessions, creates dependency-injected session services, dynamically configures LLM models, enforces plan mode restrictions, and handles transcript persistence using JSONL files, Postgres projections, and the hosted `UserPiDurable` Durable Object path.
 
 ## Purpose
 
@@ -23,13 +23,20 @@ apps/web/src/lib/pi/
 ├── plan-mode.ts              # Plan mode logic, tool allowlists, and prompt injection
 ├── plan-state.ts             # Plan data model, decision tracking, and completion checks
 ├── workspace-resource-catalog.ts # Catalogs skills, prompts, and extensions
-└── runtime/                  # Subsystem services and settings bridge
-    ├── session-factory.ts    # Service factory, bootstrap locks, extension wiring
-    ├── model-catalog.ts      # Model selection, resolution, and thinking levels
-    ├── default-chat-model.ts # Server default model selection and fallbacks
-    ├── active-sessions.ts    # In-memory tracking of active session runtimes
-    ├── isolated-project-settings.ts # In-memory SettingsManager for deployed isolates
-    └── custom-provider-registry.ts  # Native and OCC provider bridges
+├── runtime/                  # Subsystem services and settings bridge
+│   ├── session-factory.ts    # Service factory, bootstrap locks, extension wiring
+│   ├── model-catalog.ts      # Model selection, resolution, and thinking levels
+│   ├── default-chat-model.ts # Server default model selection and fallbacks
+│   ├── active-sessions.ts    # In-memory tracking of active session runtimes
+│   ├── isolated-project-settings.ts # In-memory SettingsManager for deployed isolates
+│   └── custom-provider-registry.ts  # Native and OCC provider bridges
+└── durable/                  # Hosted Durable Object runtime (Cloudflare only)
+    ├── hosted-harness.ts     # Pi Durable harness: models, tools, conversation ops
+    ├── hosted-sandbox-env.ts # Hosted sandbox port contract and execution env
+    ├── hosted-sandbox.ts     # Daytona-backed hosted sandbox implementation
+    ├── hosted-agent-turn.ts  # Worker-to-Durable Object turn proxy
+    ├── hosted-tool-registry.ts # Tool registry and plan/workspace path policy
+    └── user-pi-durable.ts    # The UserPiDurable Durable Object class
 ```
 
 ## Session Services and Factory
@@ -89,12 +96,24 @@ Configuration:
 
 ## `SessionManager` and JSONL Layout
 
-Transcript management for local and legacy sessions relies on Pi's `SessionManager` (`apps/web/src/lib/pi/server-sessions.ts`):
+Transcript management for local sessions relies on Pi's `SessionManager` (`apps/web/src/lib/pi/server-sessions.ts`):
 
 - **Transcript Location**: Sessions write newline-delimited JSON entries to `.fleet/sessions/` (or `/tmp/.fleet/sessions/<userId>/` on deployed isolates).
 - **Safe Path Enforcement**: When a client requests a session by `sessionFile`, `isUsableSessionFile` resolves canonical real paths with `safeRealpath` and verifies that the file resides strictly within the session directory.
 - **Fail-Open Reset**: If a session file is corrupted, points outside the allowed directory, or is missing on disk, Fleet Pi never crashes or returns an error. Instead, it resets cleanly by calling `SessionManager.create` to start a fresh session, emitting `sessionReset: true` on the `start` stream frame.
 - **Database Mirror Recovery**: If an isolate cold-starts and loses an ephemeral `/tmp/` session file, `recoverOwnedSessionFile` fetches the serialized transcript from the Neon Postgres mirror table `pi_sessions` and restores the file locally before hydration.
+- **Session Labels**: Listing sessions passes every `firstMessage` through `normalizeSessionLabel` from `packages/pi-protocol/src/session-label.ts`, which trims whitespace and collapses an exact doubled half-string (`"abcabc"` becomes `"abc"`). The same helper is exported as `@workspace/pi-protocol/session-label` and reused by the UI helpers in `packages/hax-design/src/lib/pi/chat-helpers.ts`.
+
+## Hosted Durable Runtime Modules
+
+When the request runs on Cloudflare against a `durable:` session, `postChatHandler` forwards to `streamHostedAgentTurn` (`apps/web/src/lib/pi/durable/hosted-agent-turn.ts`) instead of the local runtime above. The supporting modules live in `apps/web/src/lib/pi/durable/`:
+
+| Module | Purpose |
+| --- | --- |
+| `apps/web/src/lib/pi/durable/hosted-harness.ts` | Opens the Pi Durable harness with the hosted model set, tool registry, and conversation operations (run, fork, list, read). |
+| `apps/web/src/lib/pi/durable/hosted-sandbox-env.ts` | Declares the `HostedSandboxPort` contract and builds the execution environment handed to the harness. |
+| `apps/web/src/lib/pi/durable/hosted-sandbox.ts` | Daytona-backed implementation of the hosted sandbox port (path resolution, upload, download, command execution). |
+| `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Worker-side proxy that resolves the model and sandbox, then posts to the user's Durable Object. |
 
 ## Model Selection and Configuration
 
@@ -115,7 +134,7 @@ Fleet Pi decouples model selection from hard-coded defaults:
 When a chat turn runs in `"plan"` mode (`apps/web/src/lib/pi/plan-mode.ts`):
 
 - **Read-Only Constraints**: Mutating tools (`write_file`, `replace_string_in_file`, subagent delegation) are stripped from the active session.
-- **Command Policy**: Shell execution is restricted to a strictly vetted read-only allowlist (`command-policy.ts`), blocking write operations or arbitrary shell modifications.
+- **Command Policy**: Shell execution is restricted to a strictly vetted read-only allowlist (`apps/web/src/lib/pi/command-policy.ts`), blocking write operations or arbitrary shell modifications.
 - **Plan Extraction**: Assistant responses are parsed for markdown task lists (`- [ ]`, `- [x]`). State changes emit structured `plan` events.
 - **Decision Interception**: When a plan is formulated, the agent invokes the plan decision mechanism, presenting interactive choices (Execute, Refine, Stay) that pause the turn until answered via `/api/chat/question`.
 

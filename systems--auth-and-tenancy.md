@@ -28,8 +28,9 @@ apps/web/src/lib/auth/
 ├── jwt-verify.ts                    # Remote JWKS Bearer JWT verification (jose)
 ├── csrf.ts                          # Double-submit cookie CSRF tokens
 ├── crypto.ts                        # AES-256-GCM BYOK credential encryption
-├── chat-auth-surface.ts             # AsyncLocalStorage tracking runtime surface
 ├── auth-host-policy.ts              # Origin and host validation rules
+├── legacy-better-auth-server.ts     # Local Better Auth server wiring
+├── legacy-better-auth-tanstack-plugins.ts # Local Better Auth TanStack integration
 ├── server.ts                        # Server entry resolving auth client
 └── client.ts                        # Client-side auth hook and state
 
@@ -44,9 +45,15 @@ apps/web/src/lib/db/
 └── pi-session-deletion.ts          # Relational data erasure routine
 
 apps/web/src/lib/deployment/
+├── boot-check.ts                    # Boot-time environment validation
+├── environment.ts                   # Deployment surface helpers (isHostedDeployment, isCloudflareDeployment)
 ├── trust-zone.ts                    # Trust zones (local, cloudflare-production, cloudflare-preview)
 ├── edge-rate-limit.ts               # Named edge rate limiters (FLEET_PI_SIGN_IN, FLEET_PI_CHAT_START)
-└── readiness.ts                     # Deployment gate validating RLS, markers, and migrations
+├── neon-postgres.ts                 # Managed Postgres bootstrap helpers
+├── neon-preview-connection.ts       # Preview branch connection resolution
+├── preview-worker-isolation.ts      # Preview Worker isolation guards
+├── readiness.ts                     # Deployment gate validating RLS, markers, and migrations
+└── wrangler-preview-json.ts         # Preview Wrangler config generation
 
 apps/web/src/routes/api/
 ├── auth/$.ts                        # Wildcard route handling /api/auth/* proxying
@@ -63,7 +70,6 @@ Fleet Pi runs across multiple deployment targets with distinct identity provider
 | **Local Better Auth** | Local Vite | Better Auth (`.fleet/auth.sqlite`) | Cookie: `better-auth.session_token` | Local SQLite or optional Postgres mirror | Fails open |
 | **Cloudflare Production** | Cloudflare Workers (`cloudflare-production`) | Neon Managed Auth (`neon_auth` schema) | First-party proxy cookies (`__Secure-neon-auth*`) | Postgres `pi_*`, `FORCE RLS`, `fleet_pi_app` role | Fails closed |
 | **Cloudflare Preview** | Cloudflare Workers (`cloudflare-preview`) | Neon Managed Auth | First-party proxy cookies | Dedicated preview database branch; isolated marker | Fails closed |
-| **Neon Function** | Neon Functions (`neon-function`) | Neon Managed Auth | Bearer JWT via Authorization header | Postgres `pi_*`, `FORCE RLS`, `fleet_pi_app` role | Fails closed |
 
 ## Key abstractions
 
@@ -142,7 +148,7 @@ This proxy ensures session cookies remain first-party, preventing third-party co
 
 ### Remote JWKS Bearer JWT verification
 
-Non-browser clients and serverless execution surfaces (such as the legacy Neon Function chat runtime) authenticate using Bearer tokens. In `apps/web/src/lib/auth/jwt-verify.ts`:
+Non-browser clients and service-to-service callers authenticate using Bearer tokens. In `apps/web/src/lib/auth/jwt-verify.ts`:
 1. `parseBearerToken(request)` extracts tokens from `Authorization: Bearer <token>`.
 2. `verifyNeonAuthAccessToken(token)` caches a remote JWKS using `createRemoteJWKSet(new URL(NEON_AUTH_JWKS_URL))` from `jose`.
 3. Validates signature, expiration, issuer (`NEON_AUTH_ISSUER`), and audience (`NEON_AUTH_AUDIENCE`). On hosted deployments with Neon Managed Auth, omitting `NEON_AUTH_ISSUER` fails closed.
@@ -153,10 +159,11 @@ Non-browser clients and serverless execution surfaces (such as the legacy Neon F
 All session-scoped chat and workspace endpoints pass through `withAuthenticatedChatRequest` in `apps/web/src/lib/auth/chat-api-auth.ts`.
 
 `isChatAuthRequired()` returns true whenever:
-- Running on the Neon Function surface (`getChatAuthSurface() === "neon-function"`).
-- Running on Cloudflare Workers (`isHostedDeployment() === true`).
-- Neon Managed Auth is configured.
+- Running on a hosted Cloudflare deployment (`isHostedDeployment() === true`).
+- Neon Managed Auth is configured (`NEON_AUTH_BASE_URL` or `NEON_AUTH_URL`).
 - Explicitly requested via `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH=1`.
+
+There is no longer a runtime surface abstraction. `apps/web/src/lib/auth/chat-api-auth.ts` holds a single policy; the former `chat-auth-surface.ts`, `runWithChatAuthSurface`, and the `"neon-function"` surface value are gone. Every caller is evaluated against the same three conditions above.
 
 When auth is required and no valid cookie or Bearer token is provided, the gate immediately responds with HTTP 401 Unauthorized.
 
@@ -260,7 +267,7 @@ Fleet Pi protects mutation endpoints against cross-site exploitation:
 
 Edge limits are defined in `apps/web/src/lib/deployment/edge-rate-limit.ts` and evaluated in `apps/web/src/server.ts` before reaching request handlers:
 - **`FLEET_PI_SIGN_IN`**: 10 requests per 60 seconds (applied to `/api/auth/*` sign-in, sign-up, and callback routes).
-- **`FLEET_PI_CHAT_START`**: 30 requests per 60 seconds (applied to POST `/api/chat`, `/api/chat/new`, `/api/chat/resume`, `/api/chat/durable-spike`).
+- **`FLEET_PI_CHAT_START`**: 30 requests per 60 seconds (applied to POST `/api/chat`, `/api/chat/new`, `/api/chat/resume`).
 - Implemented via Cloudflare Workers rate-limiting bindings or an in-memory fallback cache (up to 2,048 client IP buckets).
 
 ### Account erasure

@@ -2,7 +2,7 @@
 
 Active contributors: Zachary Bensalem
 
-A transcript is the ordered set of messages in a session. An event is a frame emitted while a run is in progress. Fleet Pi maps Pi's native session and runtime events into two wire contracts, both defined in `packages/pi-protocol`.
+A transcript is the ordered set of messages in a session. An event is a frame emitted while a run is in progress. Fleet Pi maps Pi's native session and runtime events into two wire contracts, both defined in `packages/pi-protocol`. There are exactly two turn runtimes: the local JSONL path owned by `apps/web/src/lib/pi/handle-chat-turn.ts`, and the hosted path owned by the user's `UserPiDurable` Durable Object.
 
 ## The two contracts
 
@@ -10,6 +10,8 @@ A transcript is the ordered set of messages in a session. An event is a frame em
 | --- | --- | --- |
 | `ChatMessage` and parts | `packages/pi-protocol/src/chat-types.ts` | Persisted conversation content, hydrated on refresh |
 | `ChatStreamEvent` | `packages/pi-protocol/src/chat-protocol.ts` | Live NDJSON frames during a run |
+
+These are the only definitions. `packages/hax-design` has no local `chat-types.ts`; agent-elements components import `ChatMessage`, `ChatStatus`, and `ChatToolPart` from `@workspace/pi-protocol/chat-types` directly.
 
 `ChatMessage` is intentionally loose to accommodate tool-specific fields:
 
@@ -20,6 +22,7 @@ type ChatMessage = {
   parts: Array<ChatMessagePart>
   createdAt?: Date | string | number
   experimental_attachments?: Array<{ contentType?: string; url?: string }>
+  [key: string]: unknown
 }
 ```
 
@@ -43,11 +46,11 @@ type ChatMessage = {
 | `done` | `runId`, final `message`, `sessionId`, optional `sessionFile`, `sessionReset`, `stopReason` |
 | `error` | `message`, optional `runId` |
 
-A turn starts with `start`, streams content, and ends with `done` or `error`. `handleChatTurn` guarantees a terminal frame best effort, even when the client disconnects.
+A turn starts with `start`, streams content, and ends with `done` or `error`. `handleChatTurn` in `apps/web/src/lib/pi/handle-chat-turn.ts` guarantees a terminal frame best effort, even when the client disconnects.
 
 ## Mapping Pi events
 
-`apps/web/src/lib/pi/server-chat-stream.ts` subscribes to the Pi session and maps raw events:
+`apps/web/src/lib/pi/server-chat-stream.ts` subscribes to the Pi session and maps raw events. This mapping serves the local JSONL runtime only; the hosted runtime maps its own frames in `apps/web/src/lib/pi/durable/durable-events.ts`.
 
 - `message_update` text deltas become `delta`.
 - Thinking deltas become `thinking`.
@@ -59,7 +62,7 @@ A turn starts with `start`, streams content, and ends with `done` or `error`. `h
 
 `AssistantTurnState` holds the assistant id (used as message id), parts, thinking text, tool inputs, run id, and an error flag. Queue, compaction, and retry frames that arrive before the first assistant turn are buffered so they never precede `start`.
 
-For hosted sessions, `apps/web/src/lib/pi/durable/durable-events.ts` converts Durable conversation views into the same message and event shapes. The Durable Object emits NDJSON frames directly; the Worker forwards them.
+For hosted sessions, `apps/web/src/lib/pi/durable/durable-events.ts` converts Durable conversation views into the same message and event shapes. The Durable Object emits NDJSON frames directly and the Worker forwards them, so `handleChatTurn` in `apps/web/src/lib/pi/handle-chat-turn.ts` is never in the hosted path.
 
 ## Event ordering
 
@@ -84,7 +87,7 @@ sequenceDiagram
 
 ## Plan state in the transcript
 
-Plan state is stored as a custom JSONL entry with `customType: "plan-mode"`. On hydration, `restorePersistedPlanState` reads the last entry and `attachPersistedPlanPart` synthesizes a `tool-PlanWrite` part for the last assistant message. That is why the plan card survives a refresh even though it was not part of the original assistant text.
+Plan state is stored as a custom JSONL entry with `customType: "plan-mode"`. On hydration, `restorePersistedPlanState` in `apps/web/src/lib/pi/server-sessions.ts` reads the last entry and `attachPersistedPlanPart` in the same file synthesizes a `tool-PlanWrite` part for the last assistant message. That is why the plan card survives a refresh even though it was not part of the original assistant text.
 
 `createPlanToolPart` in `apps/web/src/lib/pi/plan-state.ts` produces the card payload:
 
@@ -97,7 +100,7 @@ Plan state is stored as a custom JSONL entry with `customType: "plan-mode"`. On 
 
 `sessionEntriesToChatMessages` in `apps/web/src/lib/pi/server-sessions.ts` converts JSONL entries to `ChatMessage[]`. It preserves message ids across reloads with a restored id map, so tool cards and plan decisions can be matched after hydration.
 
-The browser calls `GET /api/chat/session` or `POST /api/chat/resume` with the stored pointer. A valid session returns metadata and messages; an invalid one returns a fresh session and `sessionReset: true`.
+The browser calls `GET /api/chat/session` or `POST /api/chat/resume` with the stored pointer. A valid local session returns metadata and messages; an invalid one returns a fresh session and `sessionReset: true`. Session list labels pass through `normalizeSessionLabel` from `packages/pi-protocol/src/session-label.ts` in the same file.
 
 ## Hosted transcript specifics
 
@@ -107,20 +110,23 @@ The browser calls `GET /api/chat/session` or `POST /api/chat/resume` with the st
 - `messagesFromEntries` for resting-state transcript reads.
 - `createDurableViewDiff` for incremental views.
 
-The live stream and the persisted transcript therefore share the same wire shapes, even though the storage engine differs.
+The live stream and the persisted transcript therefore share the same wire shapes, even though the storage engine differs. `postChatHandler` in `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` chooses between the two runtimes: `streamHostedAgentTurn` for `durable:` session ids on Cloudflare, and `handleChatTurn` otherwise. There is no third transcript backend.
 
 ## Entry points for modification
 
-To add an event, update the union and Zod schema, map it in `server-chat-stream.ts` (and `durable-events.ts` if hosted), add a reducer branch, and update the UI tool or message renderer. To add a message part, update `chat-types.ts`, the normalization helper in `packages/hax-design/src/components/agent-elements/utils/`, and the renderer.
+To add an event, update the union in `packages/pi-protocol/src/chat-protocol.ts` and `packages/pi-protocol/src/chat-protocol.zod.ts`, map it in `apps/web/src/lib/pi/server-chat-stream.ts` (and `apps/web/src/lib/pi/durable/durable-events.ts` for the hosted runtime), add a reducer branch, and update the UI tool or message renderer. To add a message part, update `packages/pi-protocol/src/chat-types.ts`, the normalization helper under `packages/hax-design/src/components/agent-elements/utils/`, and the renderer.
 
 ## Key source files
 
 | File | Purpose |
 | --- | --- |
-| `packages/pi-protocol/src/chat-types.ts` | Message and part types |
+| `packages/pi-protocol/src/chat-types.ts` | Message and part types, including `ChatToolPart` |
 | `packages/pi-protocol/src/chat-protocol.ts` | Event union and plan state |
+| `packages/pi-protocol/src/session-label.ts` | `normalizeSessionLabel` for session labels |
 | `apps/web/src/lib/pi/server-chat-stream.ts` | Local Pi event mapping |
+| `apps/web/src/lib/pi/handle-chat-turn.ts` | Local JSONL turn runtime |
 | `apps/web/src/lib/pi/durable/durable-events.ts` | Hosted event and transcript conversion |
+| `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Hosted turn entry point |
 | `apps/web/src/lib/pi/chat-stream-state.ts` | Browser reducer |
 | `apps/web/src/lib/pi/server-sessions.ts` | JSONL to messages |
 | `apps/web/src/lib/pi/plan-state.ts` | Plan card and state transitions |

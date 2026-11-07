@@ -6,15 +6,15 @@ Fleet Pi is assembled from a small set of internal machinery. Each system below 
 
 ## Chat runtime
 
-The local and legacy JSONL path. `handleChatTurn` (in `apps/web/src/lib/pi/handle-chat-turn.ts`) owns one turn: sanitize the prompt, obtain a runtime from `createPiRuntime`, subscribe to Pi session events, normalize them into `ChatStreamEvent` frames, and finish with a terminal `done` frame. `server-runtime.ts` caches live `AgentSessionRuntime` records with a TTL and a concurrency cap, while `server-chat-stream.ts` keeps the per-turn `AssistantTurnState`. See [Chat runtime](systems--chat-runtime).
+One of the two execution paths, the local JSONL path. `handleChatTurn` (in `apps/web/src/lib/pi/handle-chat-turn.ts`) owns one turn: sanitize the prompt, obtain a runtime from `createPiRuntime`, subscribe to Pi session events, normalize them into `ChatStreamEvent` frames, and finish with a terminal `done` frame. `apps/web/src/lib/pi/server-runtime.ts` caches live `AgentSessionRuntime` records with a TTL and a concurrency cap, while `apps/web/src/lib/pi/server-chat-stream.ts` keeps the per-turn `AssistantTurnState`. Requests enter through TanStack Start file routes under `apps/web/src/routes/api/`, which call plain handler functions in `apps/web/src/lib/pi/chat-runtime/handlers/` with no router layer between them. See [Chat runtime](systems--chat-runtime).
 
 ## Durable agent runtime
 
-The hosted path. Each signed-in user gets one `UserPiDurable` Durable Object backed by SQLite. It owns the transcript, the Pi Durable harness, a per-turn gate, steering and follow-up queues, fork, and tombstone deletion. `hosted-agent-turn.ts` forwards a Worker request into the object. See [Durable agent runtime](systems--durable-agent-runtime).
+The hosted path. Each signed-in user gets one `UserPiDurable` Durable Object backed by SQLite. It owns the transcript, the Pi Durable harness, a per-turn gate, steering and follow-up queues, fork, and tombstone deletion. `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` forwards a Worker request into the object. See [Durable agent runtime](systems--durable-agent-runtime).
 
 ## Session persistence
 
-Pi JSONL remains the canonical local transcript under `.fleet/sessions`; Neon mirrors it as a projection for listing and recovery, and durable sessions store their transcript in the Durable Object instead. Path containment, ownership probes, recovery after cold starts, tombstones, and purge windows all live here. See [Session persistence](systems--session-persistence).
+Pi JSONL remains the canonical local transcript under `.fleet/sessions`; Neon mirrors it as a projection for listing and recovery, and hosted sessions store their transcript in the Durable Object instead. Path containment, ownership probes, recovery after cold starts, tombstones, and purge windows all live here. See [Session persistence](systems--session-persistence).
 
 ## Workspace system
 

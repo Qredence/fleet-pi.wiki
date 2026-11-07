@@ -1,6 +1,6 @@
 # API
 
-Fleet Pi exposes a TanStack Start API under `/api`. The chat group streams newline-delimited JSON; the workspace group returns JSON documents over the canonical `agent-workspace/`; the platform group covers sandbox configuration, webhooks, auth session lookup, and health.
+Every endpoint is a TanStack Start file route under `apps/web/src/routes/api/`. There is no separate function host and no shared HTTP router: each route file exports a `Route` and calls a plain handler function directly. The chat group streams newline-delimited JSON; the workspace group returns JSON documents over the canonical `agent-workspace/`; the platform group covers sandbox configuration, webhooks, auth session lookup, and health.
 
 The generated reference is `docs/api.md`, produced from `apps/web/openapi.json` by `pnpm generate:docs`. This wiki page explains the surface and the conventions; the generated file has the field-level schemas.
 
@@ -17,8 +17,7 @@ The route files are thin adapters. Logic lives under `apps/web/src/lib/`; for ex
 
 `isChatAuthRequired` in `apps/web/src/lib/auth/chat-api-auth.ts` requires auth when any of these is true:
 
-- The request is served by the legacy Neon Function surface.
-- The app is a hosted Cloudflare deployment (`FLEET_PI_DEPLOYMENT=cloudflare`).
+- The app is a hosted Cloudflare deployment (`isHostedDeployment()`).
 - Neon Managed Auth is configured (`NEON_AUTH_BASE_URL` or `NEON_AUTH_URL`).
 - `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH=1`.
 
@@ -30,13 +29,13 @@ Session-scoped routes call `enforceChatSessionOwnership` or `enforceRunOwnership
 
 | Group | Endpoints | Purpose |
 | --- | --- | --- |
-| Chat | `POST /api/chat`, `/api/chat/session`, `/api/chat/sessions`, `/api/chat/new`, `/api/chat/resume`, `/api/chat/fork`, `/api/chat/abort`, `/api/chat/question` | Run and manage conversations |
-| Chat data | `/api/chat/run`, `/api/chat/runs`, `/api/chat/provenance` | Read runs and provenance |
-| Catalogs | `/api/chat/models`, `/api/chat/models/discover`, `/api/chat/resources`, `/api/chat/commands` | Model, resource, and slash-command discovery |
-| Configuration | `/api/chat/settings`, `/api/chat/providers`, `/api/chat/account` | Pi settings, BYOK providers, account erasure |
+| Chat | `POST /api/chat`, `GET` and `DELETE /api/chat/session`, `GET /api/chat/sessions`, `POST /api/chat/new`, `POST /api/chat/resume`, `POST /api/chat/fork`, `POST /api/chat/abort`, `POST /api/chat/question` | Run and manage conversations |
+| Chat data | `GET /api/chat/run`, `GET /api/chat/runs`, `GET /api/chat/provenance` | Read runs and provenance |
+| Catalogs | `GET /api/chat/models`, `POST /api/chat/models/discover`, `GET /api/chat/resources`, `GET /api/chat/commands` | Model, resource, and slash-command discovery |
+| Configuration | `GET` and `PATCH /api/chat/settings`, `GET`/`POST`/`DELETE /api/chat/providers`, `DELETE /api/chat/account` | Pi settings, BYOK providers, account erasure |
 | Workspace | `/api/workspace/tree`, `/file`, `/items`, `/item`, `/search`, `/health`, `/reindex` | Browse, read, search, and index `agent-workspace/` |
-| Sandbox | `/api/sandbox/settings`, `/api/sandbox/preview` | Local Daytona config and preview links |
-| Platform | `/api/webhooks/daytona`, `/api/auth/session`, `/api/health` | Webhook, auth session, health |
+| Sandbox | `GET` and `POST /api/sandbox/settings`, `/api/sandbox/preview` | Local Daytona config and preview links |
+| Platform | `/api/webhooks/daytona`, `/api/auth/session`, `/api/auth/*`, `/api/health` | Webhook, auth session, health |
 
 ## Chat endpoint summary
 
@@ -90,7 +89,7 @@ Errors are JSON objects with a `message` field. Known request-context failures u
 | 401 | Auth required and missing or invalid |
 | 403 | Session or run belongs to another user, or CSRF failed |
 | 404 | Session, run, item, or sandbox not found |
-| 409 | No live runtime in this isolate (hosted legacy path) |
+| 409 | No live runtime in this isolate for a legacy session on Cloudflare |
 | 429 | Workspace reindex rate limit exceeded |
 | 503 | Durable namespace unavailable, sandbox unavailable, or webhook secret unset |
 

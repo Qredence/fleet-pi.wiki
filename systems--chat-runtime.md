@@ -2,7 +2,7 @@
 
 Active contributors: Zachary Bensalem
 
-The chat runtime is the local and legacy execution path for one chat turn. It turns an HTTP request into a Pi `AgentSessionRuntime`, streams normalized NDJSON events to the browser, and keeps a warm runtime alive for follow-up turns. The hosted path that bypasses it is described in [Durable agent runtime](systems--durable-agent-runtime).
+The chat runtime is the request-facing layer for one chat turn. Fleet Pi has exactly two execution paths behind it: the local JSONL path, where `handleChatTurn` turns an HTTP request into a Pi `AgentSessionRuntime` and streams normalized NDJSON events, and the hosted path, where `streamHostedAgentTurn` forwards the turn to the user's `UserPiDurable` Durable Object. The hosted path is described in [Durable agent runtime](systems--durable-agent-runtime); this page covers the local path, the shared entry point, and how the two are chosen.
 
 ## Purpose
 
@@ -12,10 +12,25 @@ The chat runtime is the local and legacy execution path for one chat turn. It tu
 - Provide abort, follow-up steering, question resolution, and a bounded failure mode.
 - Persist the canonical JSONL transcript and mirror it to Neon best effort.
 
-## Directory layout
+## Entry point and directory layout
+
+There is no HTTP router or dispatcher. Each endpoint is a TanStack Start file route under `apps/web/src/routes/api/chat/` that calls a plain async handler function from `apps/web/src/lib/pi/chat-runtime/handlers/`. For example `apps/web/src/routes/api/chat.ts` handles only `POST` and calls `postChatHandler`, and `apps/web/src/routes/api/chat/session.ts` maps `GET` and `DELETE` to `getChatSessionHandler` and `deleteChatSessionHandler`.
 
 | Path | Role |
 | --- | --- |
+| `apps/web/src/routes/api/chat.ts` | `POST /api/chat` file route, calls `postChatHandler` |
+| `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Auth, parsing, ownership, runtime selection, NDJSON response |
+| `apps/web/src/lib/pi/chat-runtime/handlers/abort.ts` | `POST /api/chat/abort` |
+| `apps/web/src/lib/pi/chat-runtime/handlers/fork.ts` | `POST /api/chat/fork` |
+| `apps/web/src/lib/pi/chat-runtime/handlers/new.ts` | `POST /api/chat/new` |
+| `apps/web/src/lib/pi/chat-runtime/handlers/question.ts` | `POST /api/chat/question` |
+| `apps/web/src/lib/pi/chat-runtime/handlers/resume.ts` | `POST /api/chat/resume` |
+| `apps/web/src/lib/pi/chat-runtime/handlers/run.ts` | `GET /api/chat/run` |
+| `apps/web/src/lib/pi/chat-runtime/handlers/runs.ts` | `GET /api/chat/runs` |
+| `apps/web/src/lib/pi/chat-runtime/handlers/session.ts` | `GET` and `DELETE /api/chat/session` |
+| `apps/web/src/lib/pi/chat-runtime/handlers/sessions.ts` | `GET /api/chat/sessions` |
+| `apps/web/src/lib/pi/chat-runtime/session-read.ts` | Shared session hydration helpers |
+| `apps/web/src/lib/pi/chat-runtime/session-request.ts` | Session identifier parsing from query or body |
 | `apps/web/src/lib/pi/handle-chat-turn.ts` | Turn orchestrator and async event generator |
 | `apps/web/src/lib/pi/server-runtime.ts` | Runtime cache, creation, retention, abort, questions |
 | `apps/web/src/lib/pi/server-chat-stream.ts` | Pi event to `ChatStreamEvent` normalization |
@@ -25,16 +40,29 @@ The chat runtime is the local and legacy execution path for one chat turn. It tu
 | `apps/web/src/lib/pi/plan-mode.ts` | Mode tool sets and plan extension |
 | `apps/web/src/lib/pi/runtime/active-sessions.ts` | Process-local active session record map |
 
+### Runtime selection in postChatHandler
+
+`postChatHandler` makes the only branch between the two runtimes, after auth, schema parsing, prompt sanitization, and session ownership:
+
+1. `withAuthenticatedChatRequest` resolves the caller.
+2. `ChatRequestSchema` parses the body; client-supplied `userId` and `userEmail` are cleared and replaced from the auth session.
+3. `sanitizePii` cleans the prompt; an empty prompt returns `400 Missing message`.
+4. `enforceChatSessionOwnership` rejects foreign sessions with `403`.
+5. When `isCloudflareDeployment()` is true and `isLegacyChatSession(body)` is false, the turn goes to `streamHostedAgentTurn` with the authenticated `userId`.
+6. Otherwise the turn runs locally through `handleChatTurn`, after an optional steering or follow-up queue on a live runtime.
+
+A request that sets `streamingBehavior` on Cloudflare with no live runtime for a legacy session returns `409` with `error: "not-live"`; the browser treats that as a cold start.
+
 ## Key abstractions
 
 | Abstraction | Owner | Meaning |
 | --- | --- | --- |
 | `AgentSessionRuntime` | Pi | Live session, services, model, tool set |
-| `ActiveSessionRecord` | `runtime/active-sessions.ts` | Cached runtime plus last-used time and disposal timer |
-| `AssistantTurnState` | `server-chat-stream.ts` | Accumulated parts, tool inputs, run id, thinking text |
-| `TurnStartContext` | `server-chat-stream.ts` | Buffered events, diagnostics, first-start flag, abort state |
+| `ActiveSessionRecord` | `apps/web/src/lib/pi/runtime/active-sessions.ts` | Cached runtime plus last-used time and disposal timer |
+| `AssistantTurnState` | `apps/web/src/lib/pi/server-chat-stream.ts` | Accumulated parts, tool inputs, run id, thinking text |
+| `TurnStartContext` | `apps/web/src/lib/pi/server-chat-stream.ts` | Buffered events, diagnostics, first-start flag, abort state |
 | `ChatStreamEvent` | `@workspace/pi-protocol` | `start`, `delta`, `thinking`, `tool`, `queue`, `compaction`, `retry`, `state`, `plan`, `error`, `done` |
-| `ChatRuntimeMetadata` | `server-runtime.ts` | Session identity, mode, plan action, user |
+| `ChatRuntimeMetadata` | `apps/web/src/lib/pi/server-runtime.ts` | Session identity, mode, plan action, user |
 
 ## How it works
 
@@ -98,43 +126,51 @@ The process owns one runtime map. Capacity is enforced per isolate, not globally
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant R as /api/chat
+    participant F as routes/api/chat.ts
+    participant R as postChatHandler
     participant H as handleChatTurn
     participant S as createPiRuntime
     participant P as Pi session
-    C->>R: POST ChatRequest (NDJSON expected)
-    R->>H: prompt + signal + recorder
-    H->>H: sanitizePii, reject empty
-    H->>S: createPiRuntime(context, body, model)
-    S->>S: reuse record or build services
-    S->>P: createAgentSessionRuntime
-    S-->>H: runtime + diagnostics + workspace
-    H->>P: subscribe(events)
-    H->>P: prompt(text)
-    loop stream
-        P-->>H: AgentSessionEvent
-        H->>H: handleSessionEvent -> ChatStreamEvent
-        H-->>C: yield frame
+    C->>F: POST ChatRequest (NDJSON expected)
+    F->>R: postChatHandler(request)
+    R->>R: auth, parse, sanitizePii, ownership
+    alt hosted session
+        R->>R: streamHostedAgentTurn (UserPiDurable)
+    else local or legacy JSONL session
+        R->>H: prompt + signal + recorder
+        H->>S: createPiRuntime(context, body, model)
+        S->>S: reuse record or build services
+        S->>P: createAgentSessionRuntime
+        S-->>H: runtime + diagnostics + workspace
+        H->>P: subscribe(events)
+        H->>P: prompt(text)
+        loop stream
+            P-->>H: AgentSessionEvent
+            H->>H: handleSessionEvent -> ChatStreamEvent
+            H-->>C: yield frame
+        end
+        P-->>H: agent_settled
+        H->>P: waitForIdle
+        H->>H: mirror JSONL, completeAssistantTurn
+        H-->>C: done
+        H->>S: release runtime (TTL disposal)
     end
-    P-->>H: agent_settled
-    H->>P: waitForIdle
-    H->>H: mirror JSONL, completeAssistantTurn
-    H-->>C: done
-    H->>S: release runtime (TTL disposal)
 ```
 
 ## Integration points
 
-- `/api/chat` authenticates and routes; see [Chat API](apps--web--chat-api).
+- `apps/web/src/routes/api/chat.ts` is the entry route; see [Chat API](apps--web--chat-api).
 - `createSessionServices` is shared with model listing, settings, and resources; see [Pi integration](apps--web--pi-integration).
 - Plan and harness tool sets come from `plan-mode.ts`; see [Modes and plan mode](features--modes-and-plan-mode).
 - Model resolution is described in [Provider and model catalog](systems--provider-model-catalog).
 - Transcript persistence and mirroring are described in [Session persistence](systems--session-persistence).
+- Hosted execution is described in [Durable agent runtime](systems--durable-agent-runtime).
 
 ## Key source files
 
 | File | Responsibility |
 | --- | --- |
+| `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Auth gate, body parsing, prompt sanitization, ownership, runtime selection |
 | `apps/web/src/lib/pi/handle-chat-turn.ts` | Generator bridge, turn lifecycle, abort and error paths |
 | `apps/web/src/lib/pi/server-runtime.ts` | Cache, creation, reuse, capacity, questions, plan application |
 | `apps/web/src/lib/pi/server-chat-stream.ts` | Event reducer, buffering, terminal frames |
@@ -147,11 +183,12 @@ sequenceDiagram
 
 ## Entry points for modification
 
-- Change turn semantics in `handle-chat-turn.ts`; keep the terminal-frame guarantee.
-- Change stream shape in `server-chat-stream.ts` and `packages/pi-protocol/src/chat-protocol.ts` together.
-- Change capacity or TTL through `server-runtime.ts` and `FLEET_PI_RUNTIME_TTL_MS`.
+- Change turn semantics in `apps/web/src/lib/pi/handle-chat-turn.ts`; keep the terminal-frame guarantee.
+- Change stream shape in `apps/web/src/lib/pi/server-chat-stream.ts` and `packages/pi-protocol/src/chat-protocol.ts` together.
+- Change capacity or TTL through `apps/web/src/lib/pi/server-runtime.ts` and `FLEET_PI_RUNTIME_TTL_MS`.
 - Change abort behavior in `abortActiveSession` or the signal listener.
-- Add a new cached field to `ActiveSessionRecord` in `runtime/active-sessions.ts`, then clean it up in `disposeRuntimeRecord`.
+- Add a new cached field to `ActiveSessionRecord` in `apps/web/src/lib/pi/runtime/active-sessions.ts`, then clean it up in `disposeRuntimeRecord`.
+- Add an endpoint by creating a file route under `apps/web/src/routes/api/chat/` and a matching plain handler under `apps/web/src/lib/pi/chat-runtime/handlers/`.
 
 ## Related links
 

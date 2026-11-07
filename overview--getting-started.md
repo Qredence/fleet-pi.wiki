@@ -1,10 +1,10 @@
 # Getting started
 
-Fleet Pi runs as a normal pnpm workspace. You need Node.js 22.19 or newer, pnpm 11.1.3, and an LLM provider before the agent can answer.
+Fleet Pi runs as a normal pnpm workspace. You need Node.js 24.22 or newer, pnpm 11.1.3, and an LLM provider before the agent can answer.
 
 ## Prerequisites
 
-- Node.js 22.19+ (`.nvmrc` pins the version used in CI).
+- Node.js 24.22+ (`.nvmrc` pins `24.22.2`, the version used in CI).
 - pnpm 11.1.3 via Corepack. The version is pinned in `package.json#packageManager`.
 - An LLM provider key: set one in Settings after launch, or place provider env vars in `.env`.
 - Optional: a Daytona API key if you want file and shell tools on hosted Fleet Pi, or an isolated sandbox locally.
@@ -61,13 +61,15 @@ Run from the repository root:
 | `pnpm dev` | Start the web app on port 3000 |
 | `pnpm build` | Turbo build for all packages |
 | `pnpm typecheck` | TypeScript across the workspace |
-| `pnpm lint` | ESLint for apps, packages, and `.pi/extensions` |
+| `pnpm lint` | Oxlint for apps, packages, scripts, and `.pi/extensions` |
+| `pnpm format` | Oxfmt write pass; `pnpm format:check` is the CI gate |
 | `pnpm test` | Vitest unit tests |
 | `pnpm e2e` | Playwright suite |
 | `pnpm syncpack` | Check dependency version consistency |
 | `pnpm knip` | Find unused files and exports |
 | `pnpm jscpd` | Duplicate-code scan |
 | `pnpm tech-debt` | Repository debt scan |
+| `pnpm guard:no-eslint-prettier` | Fail if a retired ESLint or Prettier config reappears |
 | `pnpm generate:docs` | Regenerate `docs/api.md`, `docs/architecture.md`, `docs/project-structure.md` |
 | `pnpm validate-agents-md` | Verify commands documented in `AGENTS.md` still run |
 
@@ -119,7 +121,7 @@ pnpm --filter web deploy:cloudflare
 
 **Port 3000 is busy.** Stop the other process or run `pnpm --filter web dev -- --port <port>`.
 
-**A session looks empty after a cold start.** Hosted sessions live in the Durable Object; legacy JSONL sessions may be recovered from the Neon mirror. See [Session persistence](systems--session-persistence).
+**A session looks empty after a cold start.** Hosted sessions live in the Durable Object; local JSONL sessions may be recovered from the Neon mirror. See [Session persistence](systems--session-persistence).
 
 ## Related pages
 

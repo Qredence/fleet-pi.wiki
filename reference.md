@@ -25,6 +25,8 @@ Lookup pages for configuration, persisted data, and dependencies. These pages de
 | Typed settings tables | `apps/web/src/lib/db/chat-postgres-user-settings.ts` |
 | Workspace contract | `apps/web/src/lib/workspace/workspace-contract.ts` |
 | Chat wire types | `packages/pi-protocol/src/chat-protocol.ts` |
+| Session label normalization | `packages/pi-protocol/src/session-label.ts` |
+| Static-analysis policy (Oxfmt and Oxlint) | `vite.config.ts` |
 
 ## Conventions
 
@@ -32,8 +34,8 @@ Lookup pages for configuration, persisted data, and dependencies. These pages de
 - `pi_*` refers to Postgres tables owned by the chat mirror and settings layer.
 - `provenance_*` refers to local SQLite tables in `workspace-projection.sqlite`.
 - "Hosted" means Cloudflare Workers with `FLEET_PI_DEPLOYMENT=cloudflare`.
-- "Legacy" means the Neon Function entry in `functions/chat.ts`.
 - `durable:` prefixes hosted session ids and conversation ids.
+- Every API endpoint is a TanStack Start file route under `apps/web/src/routes/`. There is no separate HTTP dispatcher.
 
 ## Related pages
 

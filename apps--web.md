@@ -27,7 +27,7 @@ apps/web/
 │   │   └── api/              # HTTP API routes
 │   │       ├── chat.ts       # POST /api/chat route definition
 │   │       ├── chat/         # Supporting chat sub-endpoints
-│   │       ├── workspace/    # Agent workspace file and indexing APIs
+│   │       ├── workspace/    # Agent workspace file, search, and indexing APIs
 │   │       ├── sandbox/      # Daytona sandbox management endpoints
 │   │       ├── auth/         # Neon Auth proxy & Better Auth endpoints
 │   │       ├── webhooks/     # External webhooks (Daytona events)
@@ -36,7 +36,7 @@ apps/web/
 │       ├── pi/               # Chat runtime, client hooks, turn streaming
 │       │   ├── runtime/      # Session factory, settings bridge, catalogs
 │       │   ├── durable/      # Hosted UserPiDurable Durable Object path
-│       │   └── chat-runtime/ # HTTP handlers for chat endpoints
+│       │   └── chat-runtime/ # Handlers called directly by chat route files
 │       ├── db/               # Neon Postgres schema, migrations, session mirror
 │       ├── auth/             # Managed Auth, JWT verification, BYOK encryption
 │       ├── daytona/          # Per-user Daytona sandbox & volume integration
@@ -46,6 +46,27 @@ apps/web/
 │       ├── analytics/        # PostHog analytics integration
 │       └── logger.ts         # Pino structured logging
 ```
+
+## Scripts
+
+`apps/web/package.json` drives the workspace. Lint and format are `vp lint` and `vp fmt` (Oxlint and Oxfmt via the `fmt` and `lint` blocks of the root `vite.config.ts`), and TypeScript scripts run through `vpx`:
+
+| Script | Command | Purpose |
+| --- | --- | --- |
+| `dev` | `vite dev --port 3000` | Local development server. |
+| `build` | `vite build` | Production build. |
+| `build:cloudflare` | `FLEET_PI_TARGET=cloudflare vite build` | Worker-targeted build. |
+| `lint` | `vp lint` | Lint the package. |
+| `format` | `vp fmt` | Format the package. |
+| `typecheck` | `tsc --noEmit` | Type check without emit. |
+| `test` | `vitest run && vitest run --config vitest.workers.config.ts` | Node and Workers test runs. |
+| `e2e` | `playwright test` | Playwright suite in `apps/web/e2e` (`*.e2e.ts`). |
+| `generate:openapi` | `vpx scripts/generate-openapi.ts` | Regenerate the OpenAPI document. |
+| `chat:migrate` | `vpx scripts/chat-migrate.ts` | Apply chat schema, grants, and RLS. |
+| `chat:purge` | `vpx scripts/purge-chat-mirror.ts` | Purge the chat mirror projection. |
+| `verify-deployment-readiness` | `vpx scripts/verify-deployment-readiness.ts` | Deployment readiness gate. |
+
+Tests live next to the code in `__tests__/` directories. Playwright specs sit in `apps/web/e2e/` with the `.e2e.ts` suffix, with nested cases under `apps/web/e2e/__tests__/` and shared helpers in `apps/web/e2e/chat-flows-support.ts`. Artifacts go to `testInfo.outputPath()`, never a machine path.
 
 ## Route Map
 
@@ -89,10 +110,16 @@ Chat routes are declared under `apps/web/src/routes/api/chat.ts` and `apps/web/s
 | --- | --- | --- | --- |
 | `GET` | `/api/workspace/tree` | `apps/web/src/routes/api/workspace/tree.ts` | Directory tree for `agent-workspace/` |
 | `GET` | `/api/workspace/file` | `apps/web/src/routes/api/workspace/file.ts` | File content inspection |
+| `GET` | `/api/workspace/item` | `apps/web/src/routes/api/workspace/item.ts` | Single workspace item lookup |
 | `GET` | `/api/workspace/items` | `apps/web/src/routes/api/workspace/items.ts` | Semantic items (memories, plans) |
-| `POST` | `/api/workspace/reindex` | `apps/web/src/routes/api/workspace/reindex.ts` | Triggers workspace re-indexing |
-| `GET` | `/api/sandbox/settings` | `apps/web/src/routes/api/sandbox/settings.ts` | Daytona sandbox configuration |
+| `GET` | `/api/workspace/search` | `apps/web/src/routes/api/workspace/search.ts` | Workspace full-text search |
+| `GET` | `/api/workspace/health` | `apps/web/src/routes/api/workspace/health.ts` | Workspace readiness probe |
+| `GET`, `POST` | `/api/workspace/reindex` | `apps/web/src/routes/api/workspace/reindex.ts` | CSRF token fetch and workspace re-indexing |
+| `GET`, `POST` | `/api/sandbox/settings` | `apps/web/src/routes/api/sandbox/settings.ts` | Daytona sandbox configuration |
+| `GET` | `/api/sandbox/preview` | `apps/web/src/routes/api/sandbox/preview.ts` | Sandbox preview handle lookup |
 | `POST` | `/api/webhooks/daytona` | `apps/web/src/routes/api/webhooks/daytona.ts` | Daytona lifecycle webhooks |
+| `GET` | `/api/health` | `apps/web/src/routes/api/health.ts` | Health and readiness check |
+| `GET` | `/api/auth/session` | `apps/web/src/routes/api/auth/session.ts` | Current auth session lookup |
 | `ALL` | `/api/auth/$` | `apps/web/src/routes/api/auth/$.ts` | Auth proxy (Neon Managed Auth or local Better Auth) |
 
 ## Server/Client Boundary and Architectural Invariants
@@ -137,7 +164,7 @@ sequenceDiagram
         PostChat->>Durable: streamHostedAgentTurn(stub.fetch /agent)
         Durable->>Durable: Acquire Turn Gate & Run Pi in DO
         Durable-->>Client: Stream NDJSON Events (SQLite transcript)
-    else Local JSONL or Legacy Session
+    else Local JSONL Session
         PostChat->>LocalPi: handleChatTurn()
         LocalPi->>Postgres: syncPiSessionMirrorSafely (RLS)
         LocalPi-->>Client: Stream NDJSON Events (File transcript)
@@ -148,13 +175,13 @@ sequenceDiagram
 
 The routing decision occurs inside `postChatHandler` (`apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts`):
 - **Hosted Durable Runtime**: If the server environment is Cloudflare (`isCloudflareDeployment()`) and the session is not legacy (`!isLegacyChatSession(body)`), execution routes to `streamHostedAgentTurn`. The session is pinned to the user's `UserPiDurable` Durable Object, where SQLite acts as the canonical transcript storage.
-- **Local JSONL Runtime**: If running in local development or accessing an existing legacy file-based session (`sessionFile` provided or non-`durable:` ID), the turn executes through `handleChatTurn`. This initializes or reuses an in-process `AgentSessionRuntime` and writes JSONL transcripts to `.fleet/sessions/` while asynchronously updating the Neon database projection.
+- **Local JSONL Runtime**: If running in local development or accessing an existing file-based session (`sessionFile` provided or non-`durable:` ID), the turn executes through `handleChatTurn`. This initializes or reuses an in-process `AgentSessionRuntime` and writes JSONL transcripts to `.fleet/sessions/` while asynchronously updating the Neon database projection.
 
 ## Key Abstractions
 
 | Abstraction | Path | Purpose |
 | --- | --- | --- |
-| `server.ts` | `apps/web/src/server.ts` | Workerd entry point that executes edge rate limits, handles the durable spike route, and binds the request scope. |
+| `apps/web/src/server.ts` | `apps/web/src/server.ts` | Workerd entry point that executes edge rate limits and binds the request scope. |
 | `requestScoped` | `apps/web/src/lib/runtime/request-scope.ts` | Creates and caches request-local objects (e.g. database pools) via `AsyncLocalStorage`. |
 | `withAuthenticatedChatRequest` | `apps/web/src/lib/auth/chat-api-auth.ts` | Middleware wrapping API handlers to verify auth headers/cookies and inject identity. |
 | `enforceChatSessionOwnership` | `apps/web/src/lib/auth/chat-api-auth.ts` | Validates session ownership against database records before permitting read or write operations. |

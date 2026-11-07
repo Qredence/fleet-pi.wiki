@@ -13,7 +13,7 @@ pnpm dev
 
 `pnpm dev` runs Turbo's dev task for the `web` workspace and starts Vite on port 3000. The app loads `.env` and `.env.local` from the repository root. `.env.local` wins.
 
-Node is pinned by `.nvmrc`; pnpm is pinned in `package.json#packageManager` at 11.1.3. Do not create a nested lockfile.
+Node is pinned by `.nvmrc` at `24.22.2`; pnpm is pinned in `package.json#packageManager` at 11.1.3. Do not create a nested lockfile.
 
 ## 2. Branch and scope the change
 
@@ -55,9 +55,12 @@ Then the repository checks:
 
 ```zsh
 pnpm lint
+pnpm format:check
 pnpm typecheck
 pnpm validate-agents-md
 ```
+
+`pnpm lint` runs `vp check --no-fmt` (Oxlint through Vite+) and `pnpm format:check` runs `vp fmt --check` (Oxfmt). Use `pnpm format` to apply Oxfmt instead of checking it. Both are configured in the `fmt` and `lint` blocks of the root `vite.config.ts`; do not add separate ESLint or Prettier configs.
 
 For protocol or docs changes:
 
@@ -75,9 +78,11 @@ pnpm verify-deployment-readiness
 
 `pnpm validate-agents-md` executes the backticked `pnpm` commands in `AGENTS.md`, so add only commands that are safe to run in CI.
 
+`pnpm guard:no-eslint-prettier` fails if an `eslint.config.*`, `.eslintrc*`, `.eslintignore`, `.prettierrc*`, or `.prettierignore` file reappears anywhere in the tree. The Oxc toolchain replaced both tools, so a reintroduced config is a regression rather than a local preference.
+
 ## 5. Commit
 
-The Husky pre-commit hook runs `lint-staged`, which applies Prettier and `eslint --fix` to staged files under `apps`, `packages`, `.pi/extensions`, and `functions`. Fix the resulting errors; do not bypass the hook.
+The Husky pre-commit hook at `.husky/pre-commit` runs `pnpm exec lint-staged`. lint-staged applies `vp fmt` to staged `ts`, `tsx`, `js`, `jsx`, `json`, `css`, and `md` files and `vp lint --fix` to staged source files in `apps/web`, `packages/hax-design`, `packages/pi-protocol`, and `.pi/extensions`. Fix the resulting errors; do not bypass the hook.
 
 `git config core.hooksPath` must point at `.husky`. If hooks do not run, check that setting before committing.
 
@@ -113,6 +118,8 @@ graph TD
 ```
 
 The full E2E suite runs separately in `.github/workflows/e2e.yml` on a schedule, on manual dispatch, or on PRs labeled `e2e:full`.
+
+`.circleci/config.yml` mirrors the same gate list on a separate pipeline. Its `lint` job covers Oxlint, the Oxfmt check, the retired-config guard, and the generated-file drift checks; `deploy-readiness` proves the Worker builds and deployment readiness holds. A production redeploy on `main` sits behind an `approval` job.
 
 ## 7. Merge and deploy
 

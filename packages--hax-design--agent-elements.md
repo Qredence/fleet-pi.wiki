@@ -28,7 +28,6 @@ packages/hax-design/src/components/agent-elements/
 ├── image-lightbox.tsx             # Fullscreen image preview modal
 ├── spiral-loader.tsx              # Animated SVG turn loading spinner
 ├── text-shimmer.tsx               # Animated text placeholder for streaming turns
-├── chat-types.ts                  # Deprecated re-export of @workspace/pi-protocol
 ├── types.ts                       # AgentChatProps, slot overrides, and theme definitions
 ├── agent-ui.css                   # Scoped --an-* CSS custom properties
 ├── hooks/
@@ -101,7 +100,7 @@ export type ChatMessage = {
 export type ChatMessagePart = ChatTextPart | ChatErrorPart | ChatToolPart
 ```
 
-> **Wire type deprecation note:** `packages/hax-design/src/components/agent-elements/chat-types.ts` is explicitly marked `/** @deprecated Import from @workspace/pi-protocol/chat-types */`. All canonical wire types and runtime Zod schemas are defined in `packages/pi-protocol/src/chat-types.ts` and `packages/pi-protocol/src/chat-protocol.ts`.
+> **Wire type location:** Chat types come only from `@workspace/pi-protocol/chat-types`. The former local re-export `packages/hax-design/src/components/agent-elements/chat-types.ts` was deleted, so `ChatMessage`, `ChatMessagePart`, and `ChatToolPart` resolve to `packages/pi-protocol/src/chat-types.ts`, and runtime Zod schemas to `packages/pi-protocol/src/chat-protocol.ts`.
 
 Before rendering, messages undergo normalization:
 - `normalizeMessages` in `message-list.tsx` checks if a message contains legacy flat string `content` or `text` fields and converts them into structured `{ type: "text", text }` parts.
@@ -160,7 +159,7 @@ When the agent uses the `tool-Question` capability, `QuestionTool` renders `Ques
 `InputBar` (`input-bar.tsx`) manages turn authoring:
 - **Textarea auto-resize:** Expands dynamically up to 200px maxHeight. Enter submits the draft; Shift+Enter creates a new line.
 - **Mode switcher:** Changes chat execution mode between `Agent`, `Plan`, and `Harness`.
-- **Model picker:** Displays active model identity with provider badge and quick switching.
+- **Model picker:** Displays the active model name with quick switching through `ModelPicker` (`input/model-picker.tsx`). It is driven by `ModelOption` (`id`, `name`, optional `version`) and renders no provider badge. The former package-level `ModelBadge` and `ProviderSummary` exports were removed as dead code and are not part of the public export map.
 - **Action accent:** The send button uses `--an-send-button-bg` (`#3b82f6` light, `#60a5fa` dark with `#0a0a0a` text for contrast), isolated to the interactive chat layer.
 - **Suggestion chips:** Renders actionable suggestion pills below the composer via `Suggestions`.
 

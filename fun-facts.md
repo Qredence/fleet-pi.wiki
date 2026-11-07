@@ -8,19 +8,19 @@ Plan mode is almost as old: `apps/web/src/lib/pi/plan-mode.ts` first appeared on
 
 ## The longest file is vendored
 
-The longest source file is `.pi/extensions/vendor/subagents/index.ts` at 1,018 lines. It is a vendored extension, not first-party code. The longest first-party file is `apps/web/src/lib/db/workspace-provenance.ts` at 908 lines, followed by the Durable Object spike harness at 875 lines.
+The longest source file is `.pi/extensions/vendor/subagents/index.ts` at 1,018 lines. It is a vendored extension, not first-party code. The longest first-party file is `apps/web/src/lib/db/workspace-provenance.ts` at 910 lines, followed by the hosted Durable Object harness at 881 lines.
 
-The largest UI file is `packages/hax-design/src/components/sidebar.tsx` at 729 lines. The largest test file is `apps/web/src/lib/workspace/__tests__/workspace-semantic-parsers.test.ts` at 706 lines.
+The largest UI file is `packages/hax-design/src/components/sidebar.tsx` at 731 lines. The largest test file is `apps/web/src/lib/daytona/__tests__/user-sandbox.test.ts` at 1,021 lines.
 
-## Four TODO markers, one pinned bug
+## One TODO marker, one pinned bug
 
-The audited source has 4 TODO/FIXME/HACK/XXX markers. One is not a wish but a deliberate contract: `apps/web/src/lib/pi/__tests__/chat-event-contract.test.ts` contains a `TODO(PR 3: ...)` note. The test pins some current event-sequence behavior so a future change has to update it on purpose rather than accidentally.
+The audited source has a single TODO/FIXME/HACK/XXX marker. It is not a wish but a deliberate contract: `apps/web/src/lib/pi/__tests__/chat-event-contract.test.ts` contains a `TODO(PR 3: ...)` note. The test pins some current event-sequence behavior so a future change has to update it on purpose rather than accidentally.
 
-For a repository of this size, four markers suggests the team moves follow-up work into issues and tests rather than leaving comments in the code.
+For a repository of this size, one marker suggests the team moves follow-up work into issues and tests rather than leaving comments in the code.
 
 ## The dependency ceiling with a one-patch window
 
-`pnpm-workspace.yaml` pins `@babel/core` to `>=7.29.6 <7.29.7`. The comment says removing the override pulls in 7.29.7, and the build must be re-tested before lifting the ceiling. It is one of 15 overrides, each with a reason and a review date of 2027-01-16.
+`pnpm-workspace.yaml` pins `@babel/core` to `>=7.29.6 <7.29.7`. The comment says removing the override pulls in 7.29.7, and the build must be re-tested before lifting the ceiling. It is one of 8 overrides, each with a reason and a review date of 2027-01-16.
 
 Other floors tell small stories:
 
@@ -35,11 +35,11 @@ Fleet Pi combines "fleet" with Pi, the coding-agent runtime. The README calls th
 
 ## The three-month tag gap
 
-`v0.5.7` was tagged on 2026-07-30. The next three months added 113 commits in October alone, including the Durable Object runtime, Cloudflare hardening, and dependency remediation, but no new tag. The repository's release cadence paused while the hosting model changed underneath it.
+`v0.5.7` was tagged on 2026-07-30. The next three months added 116 commits in October alone, including the Durable Object runtime, Cloudflare hardening, dependency remediation, the Oxc toolchain migration, and the retirement of the Neon Function chat runtime, but no new tag. The repository's release cadence paused while the hosting model and the entire lint/format toolchain changed underneath it.
 
 ## The test suite is half the code
 
-The audited source is about 102,000 lines. Test code is about 36,000 of those lines, roughly 54% of the size of the non-test code. The web Vitest config enforces 80% lines/functions/statements and 65% branches on a focused set of chat and workspace modules, not the whole app.
+The audited source is about 101,000 lines. Test code is about 34,000 of those lines, roughly 51% of the size of the non-test code. The web Vitest config enforces 80% lines/functions/statements and 65% branches on a focused set of chat and workspace modules, not the whole app.
 
 ## Related pages
 

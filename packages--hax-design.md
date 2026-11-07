@@ -34,37 +34,57 @@ packages/hax-design/
     │   ├── workspace-path-nav.ts          # Path resolution between workspace/artifacts
     │   ├── workspace-tree-width.ts        # Split view width boundaries
     │   └── pi/
-    │       ├── chat-helpers.ts            # Client model and session helper types
-    │       └── model-patterns.ts          # Pattern helper re-exports
+    │       └── chat-helpers.ts            # Client model and session helper types
     ├── hooks/
     │   ├── use-mobile.ts                  # Media query hook for mobile viewports
     │   └── use-proximity-hover.ts         # Hover boundary detection
     └── components/
-        ├── [primitives]                   # 30 Base UI / shadcn primitives (button, dialog, etc.)
+        ├── [primitives]                   # Base UI / shadcn primitives (button, dialog, tabs-subtle, …)
         ├── agent-elements/                # Reusable agent chat UI (messages, tools, input)
         ├── fleet-pi/                      # Fleet Pi product shell, panels, and settings
         └── openui/                        # Generative UI renderer and component library
 ```
 
+Model pattern helpers now live only in `packages/pi-protocol/src/model-patterns.ts`; the former `packages/hax-design/src/lib/pi/model-patterns.ts` re-export was deleted. Panel tabs use `tabs-subtle.tsx` (`TabsSubtle`); the earlier `packages/hax-design/src/components/tabs.tsx` was deleted and is not exported.
+
 ## Export map
 
-The `package.json` manifest defines explicit export subpaths for external consumers (primarily `apps/web`):
+`packages/hax-design/package.json` declares a small, curated set of explicit subpaths. There are no `./components/*`, `./lib/*`, or `./hooks/*` wildcards, so only the entries below are reachable from outside the package:
 
-| Export path | Internal file | Primary contents |
-| --- | --- | --- |
-| `./globals.css` | `./src/styles/globals.css` | Root OKLCH styles, Tailwind layers, font definitions |
-| `./components/fleet-pi/*` | `./src/components/fleet-pi/*` | Shell layout, chat wrapper, panels, primitives, settings |
-| `./components/agent-elements/*` | `./src/components/agent-elements/*` | Message turns, input composer, markdown, tool cards |
-| `./components/openui/*` | `./src/components/openui/*` | OpenUI renderer, component registry, utilities |
-| `./components/*` | `./src/components/*` | Base primitives (Button, Dialog, TabsSubtle, etc.) |
-| `./lib/layout-constants` | `./src/lib/layout-constants.ts` | `CHAT_PANEL_BREAKPOINT_PX`, offsets, and view ratios |
-| `./lib/canvas-utils` | `./src/lib/canvas-utils.ts` | Canvas sizing, theme preferences, and panel types |
-| `./lib/horizontal-resize` | `./src/lib/horizontal-resize.ts` | Pointer event handler for resizable side panels |
-| `./lib/workspace-path-nav` | `./src/lib/workspace-path-nav.ts` | Path normalizers and panel tab routing |
-| `./lib/springs` | `./src/lib/springs.ts` | Standardized enter/exit motion tokens |
-| `./lib/utils` | `./src/lib/utils.ts` | `cn()` utility function |
-| `./lib/pi/chat-helpers` | `./src/lib/pi/chat-helpers.ts` | Helper types for models and active sessions |
-| `./hooks/*` | `./src/hooks/*` | Viewport and interaction hooks |
+| Export path | Internal file |
+| --- | --- |
+| `./globals.css` | `./src/styles/globals.css` |
+| `./components/button` | `./src/components/button.tsx` |
+| `./components/sonner` | `./src/components/sonner.tsx` |
+| `./components/agent-elements/input/suggestions` | `./src/components/agent-elements/input/suggestions.tsx` |
+| `./components/agent-elements/question/question-prompt` | `./src/components/agent-elements/question/question-prompt.tsx` |
+| `./components/fleet-pi/auth/login-page` | `./src/components/fleet-pi/auth/login-page.tsx` |
+| `./components/fleet-pi/chat-command-palette` | `./src/components/fleet-pi/chat-command-palette.tsx` |
+| `./components/fleet-pi/chat/fleet-pi-agent-chat` | `./src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx` |
+| `./components/fleet-pi/layout/chat-header` | `./src/components/fleet-pi/layout/chat-header.tsx` |
+| `./components/fleet-pi/layout/chat-workspace-layout` | `./src/components/fleet-pi/layout/chat-workspace-layout.tsx` |
+| `./components/fleet-pi/layout/right-panel-context` | `./src/components/fleet-pi/layout/right-panel-context.tsx` |
+| `./components/fleet-pi/layout/right-panel-shell` | `./src/components/fleet-pi/layout/right-panel-shell.tsx` |
+| `./components/fleet-pi/not-found-page` | `./src/components/fleet-pi/not-found-page.tsx` |
+| `./components/fleet-pi/pi/config-panel/shared/provider-metadata` | `./src/components/fleet-pi/pi/config-panel/shared/provider-metadata.ts` |
+| `./components/fleet-pi/pi/right-panel-launcher` | `./src/components/fleet-pi/pi/right-panel-launcher.tsx` |
+| `./components/fleet-pi/pi/settings-dialog` | `./src/components/fleet-pi/pi/settings-dialog.tsx` |
+| `./components/fleet-pi/ui-error-boundary` | `./src/components/fleet-pi/ui-error-boundary.tsx` |
+| `./lib/canvas-utils` | `./src/lib/canvas-utils.ts` |
+| `./lib/horizontal-resize` | `./src/lib/horizontal-resize.ts` |
+| `./lib/pi/chat-helpers` | `./src/lib/pi/chat-helpers.ts` |
+| `./lib/utils` | `./src/lib/utils.ts` |
+| `./lib/workspace-path-nav` | `./src/lib/workspace-path-nav.ts` |
+
+The OpenUI component library has no public subpath. It is reachable only through `FleetPiAgentChat` and through `openUILibrary.toSpec()`, which the signature generator writes into `packages/pi-protocol/src/openui-signatures.ts`.
+
+`packages/hax-design/components.json` still names `@workspace/hax-design/components`, `hooks`, and `lib` as aliases. That file only drives the shadcn CLI write target; those bare paths are not resolvable at runtime and are not in the export map.
+
+### Import rules
+
+- **Apps import subpaths only.** External consumers use `@workspace/hax-design/*`, for example `@workspace/hax-design/components/fleet-pi/layout/chat-workspace-layout` or `@workspace/hax-design/lib/utils`. A module that is not in the export map is private.
+- **Relative imports inside the package.** Files under `packages/hax-design` import each other relatively (`import { Button } from "../../button"`). Never import `@workspace/hax-design` from inside itself.
+- **Adding a public entry is an export-map change.** Create the module, then add the subpath to `packages/hax-design/package.json` in the same change.
 
 ## Key abstractions
 
@@ -99,7 +119,24 @@ graph TD
 1. **Layer 1: Base Primitives (`src/components/`).** Accessible headless UI primitives built with `@base-ui/react` and styled via shadcn conventions. Components include `Button`, `Dialog`, `Sidebar`, `TabsSubtle`, `Input`, `Select`, `Table`, and `Card`. They have no dependency on chat or agent concepts.
 2. **Layer 2: Reusable Agent Chat (`src/components/agent-elements/`).** A domain-agnostic agent chat interface. It implements transcript virtualization, auto-scrolling, tool call rendering, status indicators, markdown streaming, and composer mechanics.
 3. **Layer 3: Product Shell (`src/components/fleet-pi/`).** The Fleet Pi environment wrapper. It adds the floating pill header, the responsive 960px layout grid, right-panel tab registries (Resources, Workspace, Artifacts), the multi-section Settings dialog, and file navigation adapters.
-4. **Layer 4: Generative UI (`src/components/openui/`).** An embedded runtime UI engine powered by `@openuidev/react-lang`. It allows the agent to stream interactive React components inline within the chat stream.
+4. **Layer 4: Generative UI (`src/components/openui/`).** An embedded runtime UI engine powered by `@openuidev/react-lang` 1.1 (with `@openuidev/lang-core` 1.1 as a dev dependency for prompt spec types). It allows the agent to stream interactive React components inline within the chat stream.
+
+### Notable dependencies
+
+| Dependency | Version | Role |
+| --- | --- | --- |
+| `@base-ui/react` | `^1.9.0` | Headless primitives behind the shadcn/base-nova layer |
+| `@openuidev/react-lang` | `^1.1.0` | OpenUI renderer, `createLibrary`, `defineComponent`, action helpers |
+| `@openuidev/lang-core` | `^1.1.0` (dev) | `PromptSpec` type in the signature generator and `isReactiveSchema` in library tests |
+| `react` | `^19.3.1` | UI runtime |
+| `motion` | `^12.42.0` | Spring tiers in `src/lib/springs.ts` |
+| `recharts` | `3.10.1` | `BarChart` inside the OpenUI library |
+| `zod` | `^4.6.7` | Prop schemas for every OpenUI component |
+| `typescript` | `^7.0.2` (dev) | `tsc --noEmit` typecheck |
+| `tailwindcss` | `^4.3.3` (dev) | Tailwind v4 theme in `globals.css` |
+| `vitest` | `^4.1.11` (dev) | Test runner |
+
+ESLint and Prettier are not dependencies. Lint and format come from `vp` via the root `vite.config.ts`.
 
 ## Token and CSS architecture
 
@@ -134,7 +171,7 @@ All animations honor `prefers-reduced-motion: reduce`.
 - **Relative imports internally.** Inside `packages/hax-design`, all imports between modules must be relative (e.g. `import { Button } from "../../button"`). Never import from `@workspace/hax-design` inside itself.
 - **External package imports.** External consumers import through package exports, e.g. `import { ChatWorkspaceLayout } from "@workspace/hax-design/components/fleet-pi/layout/chat-workspace-layout"`.
 - **No app-local components.** `apps/web/src/components/` is prohibited. Any component needed by routes must be declared in `hax-design`.
-- **Wire types come from pi-protocol.** Chat wire types and Zod validation schemas belong in `packages/pi-protocol`. The legacy file `packages/hax-design/src/components/agent-elements/chat-types.ts` is a deprecated re-export.
+- **Wire types come from pi-protocol.** Chat wire types and Zod validation schemas belong in `packages/pi-protocol`. The old `packages/hax-design/src/components/agent-elements/chat-types.ts` re-export was deleted; import `@workspace/pi-protocol/chat-types` instead.
 - **No inline styles for static properties.** Inline `style` props are permitted only for dynamic CSS variables (such as `--chat-chrome-top`) or real-time measured dimensions (such as resize widths).
 
 ## Build and test scripts
@@ -142,16 +179,16 @@ All animations honor `prefers-reduced-motion: reduce`.
 The package provides standard monorepo scripts invoked via `pnpm`:
 
 ```bash
-# Typecheck TypeScript declarations
+# Typecheck TypeScript declarations with tsc --noEmit (TypeScript 7)
 pnpm --filter @workspace/hax-design typecheck
 
-# Lint source code
+# Lint source code with vp lint (Oxlint via the root vite.config.ts)
 pnpm --filter @workspace/hax-design lint
 
-# Format code with Prettier
+# Format code with vp fmt (Oxfmt via the root vite.config.ts)
 pnpm --filter @workspace/hax-design format
 
-# Run Vitest test suite
+# Run Vitest 4 test suite
 pnpm --filter @workspace/hax-design test
 
 # Run Vitest with coverage report
@@ -161,7 +198,9 @@ pnpm --filter @workspace/hax-design test:coverage
 pnpm --filter @workspace/hax-design generate:openui-signatures
 ```
 
-In continuous integration, `pnpm generate:openui-signatures -- --check` verifies that `packages/pi-protocol/src/openui-signatures.ts` matches the component definitions in `openui-library.tsx`.
+There is no `packages/hax-design/eslint.config.ts` and no Prettier config. Lint and format rules live only in the `fmt` and `lint` blocks of the root `vite.config.ts`; `pnpm guard:no-eslint-prettier` fails CI if a local config reappears.
+
+In continuous integration, `pnpm generate:openui-signatures -- --check` verifies that `packages/pi-protocol/src/openui-signatures.ts` matches the component definitions in `openui-library.tsx`. The generated file is listed in `sonar.cpd.exclusions` (`sonar-project.properties`) so repeated component entries do not trip the duplication gate.
 
 ## Key source files
 
@@ -177,7 +216,7 @@ In continuous integration, `pnpm generate:openui-signatures -- --check` verifies
 
 ## Entry points for modification
 
-- **Adding shadcn primitives:** Run `pnpm dlx shadcn@latest add <name> -c packages/hax-design`. The primitive is installed in `packages/hax-design/src/components/`. Use relative imports inside the package.
+- **Adding shadcn primitives:** Run `pnpm dlx shadcn@latest add <name> -c packages/hax-design`. The primitive is installed in `packages/hax-design/src/components/`. Use relative imports inside the package. A primitive is private until an `apps/web` consumer needs it, at which point add a subpath such as `./components/<name>` to `packages/hax-design/package.json`.
 - **Adding new tool cards:** Add the tool view in `src/components/agent-elements/tools/`, register its metadata in `tool-registry.ts`, and update dispatch in `tool-renderer.tsx`. If it links to workspace files, wrap it in `fleet-pi-tool-renderer.tsx`.
 - **Adding Settings sections:** Add the section definition to `src/components/fleet-pi/pi/settings-sections.ts`, create the pane component under `src/components/fleet-pi/pi/config-panel/sections/`, and bind it in `settings-dialog-panes.tsx`.
 - **Extending OpenUI components:** Define new component schemas in `src/components/openui/openui-library.tsx` using `defineComponent()`, add them to `openUILibrary`, and run `pnpm generate:openui-signatures` to update the protocol package.

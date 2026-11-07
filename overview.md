@@ -18,8 +18,10 @@ Chat turns stream as newline-delimited JSON. The browser renders text, thinking,
 
 Fleet Pi has two server paths, both reached through `POST /api/chat` in `apps/web/src/routes/api/chat.ts`:
 
-1. **Local and legacy JSONL runtime.** `apps/web/src/lib/pi/handle-chat-turn.ts` drives a Pi `AgentSessionRuntime` and persists the transcript as a Pi JSONL session file. This path is used in local development and for sessions whose ids are not `durable:`.
+1. **Local JSONL runtime.** `apps/web/src/lib/pi/handle-chat-turn.ts` drives a Pi `AgentSessionRuntime` and persists the transcript as a Pi JSONL session file. This path is used in local development and for sessions whose ids are not `durable:`.
 2. **Hosted durable runtime.** On Cloudflare, a new session is forwarded by `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` to the signed-in user's `UserPiDurable` Durable Object. The object's SQLite storage is the canonical transcript. Neon keeps auth, settings, BYOK providers, and an optional projection.
+
+There is no third runtime. The Neon Function entry point and its `chat-runtime/router.ts` dispatcher were removed; every request now enters through TanStack Start routes.
 
 The routing decision lives in `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts`. Local anonymous use is supported when no Neon Auth URL is configured and the app is not running as a hosted deployment.
 
@@ -45,7 +47,7 @@ graph TD
     PostChat -->|durable session| HostedTurn[streamHostedAgentTurn]
     HostedTurn --> DO[UserPiDurable Durable Object]
     DO --> SandboxPort[Daytona sandbox port]
-    PostChat -->|local or legacy JSONL| HandleTurn[handleChatTurn]
+    PostChat -->|local JSONL| HandleTurn[handleChatTurn]
     HandleTurn --> Runtime[Pi AgentSessionRuntime]
     Runtime --> JSONL[Pi JSONL session file]
     Runtime --> Providers[Provider registry / Neon AI Gateway]
@@ -57,7 +59,7 @@ graph TD
     SandboxPort --> Daytona[Per-user Daytona sandbox]
 ```
 
-The Worker entry is `apps/web/src/server.ts`. It applies named rate limits, serves the opt-in durable spike route, binds request-scoped environment state, and exports `UserPiDurable`.
+The Worker entry is `apps/web/src/server.ts`. It applies named rate limits, binds request-scoped environment state, and exports `UserPiDurable`.
 
 ## Repository map
 
@@ -68,9 +70,10 @@ The Worker entry is `apps/web/src/server.ts`. It applies named rate limits, serv
 | `packages/pi-protocol` | Browser-safe wire types, Zod schemas, provider catalog, model patterns, OpenUI prompt |
 | `.pi` | Pi settings bridge, built-in extensions, committed skills, vendored extensions |
 | `agent-workspace` | Canonical durable adaptive state and workspace-installed Pi resources |
-| `functions/chat.ts` | Legacy Neon Function entry that reuses the chat runtime router |
 | `docs` | Human documentation, generated references, ADRs, runbooks, the previous wiki |
 | `scripts` | Docs generation, readiness checks, migrations, and repair tooling |
+
+Three workspaces are declared in `pnpm-workspace.yaml`: `apps/web`, `packages/hax-design`, and `packages/pi-protocol`. Everything else is a single-package workspace at the repository root. Tooling runs through `vp` (Vite+): `pnpm lint` is Oxlint, `pnpm format` is Oxfmt, and both policies live in the root `vite.config.ts`.
 
 ## Where to go next
 

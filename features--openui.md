@@ -15,7 +15,7 @@ The wire contract stays simple: the assistant message remains a text part. The
 renderer derives structure from the fenced source, so transcripts, session
 mirrors, and hosted Durable storage need no new part type. Component
 definitions and rendering internals are documented in
-`packages/hax-design/openui.md`.
+[openui](../packages/hax-design/openui.md).
 
 ## Key abstractions
 
@@ -23,12 +23,13 @@ definitions and rendering internals are documented in
 | --- | --- |
 | `buildOpenUIPrompt(mode)` | Builds the system prompt fragment that teaches the model OpenUI Lang |
 | Prompt mode | `agent`, `harness`, `plan`, or `plan-execution`; controls rules and action availability |
-| Component signatures | Generated list of names, positional parameters, and descriptions in `openui-signatures.ts` |
+| Component signatures | Generated list of names, positional parameters, and descriptions in `packages/pi-protocol/src/openui-signatures.ts` |
 | OpenUI program | A sequence of assignments, always starting with `root = Root(...)` |
 | Fence | A ```` ```openui ```` or ```` ```openui-lang ```` code block |
 | Segment | A Markdown or OpenUI slice produced from one assistant text part |
 | Block id | Stable key `${messageId}:${segmentIndex}` used to retain per-block state |
-| Renderer library | The Zod-validated component registry in `openui-library.tsx` |
+| Renderer library | The Zod-validated component registry in `packages/hax-design/src/components/openui/openui-library.tsx` |
+| `triggerButtonAction(triggerAction, label, action)` | Shared button handler in `packages/hax-design/src/components/openui/openui-library.tsx` that maps a declared action onto the host trigger |
 | Action event | A renderer event that becomes a follow-up chat message |
 
 ## How it works
@@ -36,9 +37,11 @@ definitions and rendering internals are documented in
 ### Prompt construction
 
 `packages/pi-protocol/src/openui-prompt.ts` calls `generatePrompt` from
-`@openuidev/lang-core` with `openUIPromptSpec`. The generated prompt contains a
-preamble, base rules, mode rules, two examples, reactive bindings, and
-conditionally tool calls.
+`@openuidev/lang-core` (^1.1.0) with `openUIPromptSpec`. The generated prompt
+contains a preamble, base rules, mode rules, examples, reactive bindings, and no
+tool calls. Plan mode receives the status example only; the other modes receive
+the status example plus a single-follow-up-button example and an interactive
+form example.
 
 Base rules:
 
@@ -52,8 +55,18 @@ Base rules:
 - Keep blocks compact enough for a chat message.
 - Declare reactive state as `$name = defaultValue` and bind it to inputs.
 - Use `@Count`, `@Sum`, `@Avg`, and `@Filter` for transformations.
-- Compose actions as `Action([...])` with `@Run`, `@Set`, `@Reset`, and related
-  primitives.
+
+Action rules (`ACTION_RULES` in the same module), applied to every mode except
+`plan`:
+
+- One action is a bare step, for example
+  `Button("Explain", @ToAssistant("Explain this chart"))` or
+  `Button("Clear", @Set($searchQuery, ""))`.
+- Several actions run in order inside `Action([...])`, for example
+  `Button("Apply Filters", Action([@Set($searchQuery, ""), @ToAssistant("Applying search filters")]))`.
+- Generated UI cannot call host tools. Buttons may change `$variables` or send
+  a follow-up message only.
+- `@OpenUrl` is not supported and the host ignores link actions.
 
 Mode rules:
 
@@ -65,12 +78,13 @@ Mode rules:
   forms. Buttons may send conversational messages or action compositions, but
   not destructive operations.
 
-`bindings: true` enables reactive state, and `toolCalls` is true only for
-`agent` and `plan-execution`. `buildOpenUIPrompt` itself accepts four modes, but
-the current call sites use three: agent mode uses `"agent"`, plan mode without
-execution uses `"plan"`, and plan execution uses `"plan-execution"`. Harness
-mode returns a workspace-management prompt before the OpenUI fragment is
-appended, so it does not use the `"harness"` variant today.
+`bindings: true` enables reactive state, and `toolCalls: false` keeps generated
+UI out of the tool surface in every mode. `buildOpenUIPrompt` itself accepts
+four modes, but the current call sites use three: agent mode uses `"agent"`,
+plan mode without execution uses `"plan"`, and plan execution uses
+`"plan-execution"`. Harness mode returns a workspace-management prompt before
+the OpenUI fragment is appended, so it does not use the `"harness"` variant
+today.
 
 The signatures come from `packages/pi-protocol/src/openui-signatures.ts`, which
 is generated with `pnpm generate:openui-signatures`. The prompt module imports
@@ -141,18 +155,30 @@ OpenUI message part in `@workspace/pi-protocol`.
 
 ### Actions and fallback behavior
 
-When a component triggers an action, `getActionMessage` decides what reaches
-chat:
+`ButtonDef` in `packages/hax-design/src/components/openui/openui-library.tsx`
+accepts either one action or `Action([...])` and delegates clicks to
+`triggerButtonAction(triggerAction, label, action)`. That helper resolves the
+three cases:
 
-- `OpenUrl` produces no chat message.
-- `ContinueConversation` produces its `message` parameter when it is a non-empty
-  string.
-- Any other action produces `event.humanFriendlyMessage` when non-empty.
+- A string action becomes the follow-up message, trimmed, falling back to the
+  button label when empty.
+- A missing action sends the button label.
+- A structured action is passed through to the host trigger unchanged.
 
-The resulting string is passed to `onOpenUIAction`. In the app route that is
-wired to the same send path as a typed message, so a button can ask for a
-follow-up turn without user typing. Destructive action types are discouraged at
-the prompt level rather than blocked by the renderer.
+When the renderer receives the resulting event, `getActionMessage` in
+`packages/hax-design/src/components/openui/openui-renderer.tsx` decides what
+reaches chat:
+
+- `BuiltinActionType.ContinueConversation` produces its trimmed
+  `humanFriendlyMessage` when that string is non-empty.
+- Every other action type returns `null`, so no chat message is sent.
+
+`@OpenUrl` is not supported: the prompt tells the model not to emit it, and the
+host ignores link actions rather than rendering a link. The resulting string is
+passed to `onOpenUIAction`. In the app route that is wired to the same send path
+as a typed message, so a button can ask for a follow-up turn without user
+typing. Destructive actions are discouraged at the prompt level rather than
+blocked by the renderer.
 
 Failure handling is layered:
 
@@ -188,7 +214,7 @@ flowchart LR
 ### Supported components
 
 The library maps OpenUI names to hax-design primitives. Names and signatures
-must match `openui-signatures.ts`.
+must match `packages/pi-protocol/src/openui-signatures.ts`.
 
 | Group | Components |
 | --- | --- |
@@ -200,7 +226,7 @@ must match `openui-signatures.ts`.
 
 Component props are validated with Zod at parse time. `BarChart` uses Recharts
 through the hax-design chart primitives. Exact signatures and rendering details
-live in `packages/hax-design/openui.md`.
+live in [openui](../packages/hax-design/openui.md).
 
 ### Tests
 
@@ -222,7 +248,7 @@ disappear. Screenshots are written through `testInfo.outputPath()`.
 - `apps/web/src/lib/pi/mode-context-prompts.ts` appends the OpenUI prompt to the
   agent and plan-execution mode context, and appends the plan variant when plan
   mode is active without execution. Mode behavior is described in
-  `features/modes-and-plan-mode.md`.
+  [modes-and-plan-mode](modes-and-plan-mode.md).
 - `packages/hax-design/src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx`
   passes `GenerativeTextRenderer` as the chat `TextRenderer`.
 - `apps/web/src/routes/index.tsx` wires `onOpenUIAction` to the normal message
@@ -242,7 +268,7 @@ disappear. Screenshots are written through `testInfo.outputPath()`.
 | `packages/pi-protocol/src/index.ts` | Public export of the prompt builder and mode type |
 | `packages/hax-design/src/components/openui/openui-utils.ts` | Fence stripping, program detection, segmentation |
 | `packages/hax-design/src/components/openui/openui-renderer.tsx` | `GenerativeTextRenderer`, `OpenUIBlock`, diagnostics |
-| `packages/hax-design/src/components/openui/openui-library.tsx` | Component definitions, Zod schemas, library instance |
+| `packages/hax-design/src/components/openui/openui-library.tsx` | Component definitions, Zod schemas, `triggerButtonAction`, library instance |
 | `packages/hax-design/src/components/openui/inline-renderer.tsx` | Re-export used by the product shell |
 | `packages/hax-design/src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx` | Wiring of the renderer into chat |
 | `apps/web/src/lib/pi/mode-context-prompts.ts` | Mode-specific prompt injection |
