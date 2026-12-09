@@ -1,153 +1,148 @@
 # Development workflow
 
-The loop is: branch from `main`, run the smallest relevant validation, open a pull request, let CI cover the full matrix, then merge and deploy from `main`.
+This page follows a change from branch to merge: local loop, pre-commit hook, generated-file rules, environment precedence, and the CI pipeline that decides whether a pull request lands.
 
-## 1. Prepare the workspace
+## Purpose
+
+The repository runs one package manager, one formatter, one linter, and one test stack. If you stay inside those, the local loop and CI agree. Most workflow surprises come from three places: the pre-commit hook not being registered, editing a generated file, or expecting `.env` to win over `.env.local`.
+
+## The cycle
+
+```mermaid
+graph LR
+    Branch["git checkout -b"] --> Code["Edit apps/ or packages/"]
+    Code --> Dev["pnpm dev :3000"]
+    Dev --> Check["typecheck + lint + test"]
+    Check --> Commit["git commit"]
+    Commit --> Hook["Husky pre-commit"]
+    Hook --> Push["git push"]
+    Push --> CI["CI: lint, typecheck, test, build, knip, jscpd"]
+    CI --> Review["Review"]
+    Review --> Merge["Merge to main"]
+```
+
+## Branching and the local loop
 
 ```zsh
-corepack enable
+git checkout -b fix-session-hydration-on-reload
 pnpm install
 cp .env.example .env
 pnpm dev
 ```
 
-`pnpm dev` runs Turbo's dev task for the `web` workspace and starts Vite on port 3000. The app loads `.env` and `.env.local` from the repository root. `.env.local` wins.
+`pnpm dev` is `turbo dev --filter=web`, which starts `vite dev --port 3000` in `apps/web`. Open `http://localhost:3000`. Hot module replacement is Vite's; you do not restart for ordinary edits.
 
-Node is pinned by `.nvmrc` at `24.22.2`; pnpm is pinned in `package.json#packageManager` at 11.1.3. Do not create a nested lockfile.
+`apps/web/vite.config.ts` deliberately ignores `.env` and `.env.local` in the file watcher. Settings → Providers writes `.env.local` at runtime, and restarting mid-POST aborts the browser fetch even when the credential saved. The in-memory `process.env` is updated by `updateEnvVars`, so nothing needs a restart.
 
-## 2. Branch and scope the change
+Runtime state lives in `.fleet/` (sessions, local auth SQLite) and is gitignored. A warm Pi runtime stays cached between turns; `FLEET_PI_RUNTIME_TTL_MS` controls for how long (default 600000, see `apps/web/src/lib/pi/server-runtime.ts`).
 
-Create a branch from `main` with a descriptive name. Keep the change focused. If the work spans UI, protocol, and server layers, split it into commits that keep each layer coherent:
+## Pre-commit hook
 
-1. Protocol type and schema.
-2. Server/runtime behavior.
-3. UI consumption.
-4. Tests and docs.
+`.husky/pre-commit` runs one command: `pnpm exec lint-staged`. The `lint-staged` block in the root `package.json` then applies four rules:
 
-This is not a hard rule, but it makes review and rollback easier.
-
-## 3. Implement in the right layer
-
-| Change | Location |
+| Staged files | Command |
 | --- | --- |
-| Shared wire type or schema | `packages/pi-protocol/src/` |
-| React component or design token | `packages/hax-design/src/` |
-| Chat turn or Pi runtime | `apps/web/src/lib/pi/` |
-| Database, mirror, or projection | `apps/web/src/lib/db/` |
-| Auth or ownership | `apps/web/src/lib/auth/` |
-| Sandbox adapter | `apps/web/src/lib/daytona/` |
-| Workspace contract or file APIs | `apps/web/src/lib/workspace/` |
-| Route adapter | `apps/web/src/routes/` |
+| `*.{ts,tsx,js,jsx,json,css,md}` | `vp fmt --no-error-on-unmatched-pattern` |
+| `apps/web/**/*.{ts,tsx,js,jsx}` | `pnpm --filter web exec vp lint --fix` |
+| `packages/hax-design/**/*.{ts,tsx,js,jsx}` | `pnpm --filter @workspace/hax-design exec vp lint --fix` |
+| `packages/pi-protocol/**/*.{ts,tsx,js,jsx}` | `pnpm --filter @workspace/pi-protocol exec vp lint --fix --no-error-on-unmatched-pattern` |
+| `.pi/extensions/**/*.ts` | `vp lint --fix .pi/extensions` |
 
-Routes authenticate, parse, and pipe. They do not own business logic. Server code never imports `agent-elements` or `openui` components.
+Formatting runs once over the whole staged set; lint runs per workspace so each package resolves its own `tsconfig`. A commit is blocked when Oxlint reports an error it cannot auto-fix.
 
-## 4. Validate locally
-
-Run the focused checks first:
+`git config core.hooksPath` must point at `.husky`. `pnpm install` triggers the root `prepare` script (`husky`), and `.agents/setup` sets the config explicitly. If hooks never run, check it:
 
 ```zsh
-pnpm --filter web test
-pnpm --filter @workspace/hax-design test
-pnpm --filter @workspace/pi-protocol test
+git config --get core.hooksPath   # expect: .husky
 ```
 
-Then the repository checks:
+Do not bypass the hook with `--no-verify`. Fix the finding.
 
-```zsh
-pnpm lint
-pnpm format:check
-pnpm typecheck
-pnpm validate-agents-md
-```
+## Environment precedence
 
-`pnpm lint` runs `vp check --no-fmt` (Oxlint through Vite+) and `pnpm format:check` runs `vp fmt --check` (Oxfmt). Use `pnpm format` to apply Oxfmt instead of checking it. Both are configured in the `fmt` and `lint` blocks of the root `vite.config.ts`; do not add separate ESLint or Prettier configs.
+`apps/web/vite.config.ts` loads repo-root env files for server-side routes:
 
-For protocol or docs changes:
+1. `.env` with `override: false`
+2. `.env.local` with `override: true` (so `.env.local` wins)
 
-```zsh
-pnpm generate:docs
-pnpm generate:openui-signatures
-```
+`envDir` is set to the monorepo root, so `VITE_`-prefixed client variables also come from there rather than `apps/web`. One escape hatch exists: when `FLEET_PI_VALIDATION_PRESERVE_ENV=1`, `.env.local` does not override process env, which lets validation launches pin auth or mirror variables to empty.
 
-For deployment changes:
+`FLEET_PI_REPO_ROOT` is set to the repo root by the Vite config when unset. Server code resolves the project root through `getDefaultProjectRoot()` in `apps/web/src/lib/app-runtime.ts`, which prefers `FLEET_PI_REPO_ROOT` and otherwise calls `findRepoRoot` looking for `pnpm-workspace.yaml`.
 
-```zsh
-pnpm build:cloudflare
-pnpm verify-deployment-readiness
-```
+## Generated files
 
-`pnpm validate-agents-md` executes the backticked `pnpm` commands in `AGENTS.md`, so add only commands that are safe to run in CI.
+These are outputs. Do not edit them by hand; change the generator or its inputs and re-run the command.
 
-`pnpm guard:no-eslint-prettier` fails if an `eslint.config.*`, `.eslintrc*`, `.eslintignore`, `.prettierrc*`, or `.prettierignore` file reappears anywhere in the tree. The Oxc toolchain replaced both tools, so a reintroduced config is a regression rather than a local preference.
+| Generated file | Regenerate with | Source |
+| --- | --- | --- |
+| `apps/web/src/routeTree.gen.ts` | automatic on `pnpm dev` / `pnpm build` | files under `apps/web/src/routes/` |
+| `apps/web/openapi.json` | `pnpm generate:openapi` | Zod schemas in `packages/pi-protocol/src/schemas/` and `apps/web/scripts/generate-openapi.ts` |
+| `packages/pi-protocol/src/openui-signatures.ts` | `pnpm generate:openui-signatures` | `packages/hax-design/scripts/generate-openui-signatures.ts` |
+| `docs/api.md` | `pnpm generate:docs` | `apps/web/openapi.json` |
+| `docs/architecture.md` | `pnpm generate:docs` | `scripts/generate-docs.js` |
+| `docs/architecture.mmd` | `pnpm generate:docs` | `scripts/generate-docs.js` |
+| `docs/project-structure.md` | `pnpm generate:docs` | `scripts/generate-docs.js` |
 
-## 5. Commit
+`routeTree.gen.ts` and `openui-signatures.ts` are also in the `fmt` and `lint` ignore lists in the root `vite.config.ts`, so formatting churn cannot make a generated file disagree with its generator.
 
-The Husky pre-commit hook at `.husky/pre-commit` runs `pnpm exec lint-staged`. lint-staged applies `vp fmt` to staged `ts`, `tsx`, `js`, `jsx`, `json`, `css`, and `md` files and `vp lint --fix` to staged source files in `apps/web`, `packages/hax-design`, `packages/pi-protocol`, and `.pi/extensions`. Fix the resulting errors; do not bypass the hook.
+CI checks two of these for drift rather than regenerating them: `pnpm generate:openapi -- --check` and `pnpm generate:openui-signatures -- --check`. Both print a line diff and exit non-zero when the committed artifact is stale.
 
-`git config core.hooksPath` must point at `.husky`. If hooks do not run, check that setting before committing.
-
-Keep commit messages specific. The repository uses conventional prefixes such as `feat(web)`, `fix(hax-design)`, `chore(deps)`, and `docs`.
-
-## 6. Open the pull request
-
-A good description covers:
-
-- The user-facing change.
-- The reason for it.
-- The validation you ran.
-- Security or deployment implications.
-- Follow-up work that is intentionally excluded.
-
-CI runs on pull requests and on pushes to `main`:
+## PR pipeline
 
 ```mermaid
 graph TD
-    Setup[setup] --> Lint[lint]
-    Setup --> Typecheck[typecheck]
-    Setup --> Syncpack[syncpack]
-    Lint --> Test[test]
-    Typecheck --> Test
-    Lint --> Build[build]
-    Typecheck --> Build
-    Setup --> Knip[knip]
-    Setup --> Jscpd[jscpd]
-    Setup --> TechDebt[tech-debt]
-    Setup --> Agents[agents-md-validation]
-    Build --> E2ESmoke[e2e-smoke]
-    Build --> Gate[cloudflare-release-gate]
+    PR["Pull request"] --> Setup["setup: pnpm install --frozen-lockfile"]
+    Setup --> Lint["lint: vp check, vp fmt --check, guards, drift checks"]
+    Setup --> TC["typecheck: turbo typecheck"]
+    Setup --> SP["syncpack"]
+    Setup --> Knip["knip"]
+    Setup --> Jscpd["jscpd"]
+    Setup --> Debt["tech-debt (advisory)"]
+    Lint --> Test["test: pnpm --filter web test"]
+    TC --> Test
+    Lint --> Build["build: turbo build"]
+    TC --> Build
+    Test --> AMV["agents-md-validation"]
+    Lint --> E2E["e2e-smoke: smoke.e2e.ts"]
+    TC --> E2E
+    Lint --> CF["cloudflare-release-gate"]
+    TC --> CF
 ```
 
-The full E2E suite runs separately in `.github/workflows/e2e.yml` on a schedule, on manual dispatch, or on PRs labeled `e2e:full`.
+Jobs come from `.github/workflows/ci.yml`. Two more sit alongside it: `.github/workflows/e2e.yml` runs the full Playwright suite on a schedule, on manual dispatch, or on a PR labeled `e2e:full`; `.github/workflows/cloudflare.yml` deploys a preview Worker for PRs labeled `cloudflare-preview`. CircleCI (`.circleci/config.yml`) runs a parallel gate set plus the approval-free `deploy-production` job on `main` only, gated by `deploy-readiness`.
 
-`.circleci/config.yml` mirrors the same gate list on a separate pipeline. Its `lint` job covers Oxlint, the Oxfmt check, the retired-config guard, and the generated-file drift checks; `deploy-readiness` proves the Worker builds and deployment readiness holds. A production redeploy on `main` sits behind an `approval` job.
+Locally, `pnpm lint` is `vp check --no-fmt`, identical to the CI `lint` step. That is intentional: an earlier `turbo lint` spelling never saw `scripts/`, `vite.config.ts`, or root `.mjs` files, so a contributor could pass locally and fail CI. See `agent-workspace/memory/project/known-issues.md`.
 
-## 7. Merge and deploy
+## Review expectations
 
-Merges to `main` trigger `.github/workflows/cloudflare.yml`, which deploys the `fleet-pi-web` Worker. Production secrets are managed with `wrangler secret`; preview deployments use allowlisted, branch-scoped secrets.
+- One concern per PR; split a refactor away from a behavior change.
+- Explain the user-facing effect, not just the mechanics.
+- Generated artifacts belong in the same commit as the source change that produced them; a stale `openapi.json` fails CI.
+- New Worker code must not import from `.pi/`. Helpers belong under `apps/web/src/lib/pi/`; existing exceptions are tracked in `agent-workspace/memory/project/known-issues.md` and guarded by a bundle test.
+- Changes to `apps/web/src/lib/auth/`, `apps/web/src/lib/deployment/trust-zone.ts`, `apps/web/src/lib/pi/runtime/session-factory.ts`, and `.github/` are security-sensitive even though one owner reviews everything. Say explicitly what you verified.
+- When a change alters a deploy contract, update `docs/wiki/deployment.md` and re-run `pnpm verify-deployment-readiness`.
 
-Release tags matching `v*` trigger `.github/workflows/release.yml`. Follow the release gate in `docs/runbooks/deployment-release-gate.md` before promoting a hosted change.
+## Common tasks
 
-## Working with generated files
+| Task | Command |
+| --- | --- |
+| Add a route or page | Create a file under `apps/web/src/routes/`; `routeTree.gen.ts` regenerates |
+| Add a UI component | `pnpm dlx shadcn@latest add <name> -c packages/hax-design`, then compose from a route |
+| Change the wire contract | Edit `packages/pi-protocol/src/chat-protocol.ts` and `chat-protocol.zod.ts`, then `pnpm generate:openapi` |
+| Add a migration | New module under `apps/web/src/lib/db/`, register in `chat-migrations.ts`, then `pnpm chat:migrate` |
+| Refresh dependencies | `pnpm install`, then `pnpm syncpack` (and `pnpm syncpack:fix` if it reports drift) |
+| Bypass a stale Turborepo cache | `pnpm typecheck -- --force`, or delete `.turbo/` |
 
-- `apps/web/src/routeTree.gen.ts` is generated by the TanStack router plugin. Never edit it.
-- `docs/api.md`, `docs/architecture.md`, and `docs/project-structure.md` are generated by `scripts/generate-docs.js`.
-- `packages/pi-protocol/src/openui-signatures.ts` is generated by the hax-design script.
-- If generated output changes, commit the source and the regenerated output together.
+## Key source files
 
-## Working with agent-workspace
+| File | Role |
+| --- | --- |
+| `package.json` | Root scripts, `lint-staged` block, `packageManager` pin |
+| `turbo.json` | Task graph, `e2e` depends on `^build`, `dev` is uncached |
+| `vite.config.ts` | Root `fmt` and `lint` policy for `vp` |
+| `apps/web/vite.config.ts` | App bundler config, env loading, `FLEET_PI_REPO_ROOT` |
+| `.husky/pre-commit` | Single `lint-staged` invocation |
+| `.github/workflows/ci.yml` | Pull-request and `main` gate set |
+| `scripts/validate-agents-md.js` | Verifies documented commands exist and run |
 
-- `agent-workspace/memory/project/` holds canonical project memory.
-- `agent-workspace/plans/` holds plan artifacts.
-- `agent-workspace/pi/` holds workspace-installed Pi resources.
-- `agent-workspace/indexes/` is projection data and may be regenerated.
-- `agent-workspace/scratch/` is temporary and should not hold durable decisions.
-
-Do not edit the plan file while executing an attached plan; finish its todos instead.
-
-## Related pages
-
-- [Contributing](how-to-contribute)
-- [Testing](how-to-contribute--testing)
-- [Debugging](how-to-contribute--debugging)
-- [Tooling](how-to-contribute--tooling)
-- [Deployment](deployment)
+Related: [Testing](how-to-contribute--testing) · [Tooling](how-to-contribute--tooling) · [Patterns and conventions](how-to-contribute--patterns-and-conventions) · [Getting started](overview--getting-started) · [Deployment](deployment)

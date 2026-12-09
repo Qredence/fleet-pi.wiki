@@ -1,121 +1,125 @@
 # Testing
 
-Fleet Pi uses Vitest for unit and integration tests, a separate Vitest Workers project for Durable Object behavior, and Playwright for browser flows. Most tests live next to the code they cover under `__tests__/`.
+Fleet Pi tests in three places: Vitest suites inside each workspace, a separate Vitest configuration that runs inside the Workers runtime, and Playwright against a real dev server. This page covers the layout, the commands, and the patterns that make a new test fit.
 
-## Test layers
+## Purpose
 
-| Layer | Runner | Config | Scope |
-| --- | --- | --- | --- |
-| Web unit/integration | Vitest (Node) | `apps/web/vitest.config.ts` | `src/**/*.{test,spec}.ts(x)` except Workers tests |
-| Durable Object | Vitest + Cloudflare plugin | `apps/web/vitest.workers.config.ts` | `src/**/*.workers.test.ts` |
-| hax-design | Vitest | `packages/hax-design/vitest.config.ts` | Components and message factories |
-| pi-protocol | Vitest | `packages/pi-protocol/vitest.config.ts` | Schemas, catalogs, model patterns |
-| End-to-end | Playwright | `apps/web/playwright.config.ts` | `apps/web/e2e/*.e2e.ts` |
+Test code is roughly a third of the audited TypeScript in this repo. That ratio exists because auth gates, ownership probes, row-level security, sandbox paths, and stream contracts are all easy to get subtly wrong and expensive to debug in production. When you change one of those, a test is the deliverable, not an afterthought.
 
-The web workspace's `test` script runs both Vitest projects:
+## Directory layout
 
-```zsh
-pnpm --filter web test
+```
+apps/web/
+├── src/lib/**/__tests__/                  unit + integration (node)
+├── src/lib/pi/durable/__tests__/*.workers.test.ts   Workers runtime
+├── src/routes/api/**/__tests__/           route handler tests
+└── e2e/                                   Playwright specs
+    ├── __tests__/tool-card-error.e2e.ts
+    ├── chat-flows-support.ts              shared route mocks
+    ├── smoke.e2e.ts
+    ├── chat-plan.e2e.ts
+    ├── chat-resources.e2e.ts
+    ├── chat-session.e2e.ts
+    ├── chat-settings.e2e.ts
+    ├── chat-workspace.e2e.ts
+    ├── openui-state-sync.e2e.ts
+    └── settings-dialog.e2e.ts
+packages/hax-design/src/**/__tests__/      component and token tests
+packages/pi-protocol/src/__tests__/        protocol and schema tests
 ```
 
-From the root, `pnpm test` runs the Turbo test task across workspaces.
+There are 28 `__tests__` directories across the three workspaces. Test files use `*.test.ts` / `*.test.tsx` for Vitest and `*.e2e.ts` for Playwright. A file named `*.workers.test.ts` is picked up only by the Workers config.
 
 ## Commands
 
-| Command | Purpose |
+| Command | Runs | Notes |
+| --- | --- | --- |
+| `pnpm test` | `turbo test` across all workspaces | Includes each package's Vitest script |
+| `pnpm --filter web test` | `vitest run && vitest run --config vitest.workers.config.ts` | Node suites, then Workers suites |
+| `pnpm --filter web test:watch` | `vitest` | Watch mode, node suites only |
+| `pnpm --filter web test:coverage` | `vitest run --coverage` | v8 coverage, thresholds enforced |
+| `pnpm --filter @workspace/hax-design test` | `vitest run` | Component and token tests |
+| `pnpm --filter @workspace/pi-protocol test` | `vitest run` | Protocol and schema tests |
+| `pnpm e2e` | `turbo e2e` → Playwright in `apps/web` | Requires Chromium |
+| `pnpm --filter web e2e -- --headed` | Playwright headed | Local debugging |
+| `pnpm --filter web exec playwright test e2e/smoke.e2e.ts` | Single spec | Same command CI uses for the smoke job |
+
+## Configuration files
+
+| Config | Scope |
 | --- | --- |
-| `pnpm test` | All workspace unit tests |
-| `pnpm --filter web test` | Web Node tests plus Workers tests |
-| `pnpm --filter web test:watch` | Vitest watch mode |
-| `pnpm --filter web test:coverage` | Coverage report |
-| `pnpm --filter @workspace/hax-design test` | UI package tests |
-| `pnpm --filter @workspace/pi-protocol test` | Protocol tests |
-| `pnpm e2e` | Full Playwright suite |
-| `pnpm --filter web exec playwright test --headed` | Headed browser run |
+| `apps/web/vitest.config.ts` | Node environment, `src/**/*.{test,spec}.ts(x)`, excludes `*.workers.test.ts`, 15s timeout, one retry on CI, v8 coverage with 80/80/65/80 thresholds over a curated include list |
+| `apps/web/vitest.workers.config.ts` | `@cloudflare/vitest-plugin` with `wrangler.jsonc` and `src/lib/pi/durable/user-pi-durable.worker.ts` as the entry; includes `src/**/*.workers.test.ts` |
+| `apps/web/vitest.testsuite.config.ts` | Merges the node config and adds a JUnit reporter when `FLEET_PI_JUNIT_OUTPUT` is set |
+| `apps/web/vitest.testsuite.workers.config.ts` | Same merge for the Workers config |
+| `apps/web/playwright.config.ts` | `testDir: ./e2e`, `testMatch: **/*.e2e.ts`, port 43171, chromium only, trace and video on first retry, `webServer` boots `vite dev` with `NODE_ENV=test` |
+| `packages/hax-design/vitest.config.ts` | Node environment, coverage over `src/**/*.{ts,tsx}` |
+| `packages/pi-protocol/vitest.config.ts` | Node environment, `globals: true` |
 
-## Where tests live
+The `*.testsuite.config.ts` files exist for CircleCI Smarter Testing. `.circleci/test-suites.yml` defines four suites (`web-unit`, `web-workers`, `pi-protocol`, `hax-design`), each of which discovers atoms with `vitest list --filesOnly` and runs the testsuite config with a JUnit output path. GitHub Actions runs raw Vitest and does not use them.
 
-The dominant convention is a `__tests__/` directory next to the implementation. Out of 220 test files in the repository, 204 are under `__tests__/` and 16 are `.spec.ts` files alongside their source. Both patterns work; prefer `__tests__/` for new tests, as `AGENTS.md` requires.
+## How the two Vitest layers differ
 
-File suffixes carry meaning:
+```mermaid
+graph TD
+    Root["pnpm --filter web test"] --> Node["vitest run"]
+    Root --> Workers["vitest run --config vitest.workers.config.ts"]
+    Node --> NodeEnv["environment: node"]
+    Node --> NodePool["pool: threads"]
+    Node --> Exclude["exclude *.workers.test.ts"]
+    Workers --> CFPlugin["@cloudflare/vitest-plugin"]
+    CFPlugin --> Wrangler["apps/web/wrangler.jsonc"]
+    CFPlugin --> Entry["user-pi-durable.worker.ts"]
+    Workers --> WInclude["include *.workers.test.ts"]
+```
 
-- `*.test.ts` / `*.test.tsx`: standard Vitest.
-- `*.spec.ts`: also picked up by the web Vitest config; used for focused policy or contract tests.
-- `*.workers.test.ts`: only the Workers project, using Miniflare and the `wrangler.jsonc` config.
-- `*.e2e.ts`: only Playwright.
+Use the Workers config only for code that needs real Durable Object bindings, `cloudflare:workers` imports, or Workers `Request`/`Response` semantics. Everything else belongs in the node suite, which is faster and has coverage thresholds.
+
+## Patterns
+
+**Environment directives.** Most tests run in `node`. Hook tests that need a DOM put `// @vitest-environment happy-dom` as the first line, for example `apps/web/src/lib/pi/__tests__/use-chat-storage.test.ts`.
+
+**Mocking Pi services.** Mock the module boundary rather than the Pi runtime:
+
+```ts
+vi.mock("@/lib/pi/server", () => ({
+  createPiRuntime: vi
+    .fn()
+    .mockResolvedValue({ runtime: mockRuntime, diagnostics: [] }),
+}))
+```
+
+Route handler tests mock `@/lib/auth/chat-api-auth` and `@/lib/workspace/workspace-context` with `vi.hoisted`, then call the exported handler directly with a constructed `Request`. `apps/web/src/routes/api/workspace/__tests__/daytona-403.test.ts` is the reference for that shape: it asserts every workspace route returns 403 with `daytona_credential_required`.
+
+**Temp project roots.** Tests that touch the filesystem set `FLEET_PI_REPO_ROOT` to a `mkdtempSync` directory in `beforeEach` and restore the original in `afterEach`. `apps/web/src/routes/api/__tests__/workspace-health.test.ts` shows the full pattern, including a case where the workspace root is a file so health reports `degraded`.
+
+**PGlite for Postgres.** Migration, grant, RLS, and ownership tests run real SQL against `@electric-sql/pglite` in `apps/web/src/lib/db/__tests__/`. `app-role.test.ts` creates a role with `NOBYPASSRLS` and asserts the grants; `chat-postgres-user-id-uuid.test.ts` seeds legacy rows and checks column types after the migration.
+
+**Fixtures.** Shared fixture modules sit next to the tests that use them: `apps/web/src/lib/db/__tests__/pi-session-mirror-fixtures.ts` and `apps/web/src/lib/pi/runtime/__tests__/gateway-test-fixtures.ts`. A session fixture only needs the entries the code path reads.
+
+**Playwright artifacts.** Always write to `testInfo.outputPath()`, never a machine path. `apps/web/e2e/openui-state-sync.e2e.ts` does this for its screenshots:
+
+```ts
+const onScreenshotPath = testInfo.outputPath("openui_switch_on_initial.png")
+```
+
+**Playwright route mocking.** `apps/web/e2e/chat-flows-support.ts` exports the mock helpers (`mockChatModels`, `mockChatSessions`, `mockChatResources`, `mockChatSettings`, `mockChatCommands`, `mockChatProviders`, `mockWorkspaceTree`, `mockWorkspaceFile`, `mockChatNew`, `mockChatSession`, `mockPendingChatSession`, `mockChatStream`) plus the shared mock ids. A spec installs the mocks it needs, then `page.goto("/")`.
+
+## Adding a test for a new route
+
+1. Create the route under `apps/web/src/routes/api/<area>/<name>.ts`, exporting `Route` with a handler and an exported handler function (the convention is `<name>Handler`) so tests can call it without the router.
+2. Add `apps/web/src/routes/api/<area>/__tests__/<name>.test.ts`.
+3. Mock auth and any external client with `vi.hoisted` + `vi.mock`, matching the existing workspace route tests.
+4. Build a `Request` directly and assert on `response.status` and `await response.json()`.
+5. Cover the failure path that matters for that route: 401 without a session, 403 for foreign ownership, 400 for a bad body, 503 for a degraded dependency.
+6. If the route is part of the OpenAPI document, register it in `apps/web/scripts/generate-openapi.ts` and run `pnpm generate:openapi`.
+
+For behavior in the browser, add an `*.e2e.ts` spec and reuse the `chat-flows-support.ts` mocks rather than inventing a second mock layer.
 
 ## Coverage
 
-`apps/web/vitest.config.ts` collects coverage for a focused set of chat and workspace modules. The thresholds are:
+`apps/web/vitest.config.ts` sets thresholds of 80% lines, 80% functions, 65% branches, 80% statements over an explicit `coverage.include` list covering chat helpers, runtime modules, and the chat and workspace routes. Files outside that list do not count. When you add a module that belongs in the contract surface, add it to `coverage.include`; otherwise `pnpm --filter web test:coverage` will not see it.
 
-- Lines: 80%
-- Functions: 80%
-- Statements: 80%
-- Branches: 65%
+HTML reports land in `apps/web/coverage/` (gitignored).
 
-Coverage includes `chat-fetch`, `chat-message-helpers`, `chat-stream-state`, `command-policy`, `plan-*`, `provenance-query`, `question-pending`, `resource-install-refresh`, `run-provenance`, `runtime/**`, `server-chat-stream`, `server-runtime`, `server-sessions`, `server-shared`, `server-utils`, `use-chat-storage`, `workspace-resource-catalog`, and the provenance/run/workspace routes.
-
-## Patterns that work here
-
-### Pure reducers and factories
-
-`apps/web/src/lib/pi/chat-stream-state.ts` and `packages/hax-design/src/components/agent-elements/message-factories.ts` are pure. Test them directly with event or part fixtures instead of mounting React.
-
-### Dependency injection
-
-Functions that touch external services accept a `deps` object. `resolveUserSandboxContext(params, deps)` in `apps/web/src/lib/daytona/resolve-user-sandbox-context.ts` is the canonical example: tests pass fake `getUserSandbox` and `executeCommand` functions instead of creating a real sandbox.
-
-### Route handlers as functions
-
-Most routes export a handler that takes a `Request`. Tests can call it directly, for example `workspaceReindexHandler(new Request(...))` or `postChatHandler(request)`, without starting a server. Use this for auth, CSRF, and error-mapping tests.
-
-### Fixtures instead of live services
-
-- Pi sessions are JSONL files. Build a minimal session fixture with only the entries the code path needs. See `apps/web/src/lib/db/__tests__/pi-session-mirror-fixtures.ts`.
-- Gateway and provider tests use fixtures such as `apps/web/src/lib/pi/runtime/__tests__/gateway-test-fixtures.ts`.
-- Postgres behavior is tested with PGlite in tests such as `apps/web/src/lib/db/__tests__/app-role.test.ts` and `apps/web/src/lib/deployment/__tests__/preview-worker-isolation.test.ts`.
-- Mock a live Pi runtime at the module boundary, for example with `vi.mock("@/lib/pi/server", ...)`, rather than starting a real agent.
-
-### Environment hygiene
-
-Set environment variables in `beforeEach` and restore them in `afterEach`. Several modules read `process.env` at call time, not import time, so this works without module resets. If a module captures config at import, use `vi.resetModules()` and dynamic import.
-
-### Workers tests
-
-`apps/web/vitest.workers.config.ts` uses `@cloudflare/vitest-plugin` with `wrangler.configPath: "./wrangler.jsonc"` and the dedicated entry `apps/web/src/lib/pi/durable/user-pi-durable.worker.ts`. Tests import `env` from `cloudflare:workers` and call the Durable Object stub. The existing `user-pi-durable.workers.test.ts` covers turn creation, resume, and streaming.
-
-### Playwright
-
-`apps/web/playwright.config.ts` starts the dev server automatically on port 3000 unless one is already running. It runs Chromium only, retries twice in CI, and records trace/video on the first retry.
-
-Shared mocks live in `apps/web/e2e/chat-flows-support.ts`. They intercept `/api/chat/models`, `/api/chat/session`, `/api/chat/resources`, and workspace routes so browser tests do not need a provider key.
-
-Write artifacts with `testInfo.outputPath()`, never a machine path. Assert user-visible behavior, not internal state.
-
-## Manual checks before a chat release
-
-Run these in a local browser:
-
-- Ask `read package.json` and confirm a Read tool card appears.
-- Ask to create and edit a temporary file; confirm Write and Edit cards, with a diff for Edit.
-- Run `pnpm --version`; confirm Bash renders the command and output.
-- Refresh the page; confirm the transcript hydrates from stored session metadata.
-- Point stored `sessionFile` at `/etc/hosts`; the app should silently start a fresh project-scoped session.
-- Send a follow-up while streaming; confirm the queue label updates.
-- In Plan mode, ask for a plan; confirm numbered steps and no mutation tools.
-- Ask an ambiguous question in Plan mode; confirm the question bar appears and answering resumes the turn.
-- Choose Execute; confirm the mode switches to Agent and `[DONE:n]` updates progress.
-- Open the resource browser, workspace panel, and artifacts panel; confirm docking, resizing, and mobile overlay behavior.
-- Open Settings; confirm providers, models, skills, and appearance render and save per pane.
-
-## CI
-
-`.github/workflows/ci.yml` runs lint, typecheck, syncpack, the web test suite, build, knip, jscpd, tech-debt, `agents-md-validation`, an E2E smoke job, and the Cloudflare release gate. The full E2E suite runs separately in `.github/workflows/e2e.yml` on a schedule or with the `e2e:full` label.
-
-## Related pages
-
-- [Development workflow](how-to-contribute--development-workflow)
-- [Debugging](how-to-contribute--debugging)
-- [Tooling](how-to-contribute--tooling)
-- [Chat API](apps--web--chat-api)
-- [Durable agent runtime](systems--durable-agent-runtime)
+Related: [Development workflow](how-to-contribute--development-workflow) · [Tooling](how-to-contribute--tooling) · [Debugging](how-to-contribute--debugging) · [Patterns and conventions](how-to-contribute--patterns-and-conventions) · [Chat runtime](systems--chat-runtime) · [Session persistence](systems--session-persistence)

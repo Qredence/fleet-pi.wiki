@@ -1,4 +1,4 @@
-### [Fleet Pi overview](overview)
+### [Fleet Pi](overview)
   - [Architecture](overview--architecture)
   - [Getting started](overview--getting-started)
   - [Glossary](overview--glossary)
@@ -17,7 +17,7 @@
 
 ---
 
-### [Contributing](how-to-contribute)
+### [How to contribute](how-to-contribute)
   - [Development workflow](how-to-contribute--development-workflow)
   - [Testing](how-to-contribute--testing)
   - [Debugging](how-to-contribute--debugging)
@@ -37,9 +37,9 @@
 
 ### [Packages](packages)
   - [hax-design](packages--hax-design)
-    - [Agent elements](packages--hax-design--agent-elements)
-    - [Product shell](packages--hax-design--fleet-pi-shell)
-    - [OpenUI renderer](packages--hax-design--openui)
+    - [agent-elements](packages--hax-design--agent-elements)
+    - [Fleet Pi shell](packages--hax-design--fleet-pi-shell)
+    - [OpenUI](packages--hax-design--openui)
   - [pi-protocol](packages--pi-protocol)
 
 ---
@@ -49,9 +49,10 @@
   - [Durable agent runtime](systems--durable-agent-runtime)
   - [Session persistence](systems--session-persistence)
   - [Workspace system](systems--workspace-system)
+  - [Workspace store and seeding](systems--workspace-store-and-seeding)
   - [Auth and tenancy](systems--auth-and-tenancy)
   - [Sandboxing](systems--sandboxing)
-  - [Pi extensions](systems--extensions)
+  - [Extensions](systems--extensions)
   - [Provider and model catalog](systems--provider-model-catalog)
   - [Provenance](systems--provenance)
 
@@ -90,7 +91,7 @@
 
 ---
 
-[How to monitor](how-to-monitor)
+[Monitoring](how-to-monitor)
 
 ---
 

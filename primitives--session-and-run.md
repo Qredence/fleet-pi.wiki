@@ -2,120 +2,132 @@
 
 Active contributors: Zachary Bensalem
 
-A **session** is a persisted conversation. A **run** is one streamed execution of a user turn inside that session. Fleet Pi keeps the two separate because a session can contain many runs, and a run can fail, abort, or be retried without replacing the conversation.
+A session is the durable identity of a conversation. A run is one streamed turn inside it. A live runtime is the in-memory `AgentSessionRuntime` that a session borrows while a turn or a queued follow-up is in flight. Confusing the three causes most of the bugs in this area, so this page keeps them separate.
 
-## Session identity
+## Purpose
 
-A session has two identifiers:
+- Name identifiers precisely: `sessionId`, `sessionFile`, and `durable:<conversationId>`.
+- Explain when a runtime is reused, disposed, or evicted.
+- Show where session files live locally, in a hosted isolate, and on a Durable Object.
+- Describe how a stale pointer becomes a fresh session without surfacing an error.
 
-- **Session file:** an absolute path to a Pi JSONL file. Locally this is under `.fleet/sessions`; hosted legacy sessions may live under `/tmp/.fleet/sessions/<userId>/`.
-- **Session id:** the id stored in the JSONL header and used by the mirror and API.
+## Identifier table
 
-`ChatSessionMetadata` in `packages/pi-protocol/src/chat-protocol.ts` allows either field. At least one is normally supplied to continue a session; omitting both starts a new one.
+| Identifier | Shape | Produced by | Means |
+| --- | --- | --- | --- |
+| `sessionId` | Pi session UUID | `toSessionMetadata` in `apps/web/src/lib/pi/server-sessions.ts` | The key into the runtime registry and Pi's own storage |
+| `sessionFile` | Absolute path to a `.jsonl` file | Session manager | Where the local transcript lives; never set for `durable:` sessions |
+| `durable:` id | `durable:<conversationId>` | `durableSessionId` in `apps/web/src/lib/pi/durable/durable-session.ts` | A hosted transcript owned by a `UserPiDurable` instance |
+| `runId` | Per-turn id | `createTurnStartContext` in `apps/web/src/lib/pi/server-chat-stream.ts` | Groups every frame of one run; the local path sets it to the assistant message id |
+| `assistantId` | Message id | `beginAssistantTurn` | The assistant message a stream is building |
 
-Hosted sessions add a third form:
+`isDurableSessionId` requires the prefix and at least one character after it, so the bare string `durable:` is not an id. `conversationIdFromDurableSession` strips the prefix. `isLegacyChatSession` returns true when a `sessionFile` is present, or when a `sessionId` exists and is not durable; that predicate decides whether `/api/chat` takes the hosted path.
 
-```ts
-export const DURABLE_SESSION_PREFIX = "durable:"
+## Key abstractions
 
-export function durableSessionId(conversationId: string): string {
-  return `${DURABLE_SESSION_PREFIX}${conversationId}`
-}
-```
+| Name | Defined in | Meaning |
+| --- | --- | --- |
+| `ActiveSessionRecord` | `apps/web/src/lib/pi/runtime/active-sessions.ts` | `{ runtime, sessionFile?, sessionId, userId?, lastUsedAt, disposeTimer? }` |
+| `getActiveSessionRecords()` | same file | The module-scope `Map<string, ActiveSessionRecord>` |
+| `hasOtherActiveSessionForUser(userId, exclude?)` | same file | Guards sandbox release so one user's dispose does not kill another session's sandbox |
+| `RUNTIME_TTL_MS` | `apps/web/src/lib/pi/server-runtime.ts` | 600,000 ms, overridable with `FLEET_PI_RUNTIME_TTL_MS` |
+| `MAX_CONCURRENT_RUNTIMES` | same file | 50 live runtimes per isolate |
+| `retainPiRuntime(runtime, userId)` | same file | Clears the disposal timer and returns a release function |
+| `scheduleRuntimeDisposal(record)` | same file | Arms the TTL timer with reassignment checks |
+| `hydrateChatSession(context, metadata, options)` | `apps/web/src/lib/pi/server-sessions.ts` | Loads messages from JSONL; rejects durable ids |
+| `readOrHydrateSession` | `apps/web/src/lib/pi/chat-runtime/session-read.ts` | Durable-or-JSONL switch for read routes |
+| `HOSTED_EPHEMERAL_SESSION_BASE` | `apps/web/src/lib/pi/session-paths.ts` | `/tmp/.fleet/sessions` |
 
-`isDurableSessionId` and `conversationIdFromDurableSession` live in `apps/web/src/lib/pi/durable/durable-session.ts`. `isLegacyChatSession` returns true when a session file is present or when the id is not durable. The chat handler uses that distinction to choose the Durable Object runtime.
+## How it works
 
-## Session lifecycle
+### Session location
+
+`getSessionDir` in `apps/web/src/lib/pi/server-shared.ts` picks the directory in this order:
+
+1. On a deployed chat runtime surface, `resolveHostedUserSessionDir(userId)` gives `/tmp/.fleet/sessions/<userId>`, or the bare base when no user is known. This is ephemeral Worker storage, created with `mkdirSync({ recursive: true })`.
+2. Locally, the Pi settings session directory resolved against the repo root.
+3. Otherwise `<repoRoot>/.fleet/sessions`.
+
+Every branch creates the directory before returning. `safeRealpath` returns `undefined` instead of throwing when the path does not exist, which lets the runtime create a new session instead of failing a request.
+
+### Lifecycle
 
 ```mermaid
 stateDiagram-v2
-    [*] --> New: no session or invalid file
-    [*] --> Hydrated: valid sessionFile or durable id
-    New --> Streaming: first prompt
-    Hydrated --> Streaming: next prompt
-    Streaming --> Idle: done or aborted
-    Idle --> Streaming: follow-up
-    Idle --> Hydrated: page refresh
-    Idle --> Tombstoned: delete hosted session
-    Tombstoned --> [*]
-    Idle --> Erased: account deletion
-    Erased --> [*]
+    [*] --> Absent
+    Absent --> Creating: first turn
+    Creating --> Live: createAgentSessionRuntime
+    Live --> Retained: retainPiRuntime
+    Retained --> Live: next turn reuse
+    Retained --> Disposing: TTL elapsed
+    Disposing --> Absent: disposeRuntimeRecord
+    Live --> Evicted: cap exceeded or delete
+    Evicted --> Absent
+    Live --> Aborted: abortActiveSession
+    Aborted --> Live: same runtime, next turn
 ```
 
-Local sessions are created by `createSessionManager` in `apps/web/src/lib/pi/server-sessions.ts`. Before opening a file, `isUsableSessionFile` checks that the realpath is inside the configured session directory. An invalid, outside, or missing file is not an error: the server creates a fresh project-scoped session and sets `sessionReset: true`.
+A new session goes through `createPiRuntime`, which resolves the Daytona workspace, builds services, and creates the runtime through `createAgentSessionRuntime` with `tools: CHAT_TOOL_ALLOWLIST`. `trackRuntime` stores the record and enforces the 50-runtime cap by disposing the oldest idle record.
 
-Hosted sessions are created by `POST /api/chat/new` or the first agent turn with `create: true`. The Durable Object returns a `durable:<conversationId>` id. Reads, forks, and deletes go through the object.
+`retainPiRuntime` clears the pending disposal timer and returns a release function that the turn's `finally` block calls, which leads to `scheduleRuntimeDisposal`. That refuses to dispose when the record was reassigned, a newer runtime is in place, the session is streaming, or less than `RUNTIME_TTL_MS` has elapsed; the last case reschedules. Disposal clears plan mode, removes the registry entry, untracks the Daytona tool session, releases the user sandbox only when `hasOtherActiveSessionForUser` is false, and disposes the runtime. `disposeReplacedRuntime` skips the sandbox release because the replacement needs it.
 
-## Runtime records
+### Reuse rules
 
-A live Pi runtime is an in-memory `AgentSessionRuntime` attached to a user and session. `apps/web/src/lib/pi/server-runtime.ts` keeps runtime records and applies:
+`createPiRuntime` can reuse a record in two situations:
 
-- `MAX_CONCURRENT_RUNTIMES = 50`.
-- A default TTL of 600,000 ms, configurable with `FLEET_PI_RUNTIME_TTL_MS`.
-- `retainPiRuntime` to cancel a pending disposal while a request is active.
-- `scheduleRuntimeDisposal` to release the runtime after the TTL.
+- `metadata.sessionFile` is absent and a record matches the `sessionId`. A session id alone is enough, because the registry is keyed on it.
+- A record exists and `isUsableSessionFile` accepts the requested file.
 
-A live runtime is an optimization, not state. If the isolate restarts or the TTL expires, the next request recreates it from the canonical transcript. On Cloudflare, legacy JSONL requests that need a live runtime in the same isolate can return `409` with `error: "not-live"`; hosted requests avoid this because the Durable Object owns its runtime.
+If neither holds, a fresh runtime is created. This is also the recovery path: an invalid, outside, or missing session file starts a new project-scoped session and sets `sessionReset: true` on the next `start` frame. The client shows "Started a fresh Pi session" for that flag. No error is surfaced, by design.
 
-## Run identity
+### Local versus hosted
 
-A run is identified by a `runId`. The server creates it at the start of an assistant turn and includes it on `start`, `tool`, `done`, and error frames. The recorder in `apps/web/src/lib/pi/run-provenance.ts` maps the run to:
+| Dimension | Local or legacy | Hosted |
+| --- | --- | --- |
+| Transcript | Pi JSONL on disk | `UserPiDurable` Durable Object |
+| `sessionId` | Pi UUID | `durable:<conversationId>` |
+| `sessionFile` | Set | Unset |
+| Hydration | `hydrateChatSession` | `apps/web/src/lib/pi/durable/durable-events.ts` |
+| Abort | `abortActiveSession` | `abortHostedAgentTurn` |
+| Fork | Not supported, returns 400 | `forkHostedConversation` |
 
-- A `pi_runs` row with session id, assistant message id, turn index, mode, plan action, status, counts, and timestamps.
-- `pi_run_events` rows with a monotonically increasing sequence.
-- Tool executions and file mutations tied to the run.
+`hydrateChatSession` rejects a `durable:` id without a `sessionFile` with "Durable sessions are not JSONL transcripts", so a caller cannot accidentally read a Durable conversation through the filesystem path. `readOrHydrateSession` picks the right branch for read routes.
 
-Run status is one of `in_progress`, `completed`, `errored`, or `aborted`. `ChatRunStopReason` distinguishes a normal `done` (no reason) from `aborted` or `error`. The browser reducer uses it to keep the partial message on abort and to mark failures.
+### Registry and concurrency
 
-## Ownership and deletion
+The registry is a module-scope `Map`, not a `globalThis` global. On Cloudflare Workers that makes it per isolate, so a request landing on another isolate finds no runtime. `hasLiveSessionRuntime` and `notLiveSessionResponse` (409 `not-live`) exist for exactly that case. Turn entry is guarded by an opossum circuit breaker in `apps/web/src/lib/pi/circuit-breaker.ts`, created lazily because `opossum` starts a timer in its constructor and Workers forbid module-scope timers.
 
-Session-scoped requests enforce ownership before reading or writing:
+## Integration points
 
-- `enforceChatSessionOwnership` checks the mirror by session id or file. A durable id bypasses the file lookup but still requires a signed-in user on hosted deployments.
-- `enforceRunOwnership` checks `pi_runs` for run-scoped reads.
-- Mirror writes on Workers require an authenticated owner through `assertMirrorOwnerForPersistence`.
-
-Deletion has three scopes:
-
-| Action | Effect |
+| Direction | Interface |
 | --- | --- |
-| Delete one local/mirrored session | Removes the mirror row and best-effort ephemeral JSONL |
-| Delete one hosted session | Writes a tombstone; reads and listings hide it, but Pi Durable 1.2 has no per-conversation delete |
-| Delete the account | Removes mirror rows and BYOK providers, and calls `DELETE /data` on the Durable Object |
-
-Tombstones live under the Durable Object KV key `fleet-pi:deleted-conversations`. The rules are recorded in `docs/adr/0004-user-controlled-transcript-deletion.md`.
-
-## Where sessions are stored
-
-| Path or store | Use |
-| --- | --- |
-| `.fleet/sessions/*.jsonl` | Local Pi sessions |
-| `/tmp/.fleet/sessions/<userId>/` | Hosted legacy JSONL recovery |
-| `pi_sessions` and related tables | Neon mirror and query projection |
-| `UserPiDurable` SQLite | Canonical hosted transcript |
-| Browser `localStorage` | Session pointer (`sessionFile`, `sessionId`) and mode |
-
-The browser never stores the transcript. `apps/web/src/lib/pi/use-chat-storage.ts` stores only the pointer, scoped separately for normal chat and harness runs.
+| Route in | `authorizeChatSessionRequest`, `withAuthorizedChatSessionRequest` in `apps/web/src/lib/pi/chat-runtime/session-request.ts` |
+| Protocol | `ChatSessionMetadata`, `ChatSessionResponse`, `ChatSessionInfo` in `packages/pi-protocol/src/chat-protocol.ts` |
+| Runtime out | `evictPiRuntimeForDeletedSession`, `evictAllPiRuntimesForUser` in `apps/web/src/lib/pi/server-runtime.ts` |
+| Durable out | `deleteHostedDurableSession`, `forkHostedConversation` in `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` |
+| Client in | `apps/web/src/lib/pi/use-chat-storage.ts` keys `fleet-pi-chat-session`, `fleet-pi-chat-sessions` |
 
 ## Entry points for modification
 
-To change session resolution, start in `apps/web/src/lib/pi/server-sessions.ts` and `apps/web/src/lib/pi/chat-runtime/session-request.ts`. To change hosted identity, start in `apps/web/src/lib/pi/durable/durable-session.ts`. To change run records, start in `apps/web/src/lib/pi/run-provenance.ts` and `apps/web/src/lib/db/provenance-sink.ts`.
+| Change | File |
+| --- | --- |
+| TTL or concurrency cap | `RUNTIME_TTL_MS`, `MAX_CONCURRENT_RUNTIMES` in `apps/web/src/lib/pi/server-runtime.ts` |
+| Session directory policy | `getSessionDir` in `apps/web/src/lib/pi/server-shared.ts` |
+| Reuse conditions | `createPiRuntime` in `apps/web/src/lib/pi/server-runtime.ts` |
+| Durable id format | `apps/web/src/lib/pi/durable/durable-session.ts` |
+| Hydration and reset behavior | `hydrateChatSession` in `apps/web/src/lib/pi/server-sessions.ts` |
+| Registry record shape | `apps/web/src/lib/pi/runtime/active-sessions.ts` |
 
 ## Key source files
 
-| File | Purpose |
+| File | Role |
 | --- | --- |
-| `packages/pi-protocol/src/chat-protocol.ts` | `ChatSessionMetadata`, `ChatRunStopReason` |
-| `apps/web/src/lib/pi/durable/durable-session.ts` | `durable:` id helpers and legacy detection |
-| `apps/web/src/lib/pi/server-sessions.ts` | JSONL create/open/list, path containment, hydration |
-| `apps/web/src/lib/pi/server-runtime.ts` | Runtime records, TTL, capacity |
-| `apps/web/src/lib/pi/run-provenance.ts` | Run recorder |
-| `apps/web/src/lib/db/pi-session-ownership-db.ts` | Ownership probes |
-| `apps/web/src/lib/db/pi-session-tombstones.ts` | Hosted tombstones |
+| `apps/web/src/lib/pi/server-runtime.ts` | Registry, TTL, reuse, eviction |
+| `apps/web/src/lib/pi/runtime/active-sessions.ts` | Record map |
+| `apps/web/src/lib/pi/server-sessions.ts` | Create and hydrate JSONL sessions |
+| `apps/web/src/lib/pi/session-paths.ts` | Hosted ephemeral paths |
+| `apps/web/src/lib/pi/server-shared.ts` | `getSessionDir`, `safeRealpath` |
+| `apps/web/src/lib/pi/durable/durable-session.ts` | `durable:` helpers |
+| `apps/web/src/lib/pi/durable/user-pi-durable.ts` | Durable Object class |
 
-## Related pages
-
-- [Transcript and events](primitives--transcript-and-events)
-- [Session persistence](systems--session-persistence)
-- [Durable agent runtime](systems--durable-agent-runtime)
-- [Chat API](apps--web--chat-api)
+Related: [Primitives](primitives) · [Transcript and events](primitives--transcript-and-events) · [Chat](features--chat) · [Session persistence](systems--session-persistence) · [Durable agent runtime](systems--durable-agent-runtime) · [Chat runtime](systems--chat-runtime)

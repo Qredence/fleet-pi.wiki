@@ -1,86 +1,82 @@
-# Fleet Pi overview
+# Fleet Pi
 
-Fleet Pi is a self-hosted agent workspace that runs the Pi coding agent behind a browser chat UI. It ships as a working monorepo: a TanStack Start app on Cloudflare Workers, a shared UI package, a wire-protocol package, and a durable `agent-workspace/` that the agent can read and improve.
+Fleet Pi is a self-hosted web workspace for the Pi coding agent. You bring the model keys and, optionally, a sandbox; the agent gets a durable home in the repository where it keeps memory, plans, skills, and evals as reviewable files.
 
-The system is built for people who want to bring their own model keys and their own sandbox, keep every durable change reviewable in Git, and let the agent accumulate skills, plans, memory, and artifacts between sessions.
+[Watch the video overview](../video/overview.mp4) (5:18, English captions) · [Poster frame](../video/overview-poster.png)
 
-## What it does
+## What it is
 
-Fleet Pi gives you a chat surface for a coding agent that operates on a project:
+Fleet Pi wraps `@earendil-works/pi-coding-agent` in a full product: a TanStack Start web app with streaming chat, Agent/Plan/Harness modes, a workspace browser, settings for providers and models, and a right-side panel for Pi resources and artifacts. Conversations are backed by Pi sessions; hosted conversations live in a per-user Durable Object on Cloudflare. Model access comes from the user's own provider keys (BYOK) or, on hosted deploys, Neon AI Gateway.
 
-- **Agent mode** exposes read, write, edit, bash, web access, workspace tools, and approved Pi extensions.
-- **Plan mode** is read-only. It explores, asks clarifying questions, and produces a numbered plan with Execute / Refine / Stay choices.
-- **Harness mode** is for improving the agent workspace itself. It can write inside `agent-workspace/` and install Pi resources, but it does not get general repository write tools.
+The distinguishing piece is `agent-workspace/`. It is a real directory in the repo (or on a per-user Daytona volume) holding project memory, plans, skills, evals, artifacts, scratch space, and workspace-installed Pi resources. Because it is plain files under version control, every change the agent makes to its own operating context is diffable in a pull request.
 
-Chat turns stream as newline-delimited JSON. The browser renders text, thinking, tool cards, plan cards, questions, queue state, compaction, retries, and a final canonical message. Sessions survive page reloads.
+## Who uses it
 
-## Two chat runtimes
+Solo developers and power users running coding agents against their own repositories. They keep chat, repo inspection, Pi resources, workspace files, and provider settings open at once, and they want agent output that is legible and reviewable rather than hidden behind a vendor cloud.
 
-Fleet Pi has two server paths, both reached through `POST /api/chat` in `apps/web/src/routes/api/chat.ts`:
-
-1. **Local JSONL runtime.** `apps/web/src/lib/pi/handle-chat-turn.ts` drives a Pi `AgentSessionRuntime` and persists the transcript as a Pi JSONL session file. This path is used in local development and for sessions whose ids are not `durable:`.
-2. **Hosted durable runtime.** On Cloudflare, a new session is forwarded by `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` to the signed-in user's `UserPiDurable` Durable Object. The object's SQLite storage is the canonical transcript. Neon keeps auth, settings, BYOK providers, and an optional projection.
-
-There is no third runtime. The Neon Function entry point and its `chat-runtime/router.ts` dispatcher were removed; every request now enters through TanStack Start routes.
-
-The routing decision lives in `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts`. Local anonymous use is supported when no Neon Auth URL is configured and the app is not running as a hosted deployment.
-
-## Core ideas
-
-**The workspace is the durable layer.** `agent-workspace/` holds memory, plans, skills, evals, artifacts, scratch space, system policy, and workspace-installed Pi resources. The contract is executable in `apps/web/src/lib/workspace/workspace-contract.ts`; the directory is seeded by `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts` without overwriting user files.
-
-**Databases are projections.** The Neon `pi_*` tables mirror sessions, runs, tool executions, and file mutations for querying and recovery. They do not replace JSONL transcripts locally or the Durable Object transcript on Cloudflare. `agent-workspace/indexes/` is similarly non-canonical.
-
-**Credentials stay with the user.** Local runs can use provider environment variables. Hosted runs use the signed-in user's encrypted BYOK rows in `pi_user_providers`, or the platform Neon AI Gateway for the OpenAI-compatible default slot. Org model keys are scrubbed on Workers.
-
-**Sandboxes are per user.** When a user adds a Daytona key, Fleet Pi gives them a durable sandbox and a volume mounted at `/home/daytona/agent-workspace`. Without one, hosted chat still works, but file and shell tools are unavailable.
-
-## Architecture at a glance
-
-```mermaid
-graph TD
-    Browser[Browser: React 19 + TanStack Router] --> Worker[Cloudflare Worker / TanStack Start]
-    Worker --> ChatRoute[/api/chat/]
-    Worker --> WorkspaceAPI[/api/workspace/*/]
-    Worker --> AuthAPI[/api/auth/*/]
-    ChatRoute --> PostChat[post-chat handler]
-    PostChat -->|durable session| HostedTurn[streamHostedAgentTurn]
-    HostedTurn --> DO[UserPiDurable Durable Object]
-    DO --> SandboxPort[Daytona sandbox port]
-    PostChat -->|local JSONL| HandleTurn[handleChatTurn]
-    HandleTurn --> Runtime[Pi AgentSessionRuntime]
-    Runtime --> JSONL[Pi JSONL session file]
-    Runtime --> Providers[Provider registry / Neon AI Gateway]
-    Runtime --> Workspace[agent-workspace]
-    WorkspaceAPI --> Workspace
-    AuthAPI --> NeonAuth[Neon Managed Auth]
-    PostChat --> Postgres[(Neon Postgres projection)]
-    DO --> Postgres
-    SandboxPort --> Daytona[Per-user Daytona sandbox]
-```
-
-The Worker entry is `apps/web/src/server.ts`. It applies named rate limits, binds request-scoped environment state, and exports `UserPiDurable`.
-
-## Repository map
+## Repository shape
 
 | Path | Role |
 | --- | --- |
-| `apps/web` | TanStack Start application, routes, chat runtime, database, auth, sandbox, workspace |
-| `packages/hax-design` | The only UI source: shell, chat components, OpenUI renderer, primitives, styles |
-| `packages/pi-protocol` | Browser-safe wire types, Zod schemas, provider catalog, model patterns, OpenUI prompt |
-| `.pi` | Pi settings bridge, built-in extensions, committed skills, vendored extensions |
-| `agent-workspace` | Canonical durable adaptive state and workspace-installed Pi resources |
-| `docs` | Human documentation, generated references, ADRs, runbooks, the previous wiki |
-| `scripts` | Docs generation, readiness checks, migrations, and repair tooling |
+| `apps/web/` | TanStack Start app: file routes, chat runtime, workspace APIs, auth, Daytona, Worker entry |
+| `packages/hax-design/` | The only UI source: Fleet Pi shell, `agent-elements/` chat UI, `openui/` renderer, shadcn/Base UI primitives |
+| `packages/pi-protocol/` | Browser-safe chat wire types, Zod schemas, provider catalog, OpenUI prompt. No React. |
+| `agent-workspace/` | Durable adaptive state for this repository's own agent |
+| `templates/agent-workspace/` | Neutral seed copied into each user's workspace |
+| `.pi/` | Pi compatibility bridge: settings, skills, first-party extensions |
+| `docs/` | Hand-written guides, ADRs, runbooks, and generated reference docs |
 
-Three workspaces are declared in `pnpm-workspace.yaml`: `apps/web`, `packages/hax-design`, and `packages/pi-protocol`. Everything else is a single-package workspace at the repository root. Tooling runs through `vp` (Vite+): `pnpm lint` is Oxlint, `pnpm format` is Oxfmt, and both policies live in the root `vite.config.ts`.
+## Start here
 
-## Where to go next
+| Page | Why |
+| --- | --- |
+| [Architecture](overview--architecture) | How a chat turn moves from browser to Pi to storage |
+| [Getting started](overview--getting-started) | Install, configure a provider, run locally |
+| [Glossary](overview--glossary) | Session vs run, transcript vs mirror, workspace vs project root |
+| [Web app](apps--web) | The app's routes, runtime, and surfaces |
+| [Chat runtime](systems--chat-runtime) | The local Pi session path in detail |
+| [Durable agent runtime](systems--durable-agent-runtime) | The hosted Durable Object path |
+| [Agent workspace contract](primitives--agent-workspace-contract) | What counts as canonical durable state |
+| [API endpoints](api) | The HTTP surface |
 
-- [Architecture](overview--architecture) explains the runtime boundaries and request paths.
-- [Getting started](overview--getting-started) covers install, providers, and smoke checks.
-- [Glossary](overview--glossary) defines the project vocabulary.
-- [Chat](features--chat) describes the user-facing conversation flow.
-- [Web app](apps--web) maps the application code.
-- [Deployment](deployment) covers Cloudflare, Neon, and the release gate.
-- [Security](security) covers auth, tenancy, and credential isolation.
+## What it looks like
+
+The chat shell: floating pill header, a single transcript column, and the InputBar with mode and model selectors.
+
+![Fleet Pi chat shell](../images/web-chat.png)
+
+A completed turn with a tool card and streamed Markdown:
+
+![Fleet Pi chat transcript with a tool card](../images/web-chat-transcript.png)
+
+The right panel opens at 50% viewport width and hosts Pi Resources, Workspace, and Artifacts:
+
+![Fleet Pi workspace panel](../images/web-workspace-panel.png)
+
+## How a turn flows
+
+```mermaid
+graph LR
+    Browser -->|POST /api/chat NDJSON| Route["apps/web/src/routes/api/chat.ts"]
+    Route --> Hosted{"FLEET_PI_DEPLOYMENT=cloudflare?"}
+    Hosted -->|no| Turn["handleChatTurn"]
+    Hosted -->|yes| DO["UserPiDurable Durable Object"]
+    Turn --> Pi["Pi AgentSessionRuntime"]
+    DO --> Harness["pi-durable Harness"]
+    Pi -->|tools| Workspace[("agent-workspace/")]
+    Pi -->|optional| Sandbox["Daytona sandbox"]
+    Harness -->|tools| Sandbox
+    Harness --> Store[("DO SQLite transcript")]
+    Pi --> JSONL[("Pi JSONL session")]
+```
+
+Local sessions are Pi JSONL files. Hosted sessions are `durable:<id>` conversations stored in the user's Durable Object. Both paths write to `agent-workspace/`, and both stream the same `ChatStreamEvent` NDJSON contract to the browser.
+
+## Conventions worth knowing up front
+
+- UI components live only in `packages/hax-design`; routes compose exports.
+- `@workspace/pi-protocol` is the single wire contract; Zod schemas generate `apps/web/openapi.json`.
+- `.pi/settings.json` is a compatibility bridge, not the settings store. Hosted per-user settings persist in Neon `pi_user_settings`.
+- `agent-workspace/indexes/` and database rows are projections, never canonical state.
+- Formatting and linting run through Vite+ (`vp`) with Oxfmt and Oxlint; there is no ESLint or Prettier config.
+- CircleCI owns production deploys, and `deploy-production` runs automatically on `main` after the readiness gate. There is no manual approval step.

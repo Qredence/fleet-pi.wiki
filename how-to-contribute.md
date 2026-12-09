@@ -1,92 +1,96 @@
-# Contributing
+# How to contribute
 
-Fleet Pi is a pnpm monorepo with a production web app, two shared packages, a Pi extension layer, and a durable agent workspace. Contributions should keep those layers separable, keep hosted behavior fail-closed, and leave the repository easy to review.
+Fleet Pi is a single-maintainer repository with heavy automation in place of review redundancy. This page covers how work is picked up, what to clear before you write code, the validation ladder, and what a pull request has to satisfy.
+
+## Purpose
+
+A change is welcome when it is focused, reviewable, and passes the same gates a maintainer runs locally. The constraints below exist because most of this codebase is either security-sensitive (auth, ownership, row-level security) or generated from a source of truth (OpenAPI, route tree, docs). Agreeing on scope first is cheaper than discovering the constraint in review.
+
+## Work pickup
+
+- Start from an open issue or discussion on `https://github.com/Qredence/fleet-pi`. Comment before starting so two people do not build the same thing.
+- Small fixes (typos, a single broken assertion, a dependency bump that already passed CI) can go straight to a pull request.
+- Anything that changes a contract, a data store, a Worker route, or an environment variable needs an issue first. The relevant background lives in `docs/adr/` and `docs/wiki/`.
+- Refactors with no behavior change are cheapest when they touch one subsystem. Cross-subsystem refactors tend to stall because they conflict with everything else in flight.
+- Agent-authored work is normal here: commits carry `Amp`, `Cursor Agent`, and `copilot-swe-agent[bot]` authors alongside human ones. The review bar does not change.
 
 ## Before you start
 
-- Open an issue or discussion before a large change. Small fixes can go straight to a pull request.
-- Keep each pull request focused on one problem.
-- Do not commit `.env` files, `.fleet/` session data, local `agent-workspace/scratch/` output, or local Pi package installs under `.pi/npm/`.
-- Treat changes under `agent-workspace/` as reviewable product data. Update the narrowest canonical file instead of adding ad hoc notes.
+| Rule | Why |
+| --- | --- |
+| Open an issue for large or contract-changing work | Direction is cheaper to fix in prose than in a diff |
+| Keep pull requests focused on one concern | A 40-file PR in a one-maintainer repo gets reviewed last |
+| Never commit secrets, `.env`, or `.env.local` | `.gitignore` covers them; a committed key cannot be un-leaked |
+| Never commit `.fleet/` session data | Local Better Auth SQLite and Pi sessions are machine state |
+| Never commit `.pi/settings.json` model defaults | `defaultProvider`, `defaultModel`, and `enabledModels` are per-user choices; `apps/web/src/lib/pi/__tests__/resource-expectations.test.ts` fails if the file is tracked with them |
+| Never hand-edit generated files | Fix the generator or its inputs; see [Development workflow](how-to-contribute--development-workflow) |
+| Do not add a second lockfile | CI installs with `--frozen-lockfile` against the root `pnpm-lock.yaml` |
+| Do not add `.prettierrc` or `eslint.config.*` | `pnpm guard:no-eslint-prettier` fails the `lint` job |
 
-## Pick up work
+`agent-workspace/` is the exception that needs care rather than avoidance: it is agent-facing durable state and belongs in Git. Update the narrowest canonical file there instead of adding ad-hoc notes. See `docs/agent-workspace.md`.
 
-1. Confirm the change is in scope for the current milestone or issue.
-2. Read `AGENTS.md` for repository rules and `CONTEXT.md` for vocabulary.
-3. Find the owning layer: UI in `packages/hax-design`, protocol in `packages/pi-protocol`, server behavior in `apps/web/src/lib`, routes as adapters.
-4. Decide the validation lane before writing code. Most changes need lint, typecheck, and a focused test; hosted or protocol changes need more.
+## Validation ladder
+
+Run the smallest lane that covers your change, and widen it as the blast radius grows.
+
+| Tier | Command | When |
+| --- | --- | --- |
+| 1 | `pnpm typecheck` | Every change with TypeScript edits |
+| 1 | `pnpm lint` | Every change (same `vp check --no-fmt` CI runs) |
+| 1 | `pnpm --filter web test` | Any change under `apps/web/src` |
+| 1 | `pnpm validate-agents-md` | Any edit to `AGENTS.md` |
+| 2 | `pnpm test` | Changes spanning workspaces |
+| 2 | `pnpm format:check` | If you did not run `pnpm format` |
+| 2 | `pnpm syncpack` | After adding, removing, or bumping a dependency |
+| 3 | `pnpm build` | Route, bundling, or Worker-entry changes |
+| 3 | `pnpm e2e` | User-visible chat, settings, workspace, or panel behavior |
+| 3 | `pnpm generate:docs` | After changing the docs generator or its sources |
+| 3 | `pnpm generate:openapi` | After changing `packages/pi-protocol` schemas or route contracts |
+| 4 | `pnpm verify-deployment-readiness` | Before promoting a Worker build |
+
+`pnpm validate-agents-md` deserves its own note. It parses every backticked `pnpm` command in `AGENTS.md`, checks that the script exists in the root `package.json`, and executes the ones that are safe to run. That is why `AGENTS.md` commands must stay real: adding a plausible-looking command that does not exist fails the `agents-md-validation` CI job. If you edit `AGENTS.md`, run it locally.
+
+## Pull request expectations
+
+1. Branch from `main` and keep the branch rebased while it is open.
+2. Describe the user-facing change, the reasoning, and anything you deliberately left out.
+3. Link the issue or discussion.
+4. Call out follow-up work instead of smuggling it into the same PR.
+5. Update docs when setup, workflows, or public behavior changes. `docs/` is human-facing; `agent-workspace/` is agent-facing.
+6. Respond to review, and resolve threads once addressed.
+
+The pipeline itself is described in [Development workflow](how-to-contribute--development-workflow). Coding rules that review will hold you to are in [Patterns and conventions](how-to-contribute--patterns-and-conventions).
 
 ## Definition of done
 
-A change is done when:
+A pull request is mergeable when all of the following are true:
 
-- The behavior is implemented in the correct layer, not patched at a route or component boundary.
-- Types and Zod schemas agree for any wire change.
-- The narrowest relevant test passes, and the full affected workspace test suite passes.
-- Hosted behavior is explicit: auth, ownership, RLS, Daytona BYOK, and org-key scrubbing still hold.
-- Docs are updated when setup, public behavior, or architecture changes.
-- Generated files are regenerated from their sources rather than hand-edited.
-- `pnpm format:check`, `pnpm lint`, and `pnpm guard:no-eslint-prettier` pass. Do not add an ESLint or Prettier config; Oxlint and Oxfmt are configured in the root `vite.config.ts`.
-- The pre-commit hook passes without `--no-verify`.
-
-## Pull request process
-
-1. Branch from `main`.
-2. Make the change with tests.
-3. Run the validation lane locally.
-4. Push and open a pull request that explains the user-facing change and the reasoning.
-5. Link the issue or discussion when one exists.
-6. Call out follow-up work that is intentionally out of scope.
-
-Reviewers look for layer boundaries, security regressions, missing tests, stale generated files, and documentation drift. A pull request that changes protocol fields, provider registration, auth, or the workspace contract needs a careful review of the corresponding system page and ADRs.
-
-## Validation lanes
-
-Start with the smallest lane that covers the change:
-
-```zsh
-pnpm lint
-pnpm format:check
-pnpm typecheck
-pnpm --filter web test
-pnpm validate-agents-md
+```mermaid
+graph TD
+    A["Typecheck passes"] --> E["Mergeable"]
+    B["Lint and format pass"] --> E
+    C["Relevant tests pass"] --> E
+    D["No new unused exports (knip)"] --> E
+    F["No ESLint/Prettier config added"] --> E
+    G["Generated artifacts regenerated"] --> E
+    H["Docs updated for behavior changes"] --> E
 ```
 
-Add these when relevant:
+In CI terms that means: `lint`, `typecheck`, `syncpack`, `test`, `build`, `knip`, `jscpd`, `tech-debt` (advisory), `agents-md-validation`, `e2e-smoke`, and `cloudflare-release-gate` in `.github/workflows/ci.yml`, plus the CircleCI `deploy-readiness` gate that owns production deploys. Adding the `e2e:full` label runs the complete Playwright suite; the `cloudflare-preview` label deploys a preview Worker.
 
-```zsh
-pnpm build
-pnpm e2e
-pnpm syncpack
-pnpm knip
-pnpm jscpd
-pnpm tech-debt
-pnpm generate:docs
-pnpm generate:openui-signatures
-```
+## Pages in this section
 
-CI runs the full set in `.github/workflows/ci.yml`. The Cloudflare release gate additionally builds the Worker and runs `pnpm verify-deployment-readiness`. `.circleci/config.yml` mirrors the same gates on a separate pipeline.
-
-## Review expectations
-
-- **UI changes:** check the 960px breakpoint, Quiet Chrome tokens, reduced motion, focus rings, and that no component was added under `apps/web/src/components/`.
-- **Server changes:** check auth gates, ownership checks, RLS, request-scoped resources, and bounded runtime state.
-- **Protocol changes:** update TypeScript and Zod together, add a reducer or route test, and regenerate OpenAPI/docs.
-- **Workspace changes:** preserve the never-overwrite seeding rule and keep projection data non-canonical.
-- **Provider changes:** use Pi's registry and the provider catalog; do not hard-code a model list in the UI.
-- **Documentation changes:** use full repository paths in code spans and link to the relevant system or feature page.
-
-## Where to ask
-
-- Runtime and Pi behavior: read [Pi integration](apps--web--pi-integration) and [Chat runtime](systems--chat-runtime).
-- Hosted behavior: read [Durable hosting](apps--web--durable-hosting) and [Durable agent runtime](systems--durable-agent-runtime).
-- Data and auth: read [Auth and tenancy](systems--auth-and-tenancy) and [Security](security).
-- UI conventions: read [hax-design](packages--hax-design), `DESIGN.md`, and `packages/hax-design/ARCHITECTURE.md`.
+| Page | Covers |
+| --- | --- |
+| [Development workflow](how-to-contribute--development-workflow) | Branch to merge, hooks, env precedence, generated files |
+| [Testing](how-to-contribute--testing) | Vitest, Workers suites, Playwright, fixtures, adding a route test |
+| [Debugging](how-to-contribute--debugging) | Symptom to cause to check, logs, health probes, runbooks |
+| [Patterns and conventions](how-to-contribute--patterns-and-conventions) | Package boundaries, naming, errors, database and workspace rules |
+| [Tooling](how-to-contribute--tooling) | Turborepo, Vite+, Oxlint/Oxfmt, generators, migrations, scripts |
 
 ## Related pages
 
-- [Development workflow](how-to-contribute--development-workflow)
-- [Testing](how-to-contribute--testing)
-- [Debugging](how-to-contribute--debugging)
-- [Patterns and conventions](how-to-contribute--patterns-and-conventions)
-- [Tooling](how-to-contribute--tooling)
+- [Getting started](overview--getting-started) for install, provider setup, and first-run checks.
+- [Architecture](overview--architecture) for where a change lands in the system.
+- [Deployment](deployment) for the production gate and environment contract.
+- [Security](security) for the trust-zone and secrets model that constrains auth changes.

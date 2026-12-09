@@ -2,178 +2,150 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi changed hosting, identity, transcript storage, sandbox layout, and its static-analysis toolchain within seven months. Some legacy paths remain on purpose. This page records what moved, what is still moving, and how to tell which world a piece of code belongs to.
+Fleet Pi changed hosting providers, transcript owners, test layout, and tooling inside eight months. Each transition left code behind: a rename, a compatibility branch, or a module deliberately no longer wired in. This page records the eight transitions still visible so a reader can tell an artifact from an intention.
 
-## Status overview
+| Transition | Before | After | Residue |
+| --- | --- | --- | --- |
+| Host | Vercel | Cloudflare Workers | ADR-0002 header, `.vercel` ignores |
+| Chat runtime | Neon Function | `UserPiDurable` | Fail-closed mirror flag named for the retired path |
+| Transcript | JSONL only | JSONL plus Durable Object | Two id formats, recovery-from-mirror path |
+| Tests | Colocated `.spec.ts` | `__tests__/` directories | Vitest still accepts `.spec.ts`; three docs pages still describe it |
+| Lint and format | ESLint plus Prettier | Vite+ Oxfmt and Oxlint | Guard script, syncpack bans, advisory rules |
+| Seeding | Whole-repo sparse clone | `templates/agent-workspace/` plus `.fleet/` state | Legacy blob quarantine, `.fleet/seed-revision` |
+| Daytona mount | `/home/daytona/fleet-pi` | `/home/daytona/agent-workspace` | `LEGACY_SANDBOX_ROOT` cleanup |
+| Data API exposure | Granted | Revoked repeatedly | Four revoke modules, one deliberately unwired |
 
-| Migration | From | To | Status | Evidence |
-| --- | --- | --- | --- | --- |
-| Hosting | Vercel | Cloudflare Workers | Complete | `apps/web/src/server.ts`, ADR 0002 superseded |
-| Identity | Local Better Auth | Neon Managed Auth | Complete for hosted; local Better Auth remains | `apps/web/src/lib/auth/auth-mode.ts` |
-| Hosted transcript | Ephemeral JSONL + Neon recovery | `UserPiDurable` SQLite | Complete, still hardening | `apps/web/src/lib/pi/durable/` |
-| Session mirror ownership | Ownerless rows allowed | Owner-only under RLS | Complete; legacy rows quarantined | ADR 0003, `pi_orphan_quarantine` |
-| Provider credentials | Org/env keys on deploy | User BYOK or Neon AI Gateway | Complete for chat and Daytona | `apps/web/src/lib/pi/runtime/user-provider-secrets.ts` |
-| Sandbox workspace | Full repo checkout | Volume mounted at `agent-workspace/` | Complete; legacy paths recreated | `apps/web/src/lib/daytona/sandbox-prepare.ts` |
-| Provider registry | Fixed native providers | Native plus named OCC plus custom | Complete | `packages/pi-protocol/src/provider-catalog.ts` |
-| Chat runtime | Worker plus Neon Function | Worker only | Complete 2026-10-26 | `9757bf98`, `apps/web/wrangler.jsonc` |
-| Static analysis | ESLint plus Prettier | Oxlint plus Oxfmt through `vite-plus` | Complete 2026-11-01 | `vite.config.ts`, `fe5d5d1d` |
-| Durable harness naming | `spike-*` diagnostics | `hosted-*` production modules | Complete 2026-10-26 | `apps/web/src/lib/pi/durable/hosted-harness.ts` |
-| Self-improvement loop | Manual plans and evals | Governed observe/judge/apply loop | Not complete | `known-issues.md`, open questions |
-| Pi package lifecycle | Install a resource | Full package pin/update/trust model | Not complete | `apps/web/src/lib/pi/resource-install-refresh.ts` limitations |
+The timeline below shows the order these transitions landed. The sections after it cover each in turn.
 
-## Hosting: Vercel to Cloudflare
+```mermaid
+graph LR
+    V["Vercel host<br/>until 2026-10-13"] --> CF["Cloudflare Workers"]
+    FN["Neon Function chat"] --> DO["UserPiDurable<br/>2026-10-14"]
+    JSONL["JSONL transcripts"] --> BOTH["JSONL + Durable Object"]
+    SPEC["colocated .spec.ts"] --> TESTS["__tests__/<br/>2026-10-15"]
+    ESL["ESLint + Prettier"] --> VP["Vite+ Oxfmt/Oxlint<br/>2026-11-01"]
+    SEED["repo self-seed"] --> TPL["versioned template<br/>2026-11-10"]
+    MOUNT["/home/daytona/fleet-pi"] --> NEW["/home/daytona/agent-workspace"]
+    API["Data API grants"] --> REV["revoked every migrate"]
+    CF --> DO
+    DO --> BOTH
+```
 
-Vercel was the first hosted target. The architecture kept a browser app, a chat Function, and Neon for auth and storage. Cloudflare Workers replaced Vercel because the runtime, Durable Objects, and rate limits fit the per-user model better.
+## Vercel to Cloudflare
 
-What changed:
+**Before.** The app ran on Vercel with `vercel-production` and `vercel-preview` trust zones.
 
-- `apps/web/src/server.ts` became the Worker entry and exports `UserPiDurable`.
-- `apps/web/wrangler.jsonc` defines the Worker name, bindings, compatibility date, and rate limits.
-- `apps/web/src/lib/runtime/request-scope.ts` uses `AsyncLocalStorage` so request-scoped I/O objects and database pools are not shared across requests.
-- `apps/web/src/lib/deployment/trust-zone.ts` replaced Vercel preview assumptions with explicit trust zones.
-- Vercel-specific analytics and build paths were removed or replaced.
+**What replaced it.** Commit `0acd9688` (2026-10-09) and `383ac193` (2026-10-10) moved the app; `e5631da4` (2026-10-13) retired Vercel as a deploy host; `385aa2c5` (2026-10-13) removed `@vercel/nft` and dead trust-zone exports; `11b8398f` (2026-10-13) isolated preview Workers from production Neon.
 
-## Chat runtime: Neon Function to Worker only
+**Remnants.**
 
-The hosted app briefly needed two runtimes. The Worker served the UI and most APIs, and a Neon Function served the chat stream behind `VITE_FLEET_PI_CHAT_RUNTIME_URL`. `functions/chat.ts` was a five-line entry that delegated to `handleChatRuntimeRequest` in `apps/web/src/lib/pi/chat-runtime/router.ts`, and the request ran under a dedicated auth surface in `apps/web/src/lib/auth/chat-auth-surface.ts`.
+- `docs/adr/0002-vercel-neon-deployment-trust-zones.md` keeps its Vercel filename and a rewritten header: "Superseded 2026-10-13. Originally accepted 2026-07-10 for Vercel. Cloudflare Workers is the only host." The body still treats zones as the load-bearing idea.
+- `apps/web/src/lib/deployment/trust-zone.ts` resolves `local`, `cloudflare-production`, and `cloudflare-preview`; no Vercel string survives there. The only remaining `vercel-production` mention in the repository is a stale row in `docs/wiki/overview/glossary.md`.
+- `.gitignore`, `apps/web/.gitignore`, and `scripts/guard-no-eslint-prettier.mjs` still list `.vercel`.
+- `.env.example` retains three Vercel↔Neon comments. One describes an `NEON_AUTH_URL` fallback still live in `apps/web/src/lib/auth/`, so only the prose is historical.
+- `vercel-ai-gateway` appears in `packages/pi-protocol/src/provider-catalog.ts`, `apps/web/src/lib/daytona/secret-hosts.ts`, `apps/web/src/lib/pi/durable/durable-model-resolve.ts`, and `packages/hax-design/src/components/fleet-pi/pi/config-panel/shared/provider-metadata.ts`. That is a model provider, not a host, and it stays.
 
-That migration is complete. Commit `9757bf98` on 2026-10-26 deleted the Function entry, the router, the `"neon-function"` auth surface, and `apps/web/src/lib/pi/chat-runtime-url.ts`. The Durable Object path had already made the Function redundant. `pnpm-workspace.yaml` now lists only `apps/web`, `packages/hax-design`, and `packages/pi-protocol`, so there is one deployable unit and one hosted chat path.
+## Neon Function to `UserPiDurable`
 
-The same change renamed the diagnostic modules. `apps/web/src/lib/pi/durable/spike-harness.ts` became `apps/web/src/lib/pi/durable/hosted-harness.ts`, and `apps/web/src/lib/pi/durable/spike-env.ts` became `apps/web/src/lib/pi/durable/hosted-sandbox-env.ts`. The `POST /api/chat/durable-spike` route and the `FLEET_PI_DURABLE_SPIKE` flag are gone; the hosted harness is not gated and is not optional.
+**Before.** A serverless "Neon Function" chat backend ran alongside the Vercel deployment. `FLEET_PI_CHAT_RUNTIME_URL` selected it; that name now appears only in `docs/releases/RELEASE_NOTES_v0.5.5.md`.
 
-What remains:
+**What replaced it.** `UserPiDurable`, a per-user Durable Object class. `ab103069` (2026-10-13) opened the pi-durable harness on the object; `d029dc92` (2026-10-14) cut hosted Agent chat over; `9757bf98` (2026-10-26) retired the Function runtime.
 
-- Some docs and comments still mention Vercel or the Function. Treat them as historical unless the code path is live.
-- `CHANGELOG.md` still records the `FLEET_PI_DURABLE_SPIKE` era.
-- `NEON_AUTH_URL` is accepted as a fallback for `NEON_AUTH_BASE_URL` because the old Vercel integration injected it.
+**Remnants.**
 
-ADR 0002 is marked superseded for the host but still defines the trust-zone behavior. A new host decision would need a new ADR.
+- `apps/web/src/lib/deployment/trust-zone.ts` still exports `shouldFailClosedOnFunctionMirrorWrite()`. The name is from the Function era; the behavior is current. On `FLEET_PI_DEPLOYMENT=cloudflare` a failed mirror sync fails the turn, because the JSONL file lives under `/tmp/.fleet/sessions/<userId>` and the mirror is the only durable copy.
+- `apps/web/src/lib/pi/session-paths.ts` keeps `HOSTED_EPHEMERAL_SESSION_BASE` for it.
+- `CHANGELOG.md` still says "legacy JSONL sessions" can "still use the Neon Function", which the October consolidation removed.
 
-## Identity: Better Auth to Neon Managed Auth
+## JSONL-only to JSONL plus Durable Object
 
-Hosted identity is Neon Managed Auth. The app proxies auth through `handleNeonManagedAuthRequest`, verifies bearer JWTs against Neon's JWKS, and pins issuer and audience. Local development still uses Better Auth with SQLite at `.fleet/auth.sqlite`.
+**Before.** Every conversation was a Pi JSONL file on disk; the Neon mirror copied it.
 
-Two details bite during migration:
+**What replaced it.** New hosted conversations get `durable:` ids and live in Durable Object SQLite through `@earendil-works/pi-durable` 1.2.0. `46718a1a` (2026-10-15) made the object the hosted transcript and dropped the session-blob client. `object-storage.ts`, `session-blob-store.ts`, and `@aws-sdk/client-s3` are gone.
 
-- `BETTER_AUTH_SECRET` is still required because BYOK provider keys are encrypted with AES-GCM derived from it. Removing it breaks stored credentials even though login no longer uses Better Auth.
-- User ids can differ between the two systems. `pnpm remap-auth-user-ids -- --file=remap.csv` maps legacy ids to current ones. `pnpm quarantine-orphan-sessions` isolates rows that cannot be mapped. Both are owner-only tools; dry-run first.
+**Remnants.**
 
-RLS was disabled on Better Auth's own tables after the Neon migration because those tables are managed by the auth library. That exception does not apply to `pi_*` tables, which keep `FORCE ROW LEVEL SECURITY`.
+- Two id formats coexist by design. `apps/web/src/lib/pi/durable/durable-session.ts` owns `DURABLE_SESSION_PREFIX`, `isDurableSessionId`, and `isLegacyChatSession`; every session route branches on them.
+- Recovery exists only for the legacy path. `apps/web/src/lib/db/pi-session-recovery.ts` rebuilds a JSONL file from mirror rows after an isolate restart. There is no equivalent for `durable:` ids, because the object is durable.
+- `CHANGELOG.md` records the removal under "Session blob client".
 
-## Transcript: JSONL to Durable Object
+## Colocated `.spec.ts` to `__tests__/`
 
-Local and legacy sessions use Pi JSONL. Hosted Agent sessions use `durable:` ids and the per-user `UserPiDurable` object.
+**Before.** Unit tests sat next to their subject as `*.spec.ts`; commit `0b713ddf` shows the pattern at `apps/web/src/lib/pi/plan-state.spec.ts`.
 
-What changed:
+**What replaced it.** `__tests__/` directories, in `48d0fa6e` (2026-10-15, "move colocated unit tests into __tests__/ and split chat e2e flows"). There are zero `*.spec.ts` files under `apps/`, `packages/`, or `.pi/` today.
 
-- A hosted turn opens the per-user harness, not a JSONL file.
-- The object's SQLite storage is the transcript source of truth.
-- Neon receives a projection that must never fail a turn.
-- Conversation deletion writes a tombstone in `fleet-pi:deleted-conversations`.
-- Account deletion calls `DELETE /data`, which aborts any in-flight turn and runs `ctx.storage.deleteAll()`.
+**Remnants.**
 
-What remains:
+- `apps/web/vitest.config.ts` still includes `src/**/*.{test,spec}.ts` in `include` and coverage patterns, so a new `.spec.ts` would run despite the convention.
+- Three documentation pages still describe the retired convention: `docs/wiki/how-to-contribute/development-workflow.md`, `docs/wiki/how-to-contribute/patterns-and-conventions.md`, and `docs/wiki/how-to-contribute/testing.md`.
+- `agent-workspace/memory/project/architecture.md` and `known-issues.md` cite `apps/web/src/lib/pi/workspace-memory-index.spec.ts`, which no longer exists. The live files are `apps/web/src/lib/pi/workspace-memory-core.ts` and `apps/web/src/lib/pi/__tests__/workspace-memory-index.test.ts`.
 
-- Legacy JSONL recovery still exists for the fallback path (`recoverOwnedSessionFile`).
-- Hosted per-conversation deletion is not physical because Pi Durable 1.2 lacks that API.
-- The hosted harness (`apps/web/src/lib/pi/durable/hosted-harness.ts`) is the production path, not diagnostic code. It has no flag gate.
+## ESLint and Prettier to Vite+ Oxfmt and Oxlint
 
-When debugging, first determine which runtime owns the session. A `durable:` id never maps to a local file. A session file path never maps to a Durable Object conversation.
+**Before.** Per-workspace ESLint configs plus Prettier, with `prettier-plugin-tailwindcss` for class order and an `import/order` rule.
 
-## Mirror: ownerless rows to owner-only
+**What replaced it.** `vite-plus` hosting Oxfmt and Oxlint, configured only in the root `vite.config.ts`. Commits `02ae316f` and `a69660e0` (2026-11-01) installed it and re-sorted imports; `f660227f` refreshed checks independently.
 
-The early Neon mirror accepted sessions without a `user_id`. That made recovery easy and isolation weak. ADR 0003 made ownership mandatory:
+**Remnants.**
 
-- `assertMirrorOwnerForPersistence(userId)` guards Cloudflare writes.
-- `enforceChatSessionOwnership` covers session-scoped routes.
-- `enforceRunOwnership` covers run detail.
-- Provenance path queries filter to the caller's session ids.
-- Legacy ownerless rows are quarantined, then purged only after explicit approval.
+- `scripts/guard-no-eslint-prettier.mjs` fails CI if a retired config file reappears. Its header explains that dependency enforcement lives in `.syncpackrc` and that this script only watches files.
+- `.syncpackrc` lists `eslint`, `prettier`, `prettier-plugin-tailwindcss`, `@tanstack/eslint-config`, and `typescript-eslint` as `isBanned`.
+- The root `vite.config.ts` carries three advisory React rules (the retired config enabled zero React rules), documented in `agent-workspace/memory/project/known-issues.md` with a 60-finding burn-down.
+- `pnpm lint` became `vp check --no-fmt` because the old spelling `turbo lint && vp lint .pi/extensions` never saw `scripts/`, `vite.config.ts`, or root `.mjs` files while CI ran `vp check`.
+- Import ordering moved from an ESLint rule to Oxfmt's `sortImports`; Tailwind class ordering moved from the Prettier plugin to `sortTailwindcss`.
 
-Do not auto-claim an ownerless row. The repair tools exist because attribution requires evidence, not a guess.
+## Unversioned seeding to `templates/agent-workspace/`
 
-## Providers: env keys to BYOK
+**Before.** Daytona prepare sparse-cloned this repository's own `agent-workspace/` into every user volume, so new users inherited Fleet Pi team memory, reports, scratch scripts, and an enabled `explorator-agent.ts` extension. Seeding was also skipped forever once the `fleetPiSeedRev` sandbox label matched, so template changes never reached existing users.
 
-The early deployment read `GEMINI_API_KEY`, `OPENAI_API_KEY`, and similar variables from the process. That worked for a single-tenant demo and failed for multi-tenant hosting.
+**What replaced it.** `c529d1de` (2026-11-10, "seed user volumes from a versioned neutral template (#213)"). `templates/agent-workspace/` is neutral, `template.json` declares `version: 1`, and `SEED_TEMPLATE_VERSION` in `apps/web/src/lib/workspace/workspace-contract.ts` must match it. `apps/web/src/lib/workspace/__tests__/seed-template.test.ts` enforces the match and that the template stays free of team content. Applied state lives in `.fleet/` on the volume: `template-version`, `template/` (pristine copy), `template-updates/<version>/`.
 
-Now:
+**Remnants.**
 
-- Hosted chat uses the signed-in user's provider key or the platform Neon AI Gateway.
-- Org LLM keys are scrubbed from the Worker process before a session starts.
-- Daytona uses the user's key; org keys are local-only.
-- Custom providers register as `custom+<slug>` and reuse `pi_user_providers`.
-- Named OCC instances use `openai-chat-completions+<slug>`.
-- Gateway `max_tokens` is capped at 25,000; BYOK allows 32,000.
+- `templates/legacy-seed-blobs.txt` holds 250 frozen blob/path pairs from the old seed. `ensureAgentWorkspaceSeedCommand` in `apps/web/src/lib/daytona/sandbox-prepare.ts` quarantines a file into `.fleet-pi-quarantine/legacy-seed/` only when both path and content hash match, so user-edited files and identical content at unrelated paths stay put.
+- `SEED_REVISION_RELATIVE_PATH` (`.fleet/seed-revision`) and the seed-revision labeling are still written by prepare, now supplementary to the template version rather than the skip condition.
+- The legacy blob list records nine `policies/` paths. `policies/` was a top-level workspace section before policy files moved to `system/`; `docs/adaptive-workspace.md` states that it is not a current section, and `apps/web/src/lib/workspace/__tests__/workspace-semantic-parsers.test.ts` still classifies such paths as unknown.
 
-The old env path still works locally. That is a feature for development and a trap for hosted code: never copy an env fallback into a Worker path without checking `isCloudflareDeployment()`.
+## Legacy Daytona mount
 
-## Sandbox: full repo to workspace volume
+**Before.** The durable volume mounted at `/home/daytona/fleet-pi` or `/home/daytona/fleet-pi/agent-workspace`, with a full repo checkout at `/home/daytona/fleet-pi`.
 
-The first Daytona integration mounted a full repository checkout. The current model mounts one durable volume at `/home/daytona/agent-workspace` and seeds it sparsely only when `manifest.json` is missing.
+**What replaced it.** The volume mounts at `/home/daytona/agent-workspace` (`SANDBOX_WORKSPACE_ROOT`). `apps/web/src/lib/daytona/user-sandbox.ts` detects a sandbox whose mounts do not match and recreates the sandbox while keeping the volume. `apps/web/src/lib/daytona/sandbox-prepare.ts` deletes an ephemeral leftover `/home/daytona/fleet-pi` tree only when `mountpoint -q` says it is not a mount.
 
-Migration behavior:
+**Remnants.**
 
-- A sandbox with a legacy mount at `/home/daytona/fleet-pi` or `/home/daytona/fleet-pi/agent-workspace` is recreated with the same volume.
-- Ephemeral leftover trees at the legacy path are deleted during prepare, but a path that is or contains a volume mount is never deleted.
-- Sandboxes stuck in `error` are recreated on warm-up.
-- Deleting a sandbox does not delete the volume.
+- `LEGACY_SANDBOX_ROOT` and `removeLegacySandboxRootsCommand` in `sandbox-prepare.ts` exist solely for this cleanup.
+- `apps/web/src/lib/pi/mutation-tier.ts` exports `USER_VOLUME_ROOT = "/home/daytona/agent-workspace"` and `isInsideUserVolume`, used by headless project-trust decisions. Anything still written against the old path would fail that check and be treated as untrusted.
+- `apps/web/src/lib/daytona/__tests__/sandbox-prepare.test.ts` and `user-sandbox.test.ts` assert both the removal and the "never delete a mount" rule.
 
-The volume is the user's data. Treat volume deletion as a separate, explicit operation.
+## Data API revocation history
 
-## Workspace contract
+**Before.** Neon Data API roles (`authenticated`, `anonymous`) held grants on `pi_*` tables and could execute an ownership helper. Orphan live migrations named `20260720_pi_data_api_auth_*` re-granted privileges outside this repository's control.
 
-The contract is version 1, with ten top-level sections and a generated `manifest.json`. `indexes/` is a projection and never canonical. Bootstrap creates missing stubs and never overwrites existing files.
+**What replaced it.** A closed-beta posture: Data API off (`dataApi: false` in `neon.ts`), runtime on `fleet_pi_app` with transaction-scoped `app.current_user_id`, and four modules that strip the grants.
 
-If you change the contract:
+| Module | Role today |
+| --- | --- |
+| `apps/web/src/lib/db/chat-postgres-data-api-revoke.ts` | Ledger-gated, runs once. Historical. |
+| `apps/web/src/lib/db/chat-postgres-data-api-revoke-again.ts` | Ledger-gated, runs once. Reverts the orphan live migrations. |
+| `apps/web/src/lib/db/chat-postgres-data-api-revoke-reconcile.ts` | Not gated. Runs last on every `chat:migrate`; this is the live guarantee. |
+| `apps/web/src/lib/db/chat-postgres-data-api-auth.ts` | Deliberately never wired. `chat-migrations.ts` says so in a comment, and the release gate fails if the import returns. |
 
-- Update `apps/web/src/lib/workspace/workspace-contract.ts` and the manifest schema together.
-- Decide whether the change is additive or requires a version bump.
-- Update the projection parser and indexer.
-- Add a migration or a bootstrap repair path.
-- Update `docs/adr/0001` only if the canonical-state decision changes.
+`chat-postgres-ownership-execute-revoke.ts` handles the RPC half: Postgres grants `EXECUTE` to `PUBLIC` by default, so table revokes alone would leave `fleet_pi_check_session_owner` callable.
 
-## Static analysis: ESLint and Prettier to Oxc
+## How to read a remnant
 
-The repository ran ESLint (three flat configs) and Prettier with `prettier-plugin-tailwindcss`. The Oxc migration replaced both with Oxlint and Oxfmt, driven by `vite-plus` (`vp`). It is complete: `fe5d5d1d` on 2026-11-01 deleted `eslint.config.js`, `apps/web/eslint.config.js`, `packages/hax-design/eslint.config.ts`, `.prettierrc`, and `.prettierignore`.
+Ask three questions in order.
 
-The rationale recorded in the commits is consolidation. One static-analysis host sits at the repository root in `vite.config.ts`, so format and lint policy no longer spread across per-package configs. Oxfmt owns import order and Tailwind class order, which previously came from an ESLint `import/order` rule plus `prettier-plugin-tailwindcss`. Naming moved out of lint entirely: `@typescript-eslint/naming-convention` did not port, so naming is review policy in `AGENTS.md`.
-
-What changed for contributors:
-
-- `pnpm lint` is `vp check --no-fmt`. It runs Oxlint without formatting.
-- `pnpm format` is `vp fmt` and `pnpm format:check` is `vp fmt --check`. These are separate gates; passing one does not imply the other.
-- `.husky/pre-commit` runs `pnpm exec lint-staged`, which runs `vp fmt` and `vp lint --fix` on staged files under `apps`, `packages`, and `.pi/extensions`.
-- `pnpm guard:no-eslint-prettier` (`scripts/guard-no-eslint-prettier.mjs`) fails if an ESLint or Prettier config reappears, and `.syncpackrc` marks the packages `isBanned`.
-- TypeScript moved to ^7.0.2 and `tsx` was replaced by `vpx` for TypeScript scripts.
-
-What did not change: `tsc --noEmit` through `pnpm typecheck` stays the authoritative type gate. Oxlint runs `typeAware: true` with `typeCheck: false`, so it consumes types for a few rules but does not replace the compiler.
-
-The ported ceilings are looser than the old ones. `complexity` is 85, `max-lines` is 1200, and `max-lines-per-function` is 460. `correctness` is `"error"`, `suspicious` is `"warn"`, and `--deny-warnings` is not used, so warnings stay advisory.
-
-## Still open
-
-These migrations are incomplete by design, not by accident:
-
-- The self-improvement loop collects plans, evals, and provenance but does not yet turn repeated failures into scored backlog candidates automatically.
-- Pi resource installation covers workspace skills, prompts, single-file extensions, and local directory packages, but not full npm/git package lifecycle, pinning, or trust metadata.
-- Reasoning controls expose model and thinking level, but not fine-grained thinking budgets or reasoning profiles.
-- Daytona cold-start latency and volume behavior on auto-stop are still being measured.
-- RLS and connection pooling under high concurrency need load testing.
-
-## Checklist when resuming migration work
-
-1. Identify the runtime: local JSONL or hosted Durable Object.
-2. Check the trust zone and whether the path is hosted-only.
-3. Check ownership: user id, RLS setting, and route guard.
-4. Check the data source: canonical workspace file, projection, or transcript.
-5. Check the fallback: does failure degrade or fail the turn?
-6. Run the narrow tests, then `pnpm verify-deployment-readiness` if deployment shape changed.
+1. Does an accepted ADR or executable contract depend on it? Then it is current and only its name is historical (`shouldFailClosedOnFunctionMirrorWrite`).
+2. Is it guarded so it cannot affect new data? Then it is a cleanup candidate (`data-api-revoke`, `data-api-revoke-again`, `.vercel` ignore entries).
+3. Is it prose contradicting the code? Then it is stale and should be corrected at the source, per ADR-0005. The `*.spec.ts` claims in `docs/wiki/how-to-contribute/` and the `vercel-production` row in `docs/wiki/overview/glossary.md` are in this class.
 
 ## Related pages
 
-- [Background index](background)
-- [Design decisions](background--design-decisions)
-- [Pitfalls](background--pitfalls)
-- [Lore](lore)
-- [Deployment](deployment)
-- [Systems: durable agent runtime](systems--durable-agent-runtime)
+- [Design decisions](background--design-decisions) for the decisions these migrations implemented.
+- [Pitfalls](background--pitfalls) for the failure modes that motivated several of them.
+- [Lore](lore) for the dated narrative and commit-level detail.
+- [Deployment](deployment) and [Security](security) for the current operational shape.
+- [Cleanup opportunities](cleanup-opportunities) for the removals this page identifies.

@@ -2,173 +2,158 @@
 
 Active contributors: Zachary Bensalem
 
-The Pi integration layer in `apps/web/src/lib/pi/` connects Fleet Pi to the underlying `@earendil-works/pi-coding-agent` engine. It manages the lifecycle of agent sessions, creates dependency-injected session services, dynamically configures LLM models, enforces plan mode restrictions, and handles transcript persistence using JSONL files, Postgres projections, and the hosted `UserPiDurable` Durable Object path.
+The server side of Fleet Pi is a thin orchestration layer over `@earendil-works/pi-coding-agent`. It builds `AgentSessionServices` per request, keeps an `AgentSessionRuntime` warm per session for a short TTL, resolves which JSONL session file to use, and decides which model the session runs. Pi owns the agent loop, tools, provider abstraction, and JSONL format; Fleet Pi owns project root, settings, extensions, per-user credentials, and runtime lifetime.
 
-## Purpose
+## Directory layout
 
-This subsystem adapts the Pi coding agent for multi-tenant web execution. It provides robust runtime caching, isolates project settings between users, sanitizes environment variables, guards against session creation cascading failures via a circuit breaker, and binds workspace-specific extensions for search, execution, and memory.
-
-## Directory and Layout
-
-The integration modules are arranged under `apps/web/src/lib/pi/`:
-
-```text
+```
 apps/web/src/lib/pi/
-├── handle-chat-turn.ts       # Orchestrates chat turn streaming and event loops
-├── server-runtime.ts         # Runtime cache, lifecycle tracking, and factory calls
-├── server-sessions.ts        # SessionManager wrapper, hydration, JSONL validation
-├── server-shared.ts          # Session directories, diagnostics, and event encoding
-├── server-chat-stream.ts     # Translates Pi engine events to ChatStreamEvents
-├── circuit-breaker.ts        # Opossum circuit breaker for session instantiation
-├── plan-mode.ts              # Plan mode logic, tool allowlists, and prompt injection
-├── plan-state.ts             # Plan data model, decision tracking, and completion checks
-├── workspace-resource-catalog.ts # Catalogs skills, prompts, and extensions
-├── runtime/                  # Subsystem services and settings bridge
-│   ├── session-factory.ts    # Service factory, bootstrap locks, extension wiring
-│   ├── model-catalog.ts      # Model selection, resolution, and thinking levels
-│   ├── default-chat-model.ts # Server default model selection and fallbacks
-│   ├── active-sessions.ts    # In-memory tracking of active session runtimes
-│   ├── isolated-project-settings.ts # In-memory SettingsManager for deployed isolates
-│   └── custom-provider-registry.ts  # Native and OCC provider bridges
-└── durable/                  # Hosted Durable Object runtime (Cloudflare only)
-    ├── hosted-harness.ts     # Pi Durable harness: models, tools, conversation ops
-    ├── hosted-sandbox-env.ts # Hosted sandbox port contract and execution env
-    ├── hosted-sandbox.ts     # Daytona-backed hosted sandbox implementation
-    ├── hosted-agent-turn.ts  # Worker-to-Durable Object turn proxy
-    ├── hosted-tool-registry.ts # Tool registry and plan/workspace path policy
-    └── user-pi-durable.ts    # The UserPiDurable Durable Object class
+├── server-runtime.ts        Runtime cache, TTL, plan mode, abort, question
+├── server-sessions.ts       Session file selection, hydration, listing
+├── server-shared.ts         Services re-export, encodeEvent, session dir
+├── circuit-breaker.ts       opossum wrapper around session creation
+├── plan-mode.ts             Per-mode tool allowlists, plan state
+├── runtime/
+│   ├── session-factory.ts   createSessionServices, applyRuntimeAuth
+│   ├── model-catalog.ts     loadChatModels, applyModelSelection, defaults
+│   ├── settings-bridge.ts   loadChatSettings, updateChatSettings
+│   ├── hot-reload.ts        Reload live runtimes after a settings save
+│   ├── command-catalog.ts   Slash command catalog
+│   ├── resource-catalog.ts  Skills, prompts, extensions, themes
+│   ├── active-sessions.ts   ActiveSessionRecord map
+│   ├── default-chat-model.ts  resolveDefaultChatModel
+│   └── fleet-default-project-settings.ts  Fleet base defaults
+└── durable/                 Hosted runtime (see durable-hosting.md)
 ```
 
-## Session Services and Factory
+## Key abstractions
 
-Before an agent session can execute, `createSessionServices` (`apps/web/src/lib/pi/runtime/session-factory.ts`) instantiates the core dependency container:
+| Abstraction | File | What it does |
+| --- | --- | --- |
+| `createPiRuntime` | `apps/web/src/lib/pi/server-runtime.ts` | Returns `{ runtime, workspace, diagnostics, sessionReset }`; reuses a live record when possible |
+| `retainPiRuntime` | `apps/web/src/lib/pi/server-runtime.ts` | Clears the disposal timer and returns a release function that reschedules it |
+| `ActiveSessionRecord` | `apps/web/src/lib/pi/runtime/active-sessions.ts` | `{ runtime, sessionId, sessionFile, userId, lastUsedAt, disposeTimer }` |
+| `createSessionServices` | `apps/web/src/lib/pi/runtime/session-factory.ts` | Builds Pi services with settings, extensions, and workspace health |
+| `applyRuntimeAuth` | `apps/web/src/lib/pi/runtime/session-factory.ts` | Pushes BYOK keys into `modelRuntime`, clears removed providers |
+| `createSessionManager` | `apps/web/src/lib/pi/server-sessions.ts` | Opens, creates, or resets the JSONL session |
+| `resolveModelSelection` / `applyModelSelection` | `apps/web/src/lib/pi/runtime/model-catalog.ts` | Maps a selection to a Pi `Model`; applies it to a live session |
+| `resolveServerDefaultChatModel` | `apps/web/src/lib/pi/runtime/model-catalog.ts` | Picks a model when the client sent none |
+| `updateChatSettings` | `apps/web/src/lib/pi/runtime/settings-bridge.ts` | Patches overrides and hot-reloads runtimes |
+| `createSessionCircuitBreaker` | `apps/web/src/lib/pi/circuit-breaker.ts` | Opens after repeated session-creation failures |
 
-1. **Environment Scrubbing**: When running on deployed surfaces (`isDeployedChatRuntimeSurface()`), `captureAndScrubNeonAiGatewayEnv` caches platform Gateway credentials in memory and deletes org-level model API keys (`PROVIDER_ENV_SCRUB_VAR_NAMES`, e.g. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) from `process.env`. This prevents agent bash tools or extensions from inspecting server keys.
-2. **Workspace Bootstrapping**: `bootstrapAgentWorkspace` checks and seeds the `agent-workspace/` directory structure without overwriting existing user documents. An in-memory bootstrap cache with exponential backoff ensures this check runs once per project root rather than on every turn.
-3. **Settings Isolation**: Deployed environments cannot write to `.pi/settings.json`. Instead, `usesDatabaseBackedProjectSettings()` swaps in `createIsolatedProjectSettings()`, which loads user configuration from Neon Postgres (`pi_user_settings`) into an in-memory manager.
-4. **Extension Injection**: Injects built-in Fleet Pi inline extensions (`buildFleetPiInlineExtensions`) covering workspace indexing, workspace writing, resource installation, and web fetching, along with `createPlanModeExtension()`. It explicitly removes the stock Daytona extension (`excludeStockDaytonaPiExtension`), replacing it with Fleet Pi's custom adapter.
-
-## Runtime Lifecycle and Caching
-
-Active runtimes are managed by `apps/web/src/lib/pi/server-runtime.ts`.
+## How it works
 
 ```mermaid
 graph TD
-    Request[Chat Turn Request] --> CheckCache{Runtime in Cache?}
-    CheckCache -->|Hit & Reusable| Reuse[tryReuseRuntime]
-    CheckCache -->|Miss or Expired| ResolveServices[createSessionServices]
-    
-    ResolveServices --> SessionMgr[createSessionManager: JSONL]
-    SessionMgr --> Breaker[Session Circuit Breaker: opossum]
-    Breaker --> Factory[createAgentSessionRuntime Factory]
-    Factory --> Extensions[Attach Extensions & Plan Mode]
-    Extensions --> Track[trackRuntime: Cache in Active Records]
-    
-    Reuse --> RunTurn[handleChatTurn Execution]
-    Track --> RunTurn
-    
-    RunTurn --> Retain[retainPiRuntime: Clear Timer]
-    RunTurn --> Stream[Stream NDJSON Events]
-    Stream --> Release[Release: scheduleRuntimeDisposal]
-    Release --> TTLTimer[TTL Timer: 600s]
-    TTLTimer --> Evict[disposeRuntimeRecord: runtime.dispose]
+    Req["POST /api/chat, local path"] --> Create["createPiRuntime"]
+    Create --> Reuse{"live record for this session and user?"}
+    Reuse -->|yes| Apply["applyModelSelection + applyPlanMode"]
+    Reuse -->|no| Daytona["resolveDaytonaWorkspaceForUser"]
+    Daytona --> Services["createSessionServices"]
+    Services --> Dir["getSessionDir, then createSessionManager"]
+    Dir --> Auth["applyRuntimeAuth inside the runtime factory"]
+    Auth --> Model["resolveModelSelection or resolveServerDefaultChatModel"]
+    Model --> Breaker["circuit breaker around createAgentSessionFromServices"]
+    Breaker --> Track["trackRuntime + applyPlanMode"]
+    Apply --> Retain["retainPiRuntime clears the disposal timer"]
+    Track --> Retain
+    Retain --> Prompt["session.prompt + waitForIdle"]
+    Prompt --> Release["release schedules disposal"]
 ```
 
-### Runtime Cache Policies
+### Runtime creation
 
-- **Bounded Capacity**: The runtime cache is limited to `MAX_CONCURRENT_RUNTIMES = 50` instances to prevent memory exhaustion on long-running worker processes.
-- **Time-to-Live (TTL)**: Default TTL is `DEFAULT_RUNTIME_TTL_MS = 600_000` (10 minutes), configurable via `FLEET_PI_RUNTIME_TTL_MS`.
-- **Retention Guard**: `retainPiRuntime` clears any pending disposal timer while a turn is actively processing. Once the turn generator completes, it schedules deferred disposal via `scheduleRuntimeDisposal`.
-- **Disposal**: When a runtime expires, is evicted, or is aborted, `disposeRuntimeRecord` cleans up active session records, plan mode sessions, releases Daytona sandbox leases, and calls `runtime.dispose()`.
+`createPiRuntime(context, metadata, modelSelection)` first looks for a reusable record when the request carries no `sessionFile`. If found, it takes the reuse path. Otherwise it resolves Daytona state (installing a cached sandbox filesystem, or warming one in the background without blocking), builds services, and resolves the session directory. The session file check runs again before reuse: a `sessionFile` failing `isUsableSessionFile` discards the candidate and creates a fresh session, so a stale id yields `sessionReset: true` rather than an error.
 
-### Circuit Breaker Protection
+Inside the `CreateAgentSessionRuntimeFactory` passed to `createAgentSessionRuntime`, the code resolves the model, calls `applyRuntimeAuth`, and fires the circuit breaker around `createAgentSessionFromServices` with `tools: CHAT_TOOL_ALLOWLIST`. That list is the union of all mode tool sets; `applyPlanMode` narrows it per turn, and `applyWorkspaceToolRestriction` removes file and shell tools when the deployment has no workspace.
 
-Session creation is guarded by an `opossum` circuit breaker (`apps/web/src/lib/pi/circuit-breaker.ts`). 
+### TTL reuse and disposal
 
-Configuration:
-- `errorThresholdPercentage`: 50%
-- `resetTimeout`: 30,000 ms (30 seconds)
-- `volumeThreshold`: 5 requests
-- `timeout`: 30,000 ms
-- `name`: `"session-creation-api"`
+`retainPiRuntime` runs right after creation. It clears any pending disposal timer, bumps `lastUsedAt`, and returns a release closure. Release schedules disposal for `RUNTIME_TTL_MS`: 600000 ms by default, overridable with `FLEET_PI_RUNTIME_TTL_MS` when the value is a plain integer string.
 
-*Note*: The circuit breaker instance is created lazily inside `getSessionCircuitBreaker()` on first use. Opossum starts internal statistics timers upon instantiation, which Cloudflare Workers explicitly disallow during global module initialization.
+The timer callback aborts when the record or the runtime instance was replaced, or when the session is streaming. If less than the TTL has elapsed it reschedules instead. Disposal clears plan-mode state, deletes the record, untracks Daytona ownership, releases the user's sandbox when no other runtime for that user remains, and calls `runtime.dispose()`. `MAX_CONCURRENT_RUNTIMES` caps the map at 50; at the limit, tracking a new runtime disposes the oldest record without a disposal timer.
 
-## `SessionManager` and JSONL Layout
+```mermaid
+stateDiagram-v2
+    [*] --> Active: createPiRuntime + trackRuntime
+    Active --> Retained: retainPiRuntime clears timer
+    Retained --> Active: another turn
+    Active --> Scheduled: release schedules TTL
+    Scheduled --> Active: new turn clears timer
+    Scheduled --> Rescheduled: streaming or TTL not elapsed
+    Rescheduled --> Scheduled
+    Scheduled --> Disposed: replaced, or idle past TTL
+    Disposed --> [*]
+```
 
-Transcript management for local sessions relies on Pi's `SessionManager` (`apps/web/src/lib/pi/server-sessions.ts`):
+### Session file selection
 
-- **Transcript Location**: Sessions write newline-delimited JSON entries to `.fleet/sessions/` (or `/tmp/.fleet/sessions/<userId>/` on deployed isolates).
-- **Safe Path Enforcement**: When a client requests a session by `sessionFile`, `isUsableSessionFile` resolves canonical real paths with `safeRealpath` and verifies that the file resides strictly within the session directory.
-- **Fail-Open Reset**: If a session file is corrupted, points outside the allowed directory, or is missing on disk, Fleet Pi never crashes or returns an error. Instead, it resets cleanly by calling `SessionManager.create` to start a fresh session, emitting `sessionReset: true` on the `start` stream frame.
-- **Database Mirror Recovery**: If an isolate cold-starts and loses an ephemeral `/tmp/` session file, `recoverOwnedSessionFile` fetches the serialized transcript from the Neon Postgres mirror table `pi_sessions` and restores the file locally before hydration.
-- **Session Labels**: Listing sessions passes every `firstMessage` through `normalizeSessionLabel` from `packages/pi-protocol/src/session-label.ts`, which trims whitespace and collapses an exact doubled half-string (`"abcabc"` becomes `"abc"`). The same helper is exported as `@workspace/pi-protocol/session-label` and reused by the UI helpers in `packages/hax-design/src/lib/pi/chat-helpers.ts`.
+`createSessionManager` in `apps/web/src/lib/pi/server-sessions.ts` takes the request metadata, repo root, and session directory. `resolveSessionFile` uses `sessionFile` when `isUsableSessionFile` passes, otherwise lists sessions and matches on id; both require the realpath inside the session directory. On a miss, `resolveSessionFileWithRecovery` rebuilds the JSONL from `pi_session_entries` via `recoverOwnedSessionFile` when there is a user id and the mirror is enabled, which is how a hosted isolate restart keeps a session readable. No file creates a fresh session with `sessionReset` set when the caller asked for a specific one, and a file that exists but will not open does the same.
 
-## Hosted Durable Runtime Modules
+`getSessionDir` picks the directory: `/tmp/.fleet/sessions/<userId>` on a deployed runtime, otherwise `settingsManager.getSessionDir()` or `<projectRoot>/.fleet/sessions`.
 
-When the request runs on Cloudflare against a `durable:` session, `postChatHandler` forwards to `streamHostedAgentTurn` (`apps/web/src/lib/pi/durable/hosted-agent-turn.ts`) instead of the local runtime above. The supporting modules live in `apps/web/src/lib/pi/durable/`:
+### Model selection
 
-| Module | Purpose |
-| --- | --- |
-| `apps/web/src/lib/pi/durable/hosted-harness.ts` | Opens the Pi Durable harness with the hosted model set, tool registry, and conversation operations (run, fork, list, read). |
-| `apps/web/src/lib/pi/durable/hosted-sandbox-env.ts` | Declares the `HostedSandboxPort` contract and builds the execution environment handed to the harness. |
-| `apps/web/src/lib/pi/durable/hosted-sandbox.ts` | Daytona-backed implementation of the hosted sandbox port (path resolution, upload, download, command execution). |
-| `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Worker-side proxy that resolves the model and sandbox, then posts to the user's Durable Object. |
+Pi never falls back to its own hard-coded provider defaults. When the client sends a model, `resolveModelSelection` accepts a `"provider/id"` string or the structured `{provider, id, thinkingLevel}` object, including Bedrock cross-region prefixes (`us.`, `eu.`, `au.`, `global.`) and inference-profile suffixes. `reconcileOpenAiChatCompletionsModel` remaps an `openai` selection onto the OpenAI-compatible slot when that provider holds the model.
 
-## Model Selection and Configuration
+When the client sends nothing, for example a first message racing the model picker, `resolveServerDefaultChatModel` calls `resolveDefaultChatModel`. Its order is: the configured default if its provider has auth, then the first authenticated model the app registered and the user enabled, then the first authenticated enabled model, then the first authenticated model. With no authenticated model it throws `NoChatModelAvailableError` rather than guessing. Sessions with a restorable recorded model skip injection entirely (`sessionHasRestorableModel`), so Pi's restore path stays authoritative.
 
-Fleet Pi decouples model selection from hard-coded defaults:
+On the reuse path, `applyModelSelection` only calls `session.setModel` when the key differs, then reconciles the OpenAI-compatible model and applies the thinking level.
 
-1. **Resolution Priority**:
-   - Explicit user selection sent in request (`ChatModelSelection`).
-   - Restorable model previously persisted in the session's JSONL header (`sessionHasRestorableModel`).
-   - Server-wide default configured in user settings (`resolveServerDefaultChatModel`).
-2. **Provider Bridging**:
-   - Supports native providers (Anthropic, OpenAI, Google, Groq, Mistral, xAI).
-   - Custom provider prefixing (`custom+<slug>`) and OpenAI Chat Completions instances (`openai-chat-completions+<slug>`).
-   - Platform Neon AI Gateway for zero-configuration defaults when BYOK keys are absent.
-3. **Thinking Levels**: Configures reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) for compatible models (e.g. Claude 3.7 Sonnet, OpenAI o1/o3).
+### Settings sources
 
-## Plan Mode Extension
-
-When a chat turn runs in `"plan"` mode (`apps/web/src/lib/pi/plan-mode.ts`):
-
-- **Read-Only Constraints**: Mutating tools (`write_file`, `replace_string_in_file`, subagent delegation) are stripped from the active session.
-- **Command Policy**: Shell execution is restricted to a strictly vetted read-only allowlist (`apps/web/src/lib/pi/command-policy.ts`), blocking write operations or arbitrary shell modifications.
-- **Plan Extraction**: Assistant responses are parsed for markdown task lists (`- [ ]`, `- [x]`). State changes emit structured `plan` events.
-- **Decision Interception**: When a plan is formulated, the agent invokes the plan decision mechanism, presenting interactive choices (Execute, Refine, Stay) that pause the turn until answered via `/api/chat/question`.
-
-## Key Abstractions
-
-| Abstraction | Path | Purpose |
+| Layer | Source | Notes |
 | --- | --- | --- |
-| `createSessionServices` | `apps/web/src/lib/pi/runtime/session-factory.ts` | Builds Pi service container with settings, extensions, and scrubbed environment. |
-| `createPiRuntime` | `apps/web/src/lib/pi/server-runtime.ts` | Resolves models, initializes SessionManager, applies circuit breaker, and yields live runtime. |
-| `retainPiRuntime` | `apps/web/src/lib/pi/server-runtime.ts` | Manages reference counting and TTL timers for cached runtimes. |
-| `SessionManager` | `@earendil-works/pi-coding-agent` | Core Pi class responsible for writing and reading JSONL conversation transcripts. |
-| `applyPlanMode` | `apps/web/src/lib/pi/plan-mode.ts` | Reconfigures tools and hooks when switching between Agent, Plan, and Harness modes. |
+| Fleet base defaults | `apps/web/src/lib/pi/runtime/fleet-default-project-settings.ts` | `packages`, workspace resource paths, `defaultThinkingLevel: "high"`, `enableSkillCommands: true`. Ships no provider or model |
+| User overrides, hosted | Neon `pi_user_settings` via `apps/web/src/lib/db/user-settings.ts` | Sanitized for portable paths |
+| User overrides, local | `.pi/settings.json` via `apps/web/src/lib/pi/runtime/project-settings-file.ts` | The compatibility bridge file |
 
-## Key Source Files
+`usesDatabaseBackedProjectSettings()` in `apps/web/src/lib/pi/runtime/deployed-chat-runtime.ts` is the switch. Deployed surfaces read Neon and build an isolated `SettingsManager` (`createIsolatedProjectSettings`), so a Worker request never touches the shared checkout. Local runs use `SettingsManager.create` over the real file and apply overrides with `applyProjectSettingsToServices`.
 
-| File | Purpose |
+On Workers, `settingsManagerForLoader` wraps the manager in a Proxy that strips `npm:`, `git:`, and `github:` packages from the loader's view, because the resource loader would otherwise spawn `npm` and fail the whole request.
+
+`updateChatSettings` parses a `ChatPiSettingsUpdate`, merges it into persisted overrides, drops absolute machine paths, persists, then hot-reloads. On a deployed surface that is only the calling user's runtimes; locally, and only outside Cloudflare, it is every runtime. `hotReloadActiveRuntimesForUser` reapplies settings, reloads resources when a resource key changed, reasserts the configured default model when one exists, and calls `applyRuntimeAuth`.
+
+### Catalogs and diagnostics
+
+`loadChatModels` builds the picker list from `modelRuntime.getAvailable()`; `scope: "enabled"` keeps only models the app registered and the user enabled, `scope: "all"` returns the full registry for Settings. `loadChatResources` merges the Pi loader with the workspace overlay in `apps/web/src/lib/pi/workspace-resource-catalog.ts`. `loadChatCommands` starts from `WEB_BUILTIN_SLASH_COMMANDS` and adds skill and prompt commands when `enableSkillCommands` is on.
+
+`collectDiagnostics` in `apps/web/src/lib/pi/runtime/diagnostics.ts` merges workspace bootstrap warnings, service diagnostics, settings errors, resource loader errors, mirror failures, and tool drift (a registered tool missing from `CHAT_TOOL_ALLOWLIST`, or an allowlisted tool nothing registers). Those strings reach the browser in the `start` event.
+
+`apps/web/src/lib/pi/circuit-breaker.ts` configures opossum with `errorThresholdPercentage: 50`, `resetTimeout: 30000`, `volumeThreshold: 5`, `timeout: 30000`, and name `session-creation-api`. The breaker is created lazily because opossum starts a stats interval in its constructor and Workers forbid timers at module load.
+
+## Integration points
+
+- **Chat API:** `postChatHandler` calls `handleChatTurn`, which calls `createPiRuntime` and `retainPiRuntime`. See [Chat API](apps--web--chat-api).
+- **Hosted path:** `durable:` sessions never touch this code. See [Durable hosting](apps--web--durable-hosting).
+- **Daytona:** `resolveDaytonaWorkspaceForUser` sets `context.workspaceFS` and `context.workspaceRoot`. See [Sandboxing](systems--sandboxing).
+- **Settings UI:** `GET` and `PATCH /api/chat/settings` wrap `settings-bridge.ts`. See [Settings and providers](features--settings-and-providers).
+
+## Entry points for modification
+
+| Change | File |
 | --- | --- |
-| `apps/web/src/lib/pi/server-runtime.ts` | Central lifecycle orchestrator and in-memory runtime cache. |
-| `apps/web/src/lib/pi/runtime/session-factory.ts` | Configures dependencies, extension factories, and settings managers. |
-| `apps/web/src/lib/pi/server-sessions.ts` | Session file resolution, path verification, and hydration. |
-| `apps/web/src/lib/pi/circuit-breaker.ts` | Opossum breaker configuration guarding session creation. |
-| `apps/web/src/lib/pi/plan-mode.ts` | Plan mode tool allowlists, read-only policies, and interactive decisions. |
+| TTL or concurrency limits | `apps/web/src/lib/pi/server-runtime.ts` |
+| Services and extensions per session | `apps/web/src/lib/pi/runtime/session-factory.ts` |
+| Session file lookup and recovery | `apps/web/src/lib/pi/server-sessions.ts` |
+| Model resolution rules | `apps/web/src/lib/pi/runtime/model-catalog.ts`, `apps/web/src/lib/pi/runtime/default-chat-model.ts` |
+| Settings merge and persistence | `apps/web/src/lib/pi/runtime/durable-project-settings.ts`, `apps/web/src/lib/pi/runtime/settings-bridge.ts` |
+| Mode tool sets | `apps/web/src/lib/pi/plan-mode.ts` |
+| Breaker thresholds | `apps/web/src/lib/pi/circuit-breaker.ts` |
 
-## Entry Points for Modification
+## Key source files
 
-- **Adding a Built-in Pi Extension**: Register the extension factory inside `buildFleetPiInlineExtensions` in `apps/web/src/lib/pi/runtime/fleet-pi-core-extensions.ts`.
-- **Adjusting Cache TTL or Sizing**: Modify `DEFAULT_RUNTIME_TTL_MS` or `MAX_CONCURRENT_RUNTIMES` in `apps/web/src/lib/pi/server-runtime.ts`.
-- **Updating Allowed Shell Commands in Plan Mode**: Edit the allowlist rules in `apps/web/src/lib/pi/command-policy.ts`.
+| File | Role |
+| --- | --- |
+| `apps/web/src/lib/pi/server-runtime.ts` | Runtime creation, reuse, disposal, abort, question answers |
+| `apps/web/src/lib/pi/server-sessions.ts` | Session file resolution, hydration, listing, recovery |
+| `apps/web/src/lib/pi/server-shared.ts` | `getSessionDir`, `encodeEvent`, diagnostics re-exports |
+| `apps/web/src/lib/pi/runtime/session-factory.ts` | `createSessionServices`, `applyRuntimeAuth` |
+| `apps/web/src/lib/pi/runtime/model-catalog.ts` | Model catalog, selection, defaults |
+| `apps/web/src/lib/pi/runtime/settings-bridge.ts` | Settings read and write |
+| `apps/web/src/lib/pi/runtime/hot-reload.ts` | Live runtime reload after settings or auth changes |
+| `apps/web/src/lib/pi/runtime/command-catalog.ts` | Slash command catalog |
+| `apps/web/src/lib/pi/runtime/resource-catalog.ts` | Loaded Pi resources plus workspace overlay |
+| `apps/web/src/lib/pi/circuit-breaker.ts` | opossum configuration and fallback error |
 
-## Related Links
-
-- [Web app](apps--web)
-- [Chat API](apps--web--chat-api)
-- [Durable hosting](apps--web--durable-hosting)
-- [Chat runtime system](systems--chat-runtime)
-- [Modes and plan mode](features--modes-and-plan-mode)
-- [Session persistence system](systems--session-persistence)
+Related: [Web app](apps--web) · [Chat API](apps--web--chat-api) · [Frontend](apps--web--frontend) · [Chat runtime](systems--chat-runtime) · [Provider and model catalog](systems--provider-model-catalog) · [Session persistence](systems--session-persistence)

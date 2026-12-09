@@ -1,97 +1,85 @@
 # Glossary
 
-Fleet Pi uses a specific vocabulary for runtime, persistence, and workspace concepts. These definitions match `CONTEXT.md` and the executable contracts in the code.
+Fleet Pi reuses common words for different things. This glossary qualifies them. Executable types and accepted ADRs are the authority for current behavior; this page explains vocabulary.
 
-## Core runtime terms
+## Core state terms
 
-| Term | Meaning |
+| Term | Definition |
 | --- | --- |
-| **Pi** | The `@earendil-works/pi-coding-agent` runtime that owns the agent loop, tools, sessions, and model resolution. |
-| **Pi session** | A persisted conversation identified by a session file and session id. Avoid bare "session" for auth or live runtime objects. |
-| **Canonical transcript** | The authoritative conversation record: a Pi JSONL file locally, or the `UserPiDurable` SQLite transcript on Cloudflare. |
-| **Live runtime** | The in-memory `AgentSessionRuntime` serving a Pi session. It is transient and recreated from the transcript when needed. |
-| **Chat run** | One streamed execution of a user turn inside a Pi session. A session can contain many runs. |
-| **Chat turn** | The server-side unit that handles one prompt through completion, including tool calls and the final message. |
-| **Durable session** | A hosted session whose id starts with `durable:`. Its transcript lives in the user's Durable Object. |
-| **Local JSONL session** | A Pi session file served by `handleChatTurn`. Used in local development and for non-durable ids. |
-| **UserPiDurable** | The per-user Durable Object that stores hosted conversations and executes hosted turns. |
-| **Session mirror** | The Neon `pi_*` projection of session, run, event, tool, and file-mutation data. Not canonical on Cloudflare. |
-| **Projection** | Derived query data that can be regenerated. Includes the Neon mirror and `agent-workspace/indexes/`. |
-| **Provenance** | The recorded trail of runs, tool executions, and file mutations, including canonical paths and content digests. |
+| **canonical adaptive state** | Durable, reviewable state under `agent-workspace/`: memory, plans, skills, evals, artifacts, workspace-installed Pi resources. Indexes, databases, and live runtime objects are not part of it. |
+| **canonical transcript** | The persisted conversation: a Pi JSONL session file for local and legacy sessions, or the `UserPiDurable` Durable Object for hosted `durable:` sessions. The Neon mirror is derived and never becomes a second canonical transcript. |
+| **Pi session** | A persisted conversation identified by a session file and session id. One session contains many runs. |
+| **live runtime** | The in-memory `AgentSessionRuntime` serving a session. Kept for a short TTL (`FLEET_PI_RUNTIME_TTL_MS`, 10 minutes by default) and rebuilt from the transcript when missing. |
+| **chat run** | One streamed execution of a user turn inside a session. A run is not a session. |
+| **agent workspace** | The durable `agent-workspace/` directory. Do not call the project root, the sandbox root, or the browser panel a "workspace" without a qualifier. |
+| **workspace projection / index** | Regenerable derived data over workspace files (SQLite projection, search index). Not canonical. |
+| **workspace section kind** | `canonical` (durable source of truth), `temporary` (disposable, e.g. `scratch/`), or `projection` (regenerable, e.g. `indexes/`). |
 
-## Modes
+## Chat and modes
 
-| Term | Meaning |
+| Term | Definition |
 | --- | --- |
-| **Agent mode** | Full coding tool set: read, write, edit, bash, web access, subagents, workspace tools, experiments. |
-| **Plan mode** | Read-only exploration and planning. Produces a numbered plan and an Execute / Refine / Stay decision. |
-| **Harness mode** | Workspace-improvement mode. Can use `workspace_write` and `resource_install`; excludes general `edit` and `write`. |
-| **Plan artifact** | A durable plan file under `agent-workspace/plans/`. |
-| **Chat plan state** | Session-level plan state (`enabled`, `executing`, todos, pending decision), not the artifact. |
-| **Plan action** | The user's decision: `execute` or `refine`. |
-| **Questionnaire** | The Pi tool that pauses a turn to ask the user a structured question. |
+| **NDJSON** | Newline-delimited JSON: the `/api/chat` stream format. Each line is one `ChatStreamEvent`. |
+| **ChatStreamEvent** | The union of stream frames: `start`, `delta`, `tool`, `plan`, `state`, `queue`, `thinking`, `compaction`, `retry`, `done`, `error`. |
+| **Agent mode** | Chat mode with normal coding tools (`read`, `write`, `edit`, `bash`) plus approved external tools and extensions. |
+| **Plan mode** | Read-only mode for inspection and planning. Mutating tools, subagents, and `fetch_content` are blocked; bash goes through `command-policy.ts`. |
+| **Harness mode** | Evaluation-oriented mode. Allows governed workspace writes and resource management while blocking general edit/write mutation. |
+| **plan artifact** | A durable plan file under `agent-workspace/plans/`. Distinct from Plan mode, plan state, and plan actions. |
+| **plan action** | Session-level execution choice emitted after a plan: `execute` or `refine`. |
+| **questionnaire** | Plan-mode `questionnaire` tool flow that asks the user structured questions through the InputBar. |
 
-## Workspace terms
+## Pi resources
 
-| Term | Meaning |
+| Term | Definition |
 | --- | --- |
-| **Agent workspace** | The durable `agent-workspace/` directory. Not the project root and not the browser panel. |
-| **Canonical adaptive state** | Reviewable workspace files: memory, plans, skills, evals, artifacts, system policy, and installed Pi resources. |
-| **Workspace section** | One top-level contract directory: `instructions`, `system`, `memory`, `plans`, `skills`, `evals`, `artifacts`, `scratch`, `pi`, `indexes`. |
-| **Canonical section** | A durable source of truth (`instructions`, `system`, `memory`, `plans`, `skills`, `evals`, `artifacts`, `pi`). |
-| **Temporary section** | Disposable working space (`scratch`). |
-| **Projection section** | Regenerable data (`indexes`). |
-| **Workspace manifest** | `agent-workspace/manifest.json`, describing the contract version, sections, policies, and workspace root. |
-| **Pi resource** | A skill, prompt, extension, theme, or package understood by Pi. |
-| **Workspace-installed Pi resource** | A resource under `agent-workspace/pi/`, installed through chat and reviewable in Git. |
-| **Staged / active / reload-required** | Resource lifecycle states. Staged resources are installed but not enabled; active resources load on reload. |
-| **Resource install** | The `resource_install` tool that writes a resource into `agent-workspace/pi/`. |
-| **Workspace FS** | The filesystem adapter used by workspace APIs and tools. It is local or Daytona-backed. |
-| **Sandbox surface** | Which caller is asking for a sandbox: `chat` (agent tools) or `workspace` (tree and file APIs). |
+| **Pi resource** | A skill, prompt, extension, theme, or package that Pi loads. |
+| **workspace-installed Pi resource** | A resource under `agent-workspace/pi/{skills,prompts,extensions,packages}/`. |
+| **staged / active / reload-required** | Lifecycle for executable workspace resources. Extension and package installs stay staged until the user activates them or a reload applies skills/prompts. |
+| **resource_install** | The tool the agent calls to install a Pi resource into the workspace. |
+| **`.pi/settings.json`** | Pi compatibility bridge holding overrides. Not the canonical settings store on hosted deploys. |
 
-## Providers and models
+## Hosted runtime
 
-| Term | Meaning |
+| Term | Definition |
 | --- | --- |
-| **Provider id** | Pi's canonical provider identifier, listed in `packages/pi-protocol/src/provider-catalog.ts`. |
-| **BYOK** | Bring your own key. Hosted provider credentials are stored encrypted in `pi_user_providers`. |
-| **OCC** | OpenAI Chat Completions. The reserved slot is `openai-chat-completions`; named instances use `openai-chat-completions+<slug>`. |
-| **Custom provider** | A user-added native Pi provider with id `custom+<slug>` and one of the supported API families. |
-| **Neon AI Gateway** | The platform OpenAI-compatible endpoint used by authenticated hosted users without their own OCC key. |
-| **Model selection** | A string (`provider/model`) or object (`{ provider, id, thinkingLevel }`) identifying a model. |
-| **Thinking level** | Pi reasoning effort: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
-| **Enabled-model pattern** | A glob or exact pattern matched by `packages/pi-protocol/src/model-patterns.ts`. An empty list denies all models. |
-| **Model catalog** | The Settings-only full list of discovered models, versus the composer's smaller list of added models. |
+| **UserPiDurable** | The per-user Durable Object class (`apps/web/src/lib/pi/durable/user-pi-durable.ts`) that owns hosted transcripts, the pi-durable Harness, and (without Daytona) the text-only workspace store. |
+| **durable session id** | A session id prefixed `durable:`. Its transcript lives in the Durable Object, not a JSONL file. |
+| **pi-durable Harness** | The `@earendil-works/pi-durable` runtime the DO opens per conversation, providing the agent loop, tools, and storage. |
+| **DO workspace store** | A small text-only agent workspace in the DO's SQLite (`do-workspace-store.ts`), used when the user has no Daytona key. Handed over to the volume on the first sandbox turn. |
+| **seed template** | `templates/agent-workspace/`, the neutral workspace copied into new user volumes. Never overwritten once the user edits it; newer copies land under `.fleet/template-updates/<version>/`. |
+| **tombstone** | A deletion record for one hosted session. Pi Durable has no per-conversation delete, so the session is hidden rather than erased. Account deletion erases the whole DO. |
 
-## Auth and deployment terms
+## Identity and providers
 
-| Term | Meaning |
+| Term | Definition |
 | --- | --- |
-| **Neon Managed Auth** | Hosted identity provider. Cookies stay first-party through the `/api/auth` proxy; Bearer JWTs are JWKS-verified. |
-| **Local Better Auth** | SQLite-backed auth used when no Neon Auth URL is configured and a local database is enabled. |
-| **Anonymous local** | The no-auth mode allowed only outside hosted deployments and with no Neon Auth URL. |
-| **Trust zone** | Deployment identity: `local`, `cloudflare-production`, or `cloudflare-preview`. |
-| **Hosted deployment** | `FLEET_PI_DEPLOYMENT=cloudflare`, which enables fail-closed auth, mirror ownership, org-key scrubbing, and BYOK-only sandboxes. |
-| **RLS** | Postgres row-level security. `pi_*` tables use `FORCE ROW LEVEL SECURITY` and `app.current_user_id`. |
-| **Ownership probe** | A restricted SECURITY DEFINER function used to check session or run ownership without leaking rows. |
-| **Hosted harness** | The in-Durable-Object Pi harness (`apps/web/src/lib/pi/durable/hosted-harness.ts`). Formerly named `spike-harness`; the "spike" naming is gone. |
+| **Neon Managed Auth** | Deployed identity provider: first-party cookies plus JWKS-verified Bearer JWTs through a same-origin `/api/auth` proxy. |
+| **Better Auth** | Local fallback auth backed by SQLite (`.fleet/auth.sqlite`). |
+| **auth session** | An authentication session. Not a Pi session and not a live runtime. |
+| **trust zone** | `local`, `cloudflare-preview`, or `cloudflare-production`. Drives readiness, auth policy, and mirror fail-closed behavior. |
+| **BYOK** | Bring your own key. User provider credentials stored in `pi_user_providers`, encrypted with AES-GCM derived from `BETTER_AUTH_SECRET`. |
+| **Neon AI Gateway** | Branch-scoped OpenAI-compatible inference configured by `neon.ts`. Backs the `openai-chat-completions` slot for signed-in hosted users without their own key. |
+| **OCC** | Shorthand for `openai-chat-completions`, Pi's OpenAI-compatible provider family. |
+| **custom provider** | A native Pi provider registered as `custom+<slug>` from Settings; reuses `pi_user_providers`. |
+| **provider catalog** | `packages/pi-protocol/src/provider-catalog.ts`: provider ids, env var names, auth type, custom-provider API families. |
 
-## UI and protocol terms
+## Persistence and provenance
 
-| Term | Meaning |
+| Term | Definition |
 | --- | --- |
-| **hax-design** | `@workspace/hax-design`, the only UI source. Contains the shell, agent chat, OpenUI renderer, and primitives. |
-| **agent-elements** | The reusable chat component layer inside hax-design. |
-| **fleet-pi** | The product shell layer inside hax-design: layout, panels, Settings, chat composition. |
-| **pi-protocol** | `@workspace/pi-protocol`, the browser-safe wire layer. No React. |
-| **OpenUI** | The inline generative UI system. The model emits component syntax, and `openui-renderer.tsx` renders it inside a message. |
-| **NDJSON** | Newline-delimited JSON. The chat transport, one `ChatStreamEvent` per line. |
-| **ChatStreamEvent** | The discriminated union of stream frames in `packages/pi-protocol/src/chat-protocol.ts`. |
-| **ChatToolPart** | The normalized tool card payload in `packages/pi-protocol/src/chat-types.ts`. |
+| **session mirror** | Optional Neon Postgres copy of sessions, runs, events, and tool executions. Derived; fail-open; owner-scoped. |
+| **recovery source** | The authenticated mirror used to reconstruct an ephemeral JSONL copy after a Worker isolate restart. |
+| **provenance** | Records of which run or tool execution mutated which canonical filesystem path. Separate from transcript ownership. |
+| **mutation tier** | The workspace policy tier that decides whether a write is free, needs a rationale, or is protected. |
+| **RLS** | Row-level security. `pi_*` tables use `FORCE ROW LEVEL SECURITY`; the runtime role is `fleet_pi_app`. |
 
-## Related pages
+## External systems
 
-- [Agent workspace contract](primitives--agent-workspace-contract)
-- [Session and run](primitives--session-and-run)
-- [Transcript and events](primitives--transcript-and-events)
-- [Provider and model](primitives--provider-and-model)
+| Term | Definition |
+| --- | --- |
+| **Daytona** | Sandbox provider. One sandbox per authenticated user, volume `fleet-pi-ws-{userId}`, snapshot `fleet-pi-v{version}`. |
+| **Autocontext** | The `npm:pi-autocontext` Pi package offering workspace context tools (`autoctx` CLI). |
+| **OpenUI** | Structured generative UI rendered inline in assistant messages, backed by `@openuidev/*` and `packages/hax-design/src/components/openui/`. |
+| **FLEET_PI_REPO_ROOT** | Env var overriding the project root Fleet Pi operates in. |
+
+Related: [Architecture](overview--architecture) · [Agent workspace contract](primitives--agent-workspace-contract) · [Session and run](primitives--session-and-run)

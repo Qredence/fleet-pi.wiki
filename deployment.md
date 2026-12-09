@@ -1,227 +1,136 @@
 # Deployment
 
-Cloudflare Workers is the only production host, and `apps/web` is the only deployable unit: `pnpm-workspace.yaml` lists `apps/web`, `packages/hax-design`, and `packages/pi-protocol`. The `fleet-pi-web` Worker serves the UI, Settings, catalog APIs, workspace APIs, and the outer chat route. A new hosted chat turn executes in the signed-in user's `UserPiDurable` Durable Object, whose SQLite storage is the transcript. Neon provides Managed Auth, `pi_user_settings`, encrypted BYOK rows, and an optional session projection. Daytona provides per-user sandboxes.
+Active contributors: Zachary Bensalem
 
-Vercel was an earlier target and is no longer supported; `docs/adr/0002-vercel-neon-deployment-trust-zones.md` records the change. A separate Neon Function chat runtime also existed until 2026-10-26 (`9757bf98`); it is gone, and no `functions/` directory remains.
+Production is a single Cloudflare Worker named `fleet-pi-web`, backed by Neon Postgres, Neon Managed Auth, and optional per-user Daytona sandboxes. GitHub Actions runs validation and preview deploys; CircleCI owns the production deploy.
 
-## Runtime topology
+## Purpose
+
+Explain what gets deployed, which secrets it needs, how readiness is checked, and which pipeline may touch production. The operator procedure lives in `docs/runbooks/deployment-release-gate.md`.
+
+## Deployment topology
 
 ```mermaid
-graph TD
-    Client --> Worker[fleet-pi-web Worker]
-    Worker --> UI[TanStack Start UI]
-    Worker --> Chat[/api/chat/]
-    Worker --> Workspace[/api/workspace/*/]
-    Worker --> Catalog[Settings and catalogs]
-    Chat --> DO[UserPiDurable per user]
-    DO --> DOStore[(DO SQLite transcript)]
-    DO --> Daytona[Daytona sandbox]
-    Worker --> Auth[Neon Managed Auth]
-    Worker --> Mirror[(Neon pi_* projection)]
-    DO --> Mirror
-    Worker --> Gateway[Neon AI Gateway]
+graph TB
+    Dev["Developer push"] --> GHA["GitHub Actions ci.yml"]
+    Dev --> Circle["CircleCI config.yml"]
+    GHA --> Prev["cloudflare.yml preview Worker"]
+    GHA --> NeonPrev["neon_workflow.yml preview branch"]
+    Circle --> Ready["deploy-readiness"]
+    Ready --> Prod["deploy-production"]
+    Prod --> Worker["fleet-pi-web Worker"]
+    Worker --> DO["UserPiDurable DO"]
+    Worker --> PG[("Neon Postgres")]
+    Worker --> Auth["Neon Managed Auth"]
+    Worker --> GW["Neon AI Gateway"]
+    DO --> Daytona["Daytona sandbox"]
+    Roll["rollback.yml"] --> Worker
 ```
 
-The Worker also exports `UserPiDurable` and binds it as `USER_PI_DURABLE`. `apps/web/wrangler.jsonc` declares the binding, SQLite storage, compatibility flags (`nodejs_compat`), and two rate limits:
+## Worker configuration
 
-- `FLEET_PI_SIGN_IN`: 10 per 60 seconds.
-- `FLEET_PI_CHAT_START`: 30 per 60 seconds.
+`apps/web/wrangler.jsonc` declares the Worker name `fleet-pi-web`, entry `./src/server.ts`, `compatibility_date` `2026-10-09`, the `nodejs_compat` flag, `observability.enabled: true`, and the `USER_PI_DURABLE` binding to class `UserPiDurable` with `storage: "sqlite"`. Two named rate limits are declared there: `FLEET_PI_SIGN_IN` (namespace `1001`, 10 per 60 s) and `FLEET_PI_CHAT_START` (namespace `1002`, 30 per 60 s). `vars` sets `FLEET_PI_DEPLOYMENT=cloudflare` and `NODE_ENV=production`, and `previews.vars` adds `FLEET_PI_DEPLOYMENT_TRUST_ZONE=preview` on the same DO binding.
 
-The Worker sets `FLEET_PI_DEPLOYMENT=cloudflare` and `NODE_ENV=production`.
+`FLEET_PI_DEPLOYMENT=cloudflare` is the switch that makes `isHostedDeployment()` and `isCloudflareDeployment()` true in `apps/web/src/lib/deployment/environment.ts`. Auth required, Durable Object transcripts, Postgres-backed settings, the Durable workspace store, and the Neon AI Gateway all key off it. `FLEET_PI_TARGET=cloudflare` enables the Cloudflare plugin in `vite.config.ts`; the `build:cloudflare`, `preview:cloudflare`, and `deploy:cloudflare` scripts live in `apps/web/package.json`.
 
-## Neon provisioning
+`apps/web/src/server.ts` is the entry. Before TanStack Start sees a request it calls `enforceNamedEdgeRateLimit({ request, env })` from `apps/web/src/lib/deployment/edge-rate-limit.ts`, which answers 429 when a binding refuses, then `runInRequestScope()` from `apps/web/src/lib/runtime/request-scope.ts`, which opens an `AsyncLocalStorage` map and stores `env` through `bindWorkerEnv(env)`.
 
-`neon.ts` declares the managed services:
+That scope exists because Workers forbid sharing I/O objects across requests: a module-scope Neon `Pool` created for one request hangs or throws on the next. `requestScoped(key, create)` hands out one instance per request, `readBoundWorkerEnv()` reaches `USER_PI_DURABLE` without importing `cloudflare:workers` types, and `runInRequestScope()` is a no-op off Workers. `readDurableNamespace()` in `apps/web/src/lib/pi/durable/durable-namespace.ts` returns `undefined` when the binding is absent, which is why a hosted path can answer 503 `Hosted agent runtime is unavailable.`
 
-- `auth: true` for Neon Managed Auth.
-- `preview.aiGateway: true` for the branch-scoped AI Gateway.
-- `preview.buckets` with one private proof bucket, `fleet-pi-spike`.
-- `dataApi: false`. The Data API stays off.
+## Neon infrastructure as code
 
-There is no `preview.functions.chat` entry: the chat Function was retired on 2026-10-26 (`9757bf98`), so `neon deploy` provisions Managed Auth and AI Gateway only.
+`neon.ts` at the repo root uses `defineConfig` from `@neon/config/v1`: `auth: true`, `dataApi: false`, `preview.aiGateway: true`, `preview.buckets` limited to `{ "fleet-pi-spike": {} }`, and `main` protected while other branches get `parent: "main"` and `ttl: "7d"`.
 
-AI Gateway requires a paid Neon plan and `aws-us-east-2`.
+The linked project is `fleet-pi-pg18`. `.github/workflows/neon_workflow.yml` creates `preview/pr-<number>` for same-repo PRs, parents it on `main`, sets `expires_at` 14 days ahead, and deletes it when the PR closes. The 7-day `ttl` and the 14-day `expires_at` are separate declarations; know which applies before relying on an expiry.
 
-From the repository root:
+AI Gateway needs a paid Neon plan and `aws-us-east-2`. The `fleet-pi-spike` bucket is a proof script only, not storage for transcripts or the workspace. `pnpm neon:deploy` provisions Managed Auth and the gateway, `pnpm auth:migrate` and `pnpm chat:migrate` apply schema, and `pnpm neon:env-pull` writes the `NEON_*` values to `.env.local`.
 
-```zsh
-neon link
-neon checkout main
-pnpm neon:deploy
-pnpm auth:migrate
-pnpm chat:migrate
-pnpm neon:env-pull
-```
+## Environment and secrets
 
-`pnpm neon:deploy` provisions Managed Auth and AI Gateway only. Run both migrations separately. `pnpm chat:migrate` needs `FLEET_PI_CHAT_MIGRATION_DATABASE_URL`; owner URLs are for migrations only.
+Required runtime values, checked by `apps/web/src/lib/deployment/readiness.ts`:
 
-The private proof bucket `fleet-pi-spike` is declared under `preview.buckets`. It is not for transcripts or the Daytona workspace. `AGENTS.md` limits Neon Object Storage to that bucket; anything more needs an ADR. The `.neon` branch pin is gitignored.
-
-## Environment variables
-
-### Auth and database
-
-| Variable | Required | Notes |
-| --- | --- | --- |
-| `NEON_AUTH_BASE_URL` or `NEON_AUTH_URL` | Yes | Managed Auth base |
-| `NEON_AUTH_COOKIE_SECRET` | Yes | At least 32 characters |
-| `VITE_NEON_AUTH_URL` | Yes | Client proxy target; build-time |
-| `NEON_AUTH_JWKS_URL` | Yes | Bearer JWT verification |
-| `NEON_AUTH_ISSUER` | Yes | Fail-closed issuer check |
-| `FLEET_PI_CHAT_DATABASE_URL` | Yes | Runtime role, normally `fleet_pi_app` |
-| `BETTER_AUTH_SECRET` | Yes | BYOK AES-GCM encryption |
-| `BETTER_AUTH_URL` | Hosted | Worker origin |
-| `BETTER_AUTH_TRUSTED_ORIGINS` | Hosted | Explicit origins |
-| `FLEET_PI_AUTH_DATABASE_URL` | Legacy Better Auth | Only when used |
-
-`FLEET_PI_CHAT_DATABASE_URL` must use the non-owner `fleet_pi_app` role. The `pi_*` tables enforce `FORCE ROW LEVEL SECURITY`. Do not put an owner URL in the runtime.
-
-### Models and gateway
-
-| Variable | Required | Notes |
-| --- | --- | --- |
-| `NEON_AI_GATEWAY_TOKEN` | When Gateway enabled | Platform default models |
-| `NEON_AI_GATEWAY_BASE_URL` | When Gateway enabled | Branch Gateway host |
-| `OPENAI_CHAT_COMPLETIONS_*` | Local/byok | Env path is ignored for hosted org keys |
-| `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, etc. | Local/BYOK | Scrubbed from the hosted process |
-
-Hosted signed-in users use their own encrypted BYOK rows, or the platform Neon AI Gateway for the `openai-chat-completions` default slot. Org LLM keys never back hosted chat.
-
-### Daytona
-
-| Variable | Required | Notes |
-| --- | --- | --- |
-| `DAYTONA_API_KEY` | Local only | On Workers, user sandboxes require BYOK |
-| `DAYTONA_TARGET`, `DAYTONA_API_URL` | Optional | Endpoint selection |
-| `DAYTONA_WEBHOOK_SECRET` | For webhook | Unset means webhook returns 503 |
-
-### Runtime and environment
-
-| Variable | Notes |
+| Secret | Purpose |
 | --- | --- |
-| `FLEET_PI_RUNTIME_TTL_MS` | Live runtime TTL, default 600000 |
-| `FLEET_PI_REPO_ROOT` | Project root override |
-| `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH=1` | Force auth in local mode |
-| `FLEET_PI_DEPLOYMENT_TRUST_ZONE` | `preview` for preview Workers |
-| `FLEET_PI_PREVIEW_DATABASE_MARKER` | Must distinguish preview from production |
+| `FLEET_PI_CHAT_DATABASE_URL` | Pooled `fleet_pi_app` URL for the `pi_*` mirror, settings, and ownership |
+| `NEON_AUTH_BASE_URL` or `NEON_AUTH_URL` | Managed Auth base URL |
+| `NEON_AUTH_JWKS_URL`, `NEON_AUTH_ISSUER` | JWKS endpoint (HTTPS only) and pinned issuer |
+| `NEON_AUTH_COOKIE_SECRET` | Cookie gate, at least 32 characters |
+| `BETTER_AUTH_SECRET` | BYOK AES-GCM key material and cookie-secret fallback |
+| `BETTER_AUTH_URL`, `BETTER_AUTH_TRUSTED_ORIGINS` | Worker origin and origin allowlist |
+| `NEON_AI_GATEWAY_TOKEN`, `NEON_AI_GATEWAY_BASE_URL` | Gateway credential and `*.neon.tech` host |
+| `VITE_NEON_AUTH_URL` | Build-time client switch for Managed Auth |
 
-`VITE_FLEET_PI_CHAT_RUNTIME_URL`, `FLEET_PI_CHAT_RUNTIME_CORS_ORIGINS`, and `FLEET_PI_DURABLE_SPIKE` were removed in the 2026-10-26 retirement (`9757bf98`). Do not reintroduce them; nothing reads them.
+`VITE_NEON_AUTH_URL` is compiled in by Vite, not read at runtime. It is the only switch that turns Managed Auth on in the browser; a build without it ships an app that silently falls back to local anonymous auth. `deploy-production` fails fast when it is missing or looks like `ci.example`, `localhost`, or `127.0.0.1`.
 
-## Build and deploy
+Optional names: `VITE_PUBLIC_POSTHOG_KEY`, `VITE_PUBLIC_POSTHOG_HOST`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `FLEET_PI_APP_ROLE`, the three `DAYTONA_*` values, `FLEET_PI_REPOSITORY_URL`, and `LOG_LEVEL`. `FLEET_PI_APP_ROLE` renames the runtime role while migration SQL still says `fleet_pi_app`; `withAppRole()` in `apps/web/src/lib/db/app-role.ts` rewrites the literals. The two `*_MIGRATION_DATABASE_URL` owner strings are for `pnpm chat:migrate`, `pnpm auth:migrate`, and the readiness probes, and must never be Worker runtime secrets.
 
-```zsh
-pnpm install --frozen-lockfile
-pnpm --filter web build:cloudflare
-pnpm verify-deployment-readiness
-pnpm --filter web deploy:cloudflare
-```
+Preview Workers get an allowlist enforced by `apps/web/src/lib/deployment/preview-worker-isolation.ts` with exactly 14 names. `buildPreviewWorkerSecrets()` validates them before upload: the preview database must differ from production in host, database, and role, the auth base URL must differ from production and match the preview Postgres endpoint, and both secrets must be at least 32 characters. `assertPreviewSecretAllowlist()` runs after upload and fails on an extra secret, so no production `DAYTONA_*` or org `OPENAI_*` leaks into a preview.
 
-`build:cloudflare` sets `FLEET_PI_TARGET=cloudflare`, which enables the Cloudflare Vite plugin and worker-global-scope shims. The gzip bundle is roughly 6.6 MB, so the account needs the Workers Paid plan (10 MB limit). Local workerd preview uses `pnpm --filter web preview:cloudflare` with secrets in `apps/web/.dev.vars` (gitignored).
+## Migrations
 
-The Worker entry is `apps/web/src/server.ts`. It wraps TanStack Start's handler in `runInRequestScope`, which creates Neon pools per request because Workers cannot reuse I/O objects across requests. Hyperdrive is not used.
+Two forward-only paths, both logged in a ledger table. `pnpm chat:migrate` (`apps/web/scripts/chat-migrate.ts`) applies the `pi_*` schema, RLS strictness, ownership, tombstones, provider auth, user settings, and Data API revokes, then reconciles `fleet_pi_app` grants. `pnpm auth:migrate` (`scripts/auth-migrate.sh` plus `apps/web/scripts/auth-post-migrate.ts`) applies the Better Auth schema, disables RLS on legacy auth tables, grants `fleet_pi_app` DML, and drops legacy `public` auth tables once `neon_auth` exists.
 
-## Preview deployments
+Migration IDs live in `apps/web/src/lib/db/chat-migrations.ts` and are asserted through `CHAT_MIGRATION_IDS`. A migration missing from the ledger fails readiness with `Missing chat migration <id>; run pnpm chat:migrate.` Maintenance: `pnpm chat:purge` applies the 90-day TTL, `pnpm chat:maintain` was retired (`NEON-011`), `pnpm remap-auth-user-ids` remaps ownership after an auth cutover, and `pnpm quarantine-orphan-sessions` parks ownerless rows until `--purge` is approved.
 
-PR previews are opt-in with the `cloudflare-preview` label. `.github/workflows/cloudflare.yml` deploys a Worker Preview named `pr-<number>` using only allowlisted secrets scoped to the Neon branch `preview/pr-<number>`.
+## Readiness
 
-The preview guard in `apps/web/scripts/cloudflare/assert-preview-worker-secrets.ts` refuses to upload when:
+`pnpm verify-deployment-readiness` runs `apps/web/scripts/verify-deployment-readiness.ts`, which assembles a `DeploymentReadinessInput` and calls `validateDeploymentReadiness()`. The families, in order, are trust zone (where `local` short-circuits with one pass), Managed Auth env, legacy env, origins, preview contract, gateway, migrations, database posture, and the auth post-migrate artifact.
 
-- The preview `fleet_pi_app` URL is missing.
-- The preview URL matches `FLEET_PI_PRODUCTION_CHAT_DATABASE_URL`.
-- Auth hostnames do not embed the preview endpoint id.
+Database posture is the largest: auth tables without RLS, `pi_sessions` RLS with `FORCE ROW LEVEL SECURITY`, a tombstone-aware ownership probe, a runtime role that does not bypass RLS, and Data API roles without `pi_*` grants or probe `EXECUTE`. The script adds what the validator cannot see: a live role probe on `FLEET_PI_CHAT_DATABASE_URL` (`chatRuntimeBypassesRls`) and an RLS smoke test needing both the runtime and migration URLs. Both skip themselves for the synthetic CI hostnames `ci-chat` and `preview-neon-host`.
 
-`.github/workflows/neon_workflow.yml` creates and deletes one Neon branch per same-repo PR. It skips Dependabot and fork PRs because they have no secrets. Branches expire after 14 days and are deleted when the PR closes.
+`assertDeploymentReadyOnBoot()` in `apps/web/src/lib/deployment/boot-check.ts` calls the same validator at hosted cold start, but only when `isCloudflareDeployment()` and `globalThis.caches` exist; a missing secret throws during Better Auth initialization, before any auth route can serve. `resolveDeploymentTrustZone()` in `apps/web/src/lib/deployment/trust-zone.ts` maps Cloudflare plus `FLEET_PI_DEPLOYMENT_TRUST_ZONE=preview` to `cloudflare-preview`, otherwise `cloudflare-production`, and everything else to `local`. That file also decides fail-closed behavior: `shouldFailClosedOnMirrorError()` is true on Cloudflare, with a Neon Auth URL, or with `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH=1`, while `shouldFailClosedOnFunctionMirrorWrite()` is Cloudflare only, where no durable JSONL exists.
 
-```mermaid
-sequenceDiagram
-    participant PR as Pull request
-    participant Neon as Neon API
-    participant CI as Cloudflare workflow
-    participant Worker as Preview Worker
-    PR->>Neon: create preview/pr-N branch
-    Neon-->>PR: connection details
-    PR->>CI: label cloudflare-preview
-    CI->>Neon: read branch credentials
-    CI->>Worker: build + upload allowlisted secrets
-    PR->>Worker: manual validation
-    PR->>Neon: delete branch on close
-```
+## Pipelines
 
-## CircleCI lane
-
-`.circleci/config.yml` is a second CI provider beside GitHub Actions. It adds deployment tracking and a deliberate rollback path; it does not replace the GitHub gates.
-
-The pipeline mirrors the GitHub Actions gates, then adds two jobs:
-
-- `deploy-readiness` runs on every branch push. It builds the Cloudflare Worker with `pnpm --filter web build:cloudflare` and runs `pnpm verify-deployment-readiness` three times: an env-only production-shaped pass, a preview trust-zone pass, and a migration-probe pass that self-skips when `FLEET_PI_CHAT_MIGRATION_DATABASE_URL` is unset. It needs no credentials.
-- `deploy-production` is the approved production redeploy. It sits behind an `approval` job that requires `deploy-readiness` and runs only on `main`. It records the deployment in the CircleCI Deploys UI: `circleci run release plan` opens a PENDING record, `circleci run release update ... --status=RUNNING` marks the start, and the job finishes with `SUCCESS`, `FAILED`, or, via `cancel-deploy-marker`, `CANCELED`. It requires the `fleet-pi-deploy` context and uses `serial-group: fleet-pi-production-deploy`.
-
-The split is deliberate. `.github/workflows/cloudflare.yml` keeps auto-deploying `main` on every push; the CircleCI lane never runs unattended, so it cannot race that deploy. `deploy-readiness` runs without `requires` on `test` because the readiness job re-runs most gates itself and gating it would put the whole web suite on the critical path.
-
-The CircleCI images use `cimg/node:24.22.2` and install pnpm 11.1.3 by hand. There are no orbs: corepack and the Node orb conflict with pnpm 11.
-
-**Caveat on approval:** the branch a pipeline runs on is fixed when the pipeline starts. Approving later redeploys the commit that triggered the pipeline, which may not be the current `HEAD` of `main` if other work merged in between. Check `CIRCLE_SHA1` in the approval request before approving a release.
-
-### Rollback
-
-`.circleci/rollback.yml` is trigger-less and runs only by hand:
-
-```zsh
-circleci pipeline run --project circleci/SomxVLJYMpo86z6XUrZBUq/<project-id> \
-  --definition-id <rollback-definition-id> \
-  --branch main \
-  --parameters target_version=<cloudflare-worker-version-id> \
-  --parameters reason="why" \
-  --json
-```
-
-The `--definition-id` is required because the pipeline has no trigger to name it. List candidates with `pnpm --filter web exec wrangler deployments list --name fleet-pi-web`. The job validates that `target_version` is non-empty, then runs `wrangler rollback <version> --name fleet-pi-web --message "rollback: <reason>" --yes`.
-
-## Release gate
-
-`pnpm verify-deployment-readiness` checks:
-
-- Required hosted env vars.
-- Preview trust-zone markers and a distinct preview database marker.
-- Optional owner-connection probes when migration URLs are set.
-- Data API privilege posture: `authenticated` and `anonymous` must not hold grants on `pi_*`.
-
-The CI `cloudflare-release-gate` job runs the Cloudflare build and readiness checks for production-shaped and preview-shaped environments. See `docs/runbooks/deployment-release-gate.md` for the operator checklist.
-
-Before promotion:
-
-1. Run `pnpm auth:migrate`.
-2. Run `pnpm chat:migrate`.
-3. Run readiness with owner URLs.
-4. Deploy with `pnpm --filter web deploy:cloudflare`.
-5. Record the latest Neon recovery point from the backup runbook.
-
-## Operational limits
-
-- **Workers global scope:** no timers or random values at module load. Known dependency fixes are in `apps/web/scripts/cloudflare/worker-global-scope-shims.ts`; application timers are lazy.
-- **Database connections:** the Worker opens one per-request pool with a ceiling of 5 connections. A chat turn normally holds 1. See `docs/runbooks/worker-postgres-connections.md`.
-- **Runtime capacity:** 50 live Pi runtimes per isolate, 600-second default TTL.
-- **Filesystem:** Workers have no durable local filesystem. Workspace projection and npm package installs degrade; tools run in Daytona.
-- **Sandbox keys:** org `DAYTONA_API_KEY` never backs user sandboxes on Workers. Users add their own key in Settings.
-
-## CI workflows
-
-| Workflow | Trigger | Purpose |
+| Workflow | Trigger | What it does |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | PR and `main` | Lint, format check, ESLint/Prettier guard, typecheck, tests, build, E2E smoke, syncpack, knip, jscpd, tech-debt, OpenAPI and OpenUI signature drift checks, release gate |
-| `.github/workflows/e2e.yml` | Weekly, manual, or `e2e:full` label | Full Playwright suite |
-| `.github/workflows/cloudflare.yml` | `main` push, labeled PR, manual | Deploy production or preview Worker |
-| `.github/workflows/neon_workflow.yml` | PR open/sync/close | Create, diff, and delete Neon preview branch |
-| `.github/workflows/release.yml` | `v*` tag | Release checks and notes |
-| `.github/workflows/qa.yml` | Manual | QA automation |
-| `.circleci/config.yml` | Branch push | Mirror of the GitHub gates plus `deploy-readiness` and the approval-gated `deploy-production` |
-| `.circleci/rollback.yml` | Manual only | `wrangler rollback` to a named Worker version |
-| `.circleci/info.yml` | n/a | Pipeline metadata |
+| `.github/workflows/ci.yml` | PR and `main` push | Lint, typecheck, test, build, `knip`, `jscpd`, tech-debt, agents-md validation, e2e smoke, `cloudflare-release-gate` |
+| `.github/workflows/cloudflare.yml` | PR labelled `cloudflare-preview`, same-repo, non-Dependabot | Build, validate isolation, `wrangler preview --name pr-<n>`, upload allowlisted secrets, audit the allowlist |
+| `.github/workflows/e2e.yml`, `qa.yml` | `workflow_dispatch`, weekly cron, or PR label `e2e:full` | Full Playwright suite; `qa.yml` runs the `qa` skill through a pinned Droid CLI |
+| `.github/workflows/neon_workflow.yml` | PR open, reopen, synchronize, close | Create, migrate, schema-diff, delete the `preview/pr-<n>` branch |
+| `.github/workflows/release.yml` | Tag push `v*` | Full gate, then a generated-changelog GitHub Release |
 
-## Related pages
+`cloudflare-release-gate` builds the Worker and runs readiness twice, with production-shaped and preview-shaped placeholders, and a third time with `FLEET_PI_READINESS_REQUIRE_MIGRATION_PROBES=1` when a migration URL is configured. `apps/web/src/lib/deployment/__tests__/worker-bundle-guards.test.ts` protects what the gate assumes: `neon.ts` must never contain `dataApi: true` or Object Storage keys beyond `fleet-pi-spike`, `wrangler.jsonc` must not gain `r2_buckets`, and `apps/web/src/lib/db/chat-migrations.ts` must not value-import `chat-postgres-data-api-auth`.
 
-- [Security](security)
-- [Durable hosting](apps--web--durable-hosting)
-- [Auth and tenancy](systems--auth-and-tenancy)
-- [Configuration reference](reference--configuration)
-- [Migration context](background--migration-context)
+`.circleci/config.yml` mirrors those gates and owns the deploy. `lint`, `typecheck`, `syncpack`, `knip`, `jscpd`, `build`, and `test` repeat per push, and `validate-agents-md` re-runs every backticked `pnpm` command in `AGENTS.md`. `deploy-readiness` builds the Worker and repeats the three readiness invocations without credentials. `deploy-production` runs on `main` only, after `deploy-readiness`: it verifies `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `VITE_NEON_AUTH_URL`, opens a CircleCI deployment record, builds, runs `wrangler deploy` from `apps/web`, and closes the record SUCCESS or FAILED. `cancel-deploy-marker` marks a canceled deploy.
+
+`deploy-production` uses `serial-group: fleet-pi-production-deploy` so two pushes cannot overlap. There is no approval gate; `deploy-readiness` is the safety check and it has already run. The job needs the `fleet-pi-deploy` context. `.circleci/rollback.yml` is trigger-less and started by hand with `target_version` and `reason`; it runs `wrangler rollback <version> --name fleet-pi-web --yes`. List candidates with `pnpm --filter web exec wrangler deployments list --name fleet-pi-web`. The split exists so exactly one pipeline owns the `fleet-pi-web` script.
+
+## Runbooks
+
+`docs/runbooks/deployment-release-gate.md` covers the promotion gate, CircleCI procedure, and rollback. `docs/runbooks/worker-postgres-connections.md` records the per-request Postgres budget: pool `max: 5`, idle 30 s, connect timeout 5 s, one connection per turn. `docs/runbooks/db-role-rotation.md` covers rotating `fleet_pi_app` without downtime, and `docs/runbooks/neon-backup-recovery.md` covers the snapshot schedule, RPO and RTO, and restore for `main`.
+
+The Worker gzip bundle is about 6.6 MB, so the account needs the Workers Paid plan (10 MB limit). Neon Auth needs the `workers.dev` origin on the project's trusted domains or sign-in from the Worker is rejected.
+
+## Integration points
+
+- Secrets and config are also indexed in `docs/wiki/deployment.md`; this page restates the ones the code reads.
+- Trust zones and fail-closed behavior are expanded in [Security](security); logs and request ids in [Monitoring](how-to-monitor).
+- The hosted runtime the Durable Object serves is documented in [Durable agent runtime](systems--durable-agent-runtime).
+
+## Entry points for modification
+
+| Change | Start here |
+| --- | --- |
+| A Worker binding or var | `apps/web/wrangler.jsonc`, then `apps/web/src/lib/runtime/request-scope.ts` |
+| A required env var | `apps/web/src/lib/deployment/readiness.ts`, then both CI placeholder sets |
+| A preview secret | `apps/web/src/lib/deployment/preview-worker-isolation.ts` and `.github/workflows/cloudflare.yml` |
+| The production deploy | `.circleci/config.yml` `deploy-production` |
+| A migration | `apps/web/src/lib/db/chat-migrations.ts` plus a `chat-postgres-*.ts` module |
+
+## Key source files
+
+| File | Role |
+| --- | --- |
+| `apps/web/wrangler.jsonc` | Worker name, DO binding, rate limits, vars, previews |
+| `apps/web/src/server.ts` | Worker entry: rate limit, request scope, handler |
+| `apps/web/src/lib/runtime/request-scope.ts` | Per-request `AsyncLocalStorage` scope and bound env |
+| `apps/web/src/lib/deployment/readiness.ts` | Every readiness check |
+| `apps/web/src/lib/deployment/trust-zone.ts` | Trust zone resolution and fail-closed policy |
+| `apps/web/src/lib/deployment/preview-worker-isolation.ts` | Preview secret allowlist and isolation assertions |
+| `apps/web/scripts/verify-deployment-readiness.ts` | CLI checks plus live probes |
+| `neon.ts` | Neon IaC: auth, dataApi off, gateway, bucket, branch TTL |
+| `.github/workflows/ci.yml`, `cloudflare.yml`, `neon_workflow.yml` | Release gate, preview Worker, preview branch lifecycle |
+| `.circleci/config.yml` | Validation parity and the production deploy |
+
+Related pages: [API](api) · [Security](security) · [Monitoring](how-to-monitor) · [Durable agent runtime](systems--durable-agent-runtime) · [Auth and tenancy](systems--auth-and-tenancy) · [Tooling](how-to-contribute--tooling) · [Configuration](reference--configuration)

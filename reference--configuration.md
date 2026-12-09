@@ -2,173 +2,162 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi reads configuration from environment variables, Cloudflare bindings, Pi settings, and per-user database rows. This page lists the names and meanings without reproducing secret values.
+Fleet Pi reads configuration from six surfaces.
 
-## Precedence
-
-For chat model selection and provider credentials, the order is:
-
-1. Values saved by the signed-in user in Settings (`pi_user_settings`, `pi_user_providers`).
-2. Environment credentials for local development.
-3. Fleet base defaults merged from code (`fleet-default-project-settings.ts`).
-4. Pi defaults.
-
-On hosted deployments, organization LLM keys are scrubbed from the process before a session starts. Chat uses the user's BYOK credentials or the platform Neon AI Gateway. There is no org-key fallback for chat.
-
-Fleet base defaults ship no provider or model. Users choose models in Settings, and the repository forbids committing `defaultProvider`, `defaultModel`, or `enabledModels` to `.pi/settings.json`.
-
-## Core runtime
-
-| Variable | Required | Purpose |
+| Surface | File | Scope |
 | --- | --- | --- |
-| `FLEET_PI_DEPLOYMENT` | Hosted | Set to `cloudflare` by `wrangler.jsonc` |
-| `FLEET_PI_DEPLOYMENT_TRUST_ZONE` | Preview | `preview` for Worker previews; production leaves it unset |
-| `NODE_ENV` | No | Standard Node environment; `production` disables pretty logs |
-| `LOG_LEVEL` | No | Pino level, default `info` |
-| `FLEET_PI_RUNTIME_TTL_MS` | No | Runtime reuse window, default `600000` (10 minutes) |
-| `PI_AGENT_DIR` | No | Override the Pi agent resource directory |
-| `FLEET_PI_REPOSITORY_URL` | No | HTTPS repository used to sparse-seed empty Daytona volumes |
+| Environment | `.env.example` (template), `.env` and `.env.local` (local), `wrangler secret` (hosted) | Credentials and flags |
+| Worker manifest | `apps/web/wrangler.jsonc` | Bindings, rate limits, vars, previews |
+| Neon IaC | `neon.ts` | Managed Auth, AI Gateway, branches, proof bucket |
+| Build tasks | `turbo.json`, both `vite.config.ts` files | Task graph, bundler, static analysis |
+| Application settings | `.pi/settings.json` (local), `pi_user_settings.settings` (hosted) | Providers, models, resources |
+| Agent policy | `templates/agent-workspace/system/*.md`, `manifest.json` | Agent behavior inside a workspace |
 
-Runtime capacity is capped at 50 concurrent sessions (`MAX_CONCURRENT_RUNTIMES`). That cap is code, not an environment variable.
+```mermaid
+graph TD
+    ENV["/.env.example + .env.local"] --> VITE["apps/web/vite.config.ts"]
+    VITE --> RT["Runtime env on Workers"]
+    WR["wrangler.jsonc<br/>vars + secrets"] --> RT
+    NEON["neon.ts<br/>auth + gateway"] --> WR
+    RT --> PI[".pi/settings.json<br/>local only"]
+    RT --> US["pi_user_settings<br/>hosted"]
+    PI --> MERGE["fleet-default-project-settings.ts"]
+    US --> MERGE
+    MERGE --> CAT["Pi ModelRegistry + catalogs"]
+    CFG["root vite.config.ts<br/>Oxfmt + Oxlint"] --> CI["pnpm typecheck / lint / test"]
+    TPL["templates/agent-workspace<br/>system/*.md"] --> POL["mutation-tier.ts"]
+```
 
-## Authentication
+## Environment variables
 
-| Variable | Required | Purpose |
+`apps/web/vite.config.ts` loads the root `.env`, then `.env.local` with `override` enabled. Both are gitignored; `.env.example` is the only tracked copy. `FLEET_PI_VALIDATION_PRESERVE_ENV=1` stops `.env.local` re-injecting values a validation run pinned empty.
+
+### Model providers
+
+| Variable | Host | Purpose | Default |
+| --- | --- | --- | --- |
+| `GEMINI_API_KEY`, `OPENAI_API_KEY` | Local | Pi's `google` and `openai` providers; OpenAI always uses `https://api.openai.com/v1` | unset |
+| `OPENAI_CHAT_COMPLETIONS_API_KEY`, `_BASE_URL`, `_MODEL` | Local | OCC; all three required, HTTPS except on localhost | unset |
+| `AWS_REGION`, `AWS_PROFILE`, `AWS_BEARER_TOKEN_BEDROCK` | Local | Bedrock region, profile, or bearer auth | `us-east-1` |
+| `NEON_AI_GATEWAY_TOKEN`, `_BASE_URL` | Hosted | Platform inference for signed-in users without OCC BYOK | unset |
+
+On Workers, `captureAndScrubNeonAiGatewayEnv()` keeps the gateway pair in memory and every name in `PROVIDER_ENV_SCRUB_VAR_NAMES` is deleted from `process.env` before tools run, so org keys are unreachable from a shell.
+
+### Runtime, auth, Postgres, Daytona
+
+| Variable | Purpose | Default |
 | --- | --- | --- |
-| `NEON_AUTH_BASE_URL` | Hosted | Neon Managed Auth base URL |
-| `NEON_AUTH_URL` | Hosted | Accepted fallback for the same value |
-| `VITE_NEON_AUTH_URL` | Hosted | Browser-visible Managed Auth URL |
-| `NEON_AUTH_JWKS_URL` | Hosted | JWKS endpoint for bearer token verification |
-| `NEON_AUTH_ISSUER` | Hosted | Expected issuer; verification fails closed without it |
-| `NEON_AUTH_AUDIENCE` | No | Optional JWT audience check |
-| `NEON_AUTH_COOKIE_SECRET` | Hosted | Cookie secret, at least 32 characters |
-| `BETTER_AUTH_SECRET` | Yes | Local auth secret and BYOK encryption key material |
-| `BETTER_AUTH_URL` | No | OAuth callback base URL, default `http://localhost:3000` |
-| `AUTH_DATABASE_PATH` | No | Local Better Auth SQLite path |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | No | Google login; hidden when absent |
-| `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH` | No | Force auth on the chat runtime without other hosted markers |
+| `PI_AGENT_DIR`, `FLEET_PI_RUNTIME_TTL_MS`, `LOG_LEVEL`, `FLEET_PI_REPO_ROOT` | Pi resource directory; `AgentSessionRuntime` retention; pino level; project root | Pi default, `600000`, `info`, nearest `pnpm-workspace.yaml` ancestor |
+| `BETTER_AUTH_SECRET` | BYOK encryption key material (AES-256-GCM) | unset; required for provider storage |
+| `BETTER_AUTH_URL`, `BETTER_AUTH_TRUSTED_ORIGINS` | OAuth callback origin; CSRF allowlist | `http://localhost:3000`; derived, required on preview |
+| `FLEET_PI_AUTH_DATABASE_URL`, `_MIGRATION_DATABASE_URL`, `AUTH_DATABASE_PATH`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Postgres auth store (app role), owner URL for `pnpm auth:migrate`, local SQLite file, OAuth login (hidden when absent) | unset; `<repo>/.fleet/auth.sqlite` |
+| `NEON_AUTH_BASE_URL` (or `NEON_AUTH_URL`), `VITE_NEON_AUTH_URL` | Enables Managed Auth; the `VITE_` form is the only client signal | unset |
+| `NEON_AUTH_JWKS_URL` (or `NEON_AUTH_JWKS`), `NEON_AUTH_ISSUER`, `NEON_AUTH_AUDIENCE`, `NEON_AUTH_COOKIE_SECRET` | JWT keys, issuer, optional audience (verification fails closed), cookie gate at 32+ characters | unset; cookie falls back to `BETTER_AUTH_SECRET` |
+| `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH` | Forces auth on chat routes with no other markers | unset |
+| `FLEET_PI_CHAT_DATABASE_URL`, `_MIGRATION_DATABASE_URL`, `FLEET_PI_APP_ROLE` | Runtime connection (non-owner app role); owner URL for `pnpm chat:migrate`; role the migration grants to | unset, unset, `fleet_pi_app` |
 
-`BETTER_AUTH_SECRET` remains required under Managed Auth because BYOK provider keys are encrypted with AES-256-GCM derived from it. Losing the secret makes stored provider keys unreadable.
+| `DAYTONA_API_KEY`, `DAYTONA_API_URL`, `DAYTONA_TARGET`, `DAYTONA_WEBHOOK_SECRET`, `ORG_DAYTONA_API_KEY` | Local-development sandbox only; the secret gates webhook cache mutations; the org key is ignored for user sandboxes | SDK default; org key never set |
+| `FLEET_PI_REPOSITORY_URL` | HTTPS repo the seed template is sparse-cloned from | `https://github.com/Qredence/fleet-pi.git` |
 
-Anonymous chat is allowed only in local development when no Managed Auth URL is configured and the deployment is not hosted.
+Two rules bite. `FLEET_PI_APP_ROLE` must match `[a-z_][a-z0-9_]{0,62}` and not start with `pg_`; `assertSafeAppRole` in `apps/web/src/lib/db/app-role.ts` throws otherwise. `resolveRepositoryUrl` rejects non-HTTPS URLs.
 
-## Databases
+### Deployment markers and analytics
 
-| Variable | Required | Purpose |
+| Variable | Purpose | Default |
 | --- | --- | --- |
-| `FLEET_PI_AUTH_DATABASE_URL` | No | App-role auth database; SQLite when unset |
-| `FLEET_PI_AUTH_MIGRATION_DATABASE_URL` | Migrations | Owner connection for auth migrations |
-| `FLEET_PI_CHAT_DATABASE_URL` | No | App-role chat mirror and settings database |
-| `FLEET_PI_CHAT_MIGRATION_DATABASE_URL` | Migrations | Owner connection for chat migrations |
-| `FLEET_PI_APP_ROLE` | No | Runtime role name, default `fleet_pi_app` |
-| `NEON_DATA_API_URL` | No | Neon Data API URL; not used for chat runtime |
+| `FLEET_PI_DEPLOYMENT`, `NEON_BRANCH` | `cloudflare` selects the hosted runtime and settings store; branch marker forcing non-dev log formatting | unset means local |
+| `FLEET_PI_DEPLOYMENT_TRUST_ZONE` | `preview` marks a preview Worker | `cloudflare-production` when `FLEET_PI_DEPLOYMENT` is `cloudflare` |
+| `FLEET_PI_TARGET` | Build target for `turbo.json` and `apps/web/vite.config.ts` | unset; `build:cloudflare` sets it |
+| `FLEET_PI_PREVIEW_DATABASE_MARKER`, `FLEET_PI_PRODUCTION_DATABASE_MARKER` | Identity strings that must (preview) or must not (production) appear in URLs | `preview-neon`, `prod-neon` |
+| `FLEET_PI_PRODUCTION_CHAT_DATABASE_URL`, `_AUTH_DATABASE_URL`, `_NEON_AUTH_BASE_URL` | Production values a preview must not match | required for previews |
+| `VITE_APP_ORIGIN` | SSR fallback with no request origin | unset |
+| `VITE_PUBLIC_POSTHOG_KEY`, `VITE_PUBLIC_POSTHOG_HOST` | Client funnel capture; no-op without the key | unset; `https://eu.i.posthog.com` |
 
-The runtime URL must connect as `fleet_pi_app`, not the owner. `assertChatRuntimeRole` aborts when the connection is a superuser or a role that bypasses RLS. Migrations grant table privileges to the app role and keep `FORCE ROW LEVEL SECURITY` on every `pi_*` table.
+The unset default on `FLEET_PI_DEPLOYMENT_TRUST_ZONE` is why a misconfigured preview behaves as production: `resolveDeploymentTrustZone()` returns `cloudflare-production` unless the value is exactly `preview`. `VITE_NEON_AUTH_URL` compiles in at build time, so `deploy-production` in `.circleci/config.yml` fails when it is missing or placeholder-like.
 
-## Providers
+## Worker manifest
 
-| Variable | Required | Purpose |
-| --- | --- | --- |
-| `GEMINI_API_KEY` | No | Google provider key for local development |
-| `OPENAI_API_KEY` | No | Pi's built-in OpenAI provider; always uses `api.openai.com` |
-| `OPENAI_CHAT_COMPLETIONS_API_KEY` | No | OCC provider key; local only |
-| `OPENAI_CHAT_COMPLETIONS_BASE_URL` | No | OCC base URL; HTTPS required outside localhost |
-| `OPENAI_CHAT_COMPLETIONS_MODEL` | No | The single model id OCC registers |
-| `AWS_REGION` | No | Bedrock region, default `us-east-1` |
-| `AWS_PROFILE` | No | Named AWS profile instead of static credentials |
-| `AWS_BEARER_TOKEN_BEDROCK` | No | Bedrock bearer-token auth |
-| `NEON_AI_GATEWAY_TOKEN` | Hosted | Platform gateway token injected by `neon deploy` |
-| `NEON_AI_GATEWAY_BASE_URL` | Hosted | Gateway base URL injected by `neon deploy` |
+`apps/web/wrangler.jsonc` names the Worker `fleet-pi-web`, sets compatibility date `2026-10-09` with `nodejs_compat`, and points `main` at `./src/server.ts`. It binds `USER_PI_DURABLE` to the `UserPiDurable` class exported with `type: durable-object` and `storage: sqlite`, and sets two rate limits: `FLEET_PI_SIGN_IN` at 10 per 60 seconds (namespace `1001`) and `FLEET_PI_CHAT_START` at 30 per 60 seconds (`1002`). Vars are `FLEET_PI_DEPLOYMENT=cloudflare` and `NODE_ENV=production`. The `previews` block repeats both, adds `FLEET_PI_DEPLOYMENT_TRUST_ZONE=preview`, and repeats the binding because the spike route reads it.
 
-The `OPENAI_CHAT_COMPLETIONS_*` trio must be set together. The base URL is normalized to an API root, with or without a trailing `/chat/completions`. Only the configured model id is registered; Fleet Pi never fetches a remote `/models` catalog for OCC.
+Secrets go through `wrangler secret`. Preview Workers receive only `PREVIEW_WORKER_SECRET_ALLOWLIST` from `apps/web/src/lib/deployment/preview-worker-isolation.ts`: both database URLs, both markers, four `NEON_AUTH_*`, three `BETTER_AUTH_*`, `VITE_NEON_AUTH_URL`, and two `NEON_AI_GATEWAY_*` values.
 
-Gateway requests cap `max_tokens` at 25,000. BYOK requests allow up to 32,000.
+## `neon.ts`
 
-## Daytona
+Five settings carry the infrastructure contract. `auth: true` provisions Managed Auth. `dataApi: false` keeps the Data API off, and the release gate fails if that flips. `preview.aiGateway: true` injects the `NEON_AI_GATEWAY_*` values on deploy. `preview.buckets` holds one private bucket, `fleet-pi-spike`, a proof only and not for transcripts or the workspace. `branch` protects `main` and gives every other branch `parent: main` and `ttl: "7d"`.
 
-| Variable | Required | Purpose |
-| --- | --- | --- |
-| `DAYTONA_API_KEY` | Local only | Local fallback; ignored as the sole key source on Workers |
-| `DAYTONA_API_URL` | No | Daytona API URL; SDK default when unset |
-| `DAYTONA_TARGET` | No | Region, `us` or `eu` |
-| `DAYTONA_WEBHOOK_SECRET` | Webhooks | Expected `x-daytona-signature` secret |
-| `FLEET_PI_REPOSITORY_URL` | No | HTTPS repo for sparse workspace seeding |
+The gateway registers two curated model ids, `qwen35-122b-a10b` (default) and `gpt-oss-120b`, and requires a paid Neon plan in `aws-us-east-2`.
 
-Hosted sandboxes require each user's `daytona` BYOK key stored in `pi_user_providers`. Never configure an organization Daytona key for end-user sandbox access on Workers.
+## Task graph
 
-## Analytics
+`turbo.json` defines six cached tasks and one persistent one. `build` depends on `^build`, takes `$TURBO_DEFAULT$` and `.env*` as inputs, uses `FLEET_PI_TARGET`, and emits `dist/**`. `lint`, `format`, `typecheck`, and `test` depend on their own `^` form; `e2e` on `^build`; `dev` is uncached and persistent. `globalEnv` is `["FLEET_PI_TARGET"]`.
 
-| Variable | Required | Purpose |
-| --- | --- | --- |
-| `VITE_PUBLIC_POSTHOG_KEY` | No | Enables client-side PostHog capture |
-| `VITE_PUBLIC_POSTHOG_HOST` | No | Defaults to `https://eu.i.posthog.com` |
+## Static analysis
 
-Without the key, capture calls are no-ops. Analytics is browser-only.
+Both tools are configured only in the root `vite.config.ts`, whose header states why: a `fmt` or `lint` block in a nested `vite.config.ts` replaces the root block rather than merging.
 
-## Cloudflare bindings
-
-`apps/web/wrangler.jsonc` defines:
-
-| Binding | Type | Purpose |
-| --- | --- | --- |
-| `USER_PI_DURABLE` | Durable Object | Per-user SQLite transcript store |
-| `FLEET_PI_SIGN_IN` | Rate limit | 10 requests per 60 seconds |
-| `FLEET_PI_CHAT_START` | Rate limit | 30 requests per 60 seconds |
-
-The Worker is named `fleet-pi-web` and runs with `nodejs_compat` on compatibility date `2026-10-09`. The Durable Object class `UserPiDurable` is exported with SQLite storage. Preview deployments bind the same class but use a separate trust zone and an allowlisted secret set.
-
-There is no R2 binding. Neon Object Storage is limited to the private `fleet-pi-spike` proof bucket declared in `neon.ts` (`preview.buckets`) and is not used for transcripts or `agent-workspace`. The bucket name is historical; it has nothing to do with the removed Durable Object spike route.
-
-## Pi settings
-
-Pi settings live in `.pi/settings.json` for the repository and in `pi_user_settings` for hosted users. Fleet base defaults merge from `fleet-default-project-settings.ts`.
-
-Common keys:
-
-| Key | Meaning |
+| Oxfmt | Value |
 | --- | --- |
-| `defaultProvider` | Provider id used for new sessions |
-| `defaultModel` | Model id used for new sessions |
-| `enabledModels` | Glob patterns; `undefined` allows all, `[]` denies all |
-| `thinkingLevel` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
-| `packages` | Pi resource packages, including `npm:` sources |
-| `extensions` | Extension paths or package names |
-| `skills` | Skill paths |
-| `prompts` | Prompt paths |
-| `mcpServers` | MCP server definitions, when configured |
+| Shape | `printWidth` 80, `semi` false, `trailingComma` `es5`, `singleQuote` false, `endOfLine` `lf`, `tabWidth` 2 |
+| Tailwind, packages, imports | `sortTailwindcss` against `packages/hax-design/src/styles/globals.css` with `cn` and `cva`; `sortPackageJson` false; `sortImports` in seven groups with internal patterns `@workspace/`, `~/`, `@/`, `#` |
+| `ignorePatterns` | build output, `routeTree.gen.ts`, `openui-signatures.ts`, `pnpm-lock.yaml`, `agent-workspace/**`, `docs/**`, `.pi/settings.json`, the `.pi` resource trees, `.pi/extensions/vendor/**` |
 
-Provider ids are native ids from `packages/pi-protocol/src/provider-catalog.ts`. Named OCC instances use `openai-chat-completions+<slug>`. Custom providers use `custom+<slug>`.
-
-Hosted settings paths must be portable. A path containing `/Users/...` is invalid on Workers.
-
-## Workspace configuration
-
-The workspace contract is code, not environment. Its top-level sections are `instructions`, `system`, `memory`, `plans`, `skills`, `evals`, `artifacts`, `scratch`, `pi`, and `indexes`; the manifest version is `1`. The root allowlist is `manifest.json`, `README.md`, `AGENTS.md`, `ARCHITECTURE.md`, and `index.md`.
-
-`workspace_install` and resource installs land under `agent-workspace/pi/{skills,prompts,extensions,packages}`. Skills and prompts apply after reload; extensions and packages stay staged until activated.
-
-## Commands
-
-| Command | Purpose |
+| Oxlint | Value |
 | --- | --- |
-| `pnpm install` | Install the single root lockfile |
-| `pnpm dev` | Start the web app on port 3000 |
-| `pnpm build:cloudflare` | Build the Worker bundle |
-| `pnpm verify-deployment-readiness` | Validate deployment shape before promotion |
-| `pnpm neon:deploy` | Provision Neon services |
-| `pnpm neon:env-pull` | Pull Neon environment values |
-| `pnpm neon:verify` | Verify backend shape |
-| `pnpm auth:migrate` | Apply auth migrations |
-| `pnpm chat:migrate` | Apply chat schema, grants, and RLS |
-| `pnpm chat:purge` | Purge expired mirror rows |
-| `pnpm quarantine-orphan-sessions` | Quarantine ownerless sessions, dry-run first |
-| `pnpm remap-auth-user-ids -- --file=remap.csv` | Remap legacy user ids |
+| Categories, plugins | `correctness: error`, `suspicious: warn`; `typescript`, `import`, `unicorn`, `react`, `oxc` |
+| Options, size rules | `typeAware: true`, `typeCheck: false`; `complexity` 85, `max-lines` 1200, `max-lines-per-function` 460 |
+| Rules, overrides | Ported `unicorn/prefer-node-protocol`, `typescript/no-unnecessary-condition`; advisory `react/set-state-in-effect`, `react/refs`, `react-hooks/exhaustive-deps`. `apps/web` may not import `@/components/*`; `hax-design` may not import `@workspace/hax-design/*`; tests drop `unbound-method` and `no-unsafe-type-assertion`; `agent-elements` drops `no-unnecessary-condition`; `.pi/extensions` drops `no-console` |
+
+## pnpm workspace
+
+`pnpm-workspace.yaml` lists the three workspaces, then carries three policy blocks. `overrides` holds security and compatibility floors, each annotated with its introducing commit and `Review 2027-01-16`. `allowBuilds` names the only packages permitted to run install scripts: `@google/genai`, `better-sqlite3`, `esbuild`, `koffi`, `msw`, `protobufjs`, `unrs-resolver`, `workerd`; `@openuidev/lang-core` and `core-js` are `false`. `minimumReleaseAgeExclude` waives pnpm 11's 24-hour guard for trusted, high-churn publishers, without which a Dependabot PR pinning a version published hours ago fails with `ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION`.
+
+[Dependencies](reference--dependencies) lists every override and the reason recorded for it.
+
+## `.pi/settings.json`
+
+The Pi compatibility bridge, gitignored at `.gitignore` line 79 and untracked in `72c17520`.
+
+- **Location and contents.** `.pi/settings.json` at the project root, resolved by `projectSettingsPath` in `apps/web/src/lib/pi/runtime/project-settings-file.ts`. It holds overrides only: `defaultProvider`, `defaultModel`, `defaultThinkingLevel`, `enabledModels`, and the `skills`, `prompts`, `extensions`, `packages`, and `codemode` entries.
+- **Merge order.** Fleet base from `apps/web/src/lib/pi/runtime/fleet-default-project-settings.ts`, then persisted overrides from `pi_user_settings` when `usesDatabaseBackedProjectSettings()` is true, otherwise from this file.
+- **Never commit** `defaultProvider`, `defaultModel`, or `enabledModels`; `apps/web/src/lib/pi/__tests__/resource-expectations.test.ts` fails if the file is tracked.
+- **Portability.** `sanitizePortableResourcePaths` drops `/Users/`, `/home/`, and Windows drive paths; a hosted settings row cannot reference a machine path.
+
+The Fleet base record ships no provider and no model. It carries four packages (`npm:pi-autoresearch`, `npm:pi-skill-palette`, `npm:pi-autocontext`, `npm:pi-web-access`), three workspace resource directories, `defaultThinkingLevel: "high"`, and `enableSkillCommands: true`. On Workers, `omitRemoteInstallPackages` hides `npm:`, `git:`, and `github:` sources from the loader view only; Pi would otherwise spawn a package manager that cannot exist there.
+
+## Per-user settings keys
+
+Hosted settings persist as JSONB in `pi_user_settings.settings`, typed as `ChatPiSettings` in `packages/pi-protocol/src/chat-protocol.ts`.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `compaction` | `{ enabled, reserveTokens, keepRecentTokens, backgroundTokens? }` | Compaction; `backgroundTokens: 0` disables |
+| `defaultModel`, `defaultProvider`, `defaultThinkingLevel` | `string`, `ChatThinkingLevel` | Model, provider, `off` through `max` |
+| `enabledModels` | `string[]` | Absent allows all; `[]` denies all; `["/*"]` allows all |
+| `extensions`, `prompts`, `skills`, `themes`, `packages` | `string[]`, `ChatPackageSource[]` | Resource paths, `npm:` sources, Pi packages |
+| `enableSkillCommands`, `followUpMode`, `steeringMode`, `transport`, `retry`, `codemode`, `mcpServers` | `boolean`, `"all"`/`"one-at-a-time"`, `"auto"`/`"sse"`/`"websocket"`, retry policy, `{ enabled, inlineBudget? }`, `{ name, url, headers? }[]` | Slash commands, queues, transport, retry, hosted code mode, HTTPS-only MCP (stdio rejected) |
+
+`ChatPiSettingsUpdate` is the partial write shape. `enabledModels: null` clears the key rather than storing an empty array, keeping allow-all representable.
+
+## Seed template policy files
+
+`templates/agent-workspace/manifest.json` declares ten sections and four policies. Six files under `templates/agent-workspace/system/` carry the rules.
+
+| File | Enforces |
+| --- | --- |
+| `identity.md` | One user's coding agent; visible work over hidden state |
+| `behavior.md` | Read before editing, reversible changes, nothing durable in `scratch/` |
+| `constraints.md` | Scope limits, secret handling, generated files, modes |
+| `workspace-policy.md` | Mutation tiers and the 7-day `scratch/` sweep |
+| `tool-policy.md` | Read before write, narrowest tool, summaries over raw logs |
+| `self-improvement-policy.md` | Four questions every self-modification answers |
+
+
+`apps/web/src/lib/pi/mutation-tier.ts` enforces the tiers: `scratch/`, `artifacts/traces/`, `artifacts/reports/`, and `memory/daily/` are free; `memory/summaries/`, `memory/project/`, `memory/research/`, `plans/`, `skills/`, `pi/skills/`, and `pi/prompts/` need a rationale; `system/` and `evals/` are protected.
 
 ## Related pages
 
-- [Reference index](reference)
-- [Dependencies](reference--dependencies)
-- [Deployment](deployment)
-- [Security](security)
-- [Provider and model](primitives--provider-and-model)
-- [Settings and providers](features--settings-and-providers)
+- [Data models](reference--data-models) for the tables settings and providers live in.
+- [Dependencies](reference--dependencies) for versions of the packages named here.
+- [Deployment](deployment) for the order configuration is applied during promotion.
+- [Security](security) for the reasoning behind trust-zone markers and BYOK rules.
+- [Pitfalls](background--pitfalls) for what breaks when a value here is wrong.

@@ -2,137 +2,127 @@
 
 Active contributors: Zachary Bensalem
 
-A provider is a model backend and credential. A model is a selectable entry with a provider, id, capabilities, and optional thinking level. Fleet Pi takes both from Pi's `ModelRegistry` and `SettingsManager`; the UI never hard-codes a model list.
+A provider is an id from a fixed catalog plus a credential. A model is a `provider/id` pair plus an optional thinking level. Fleet Pi never hard-codes a model list: the catalog comes from Pi's `ModelRegistry`, filtered by the user's `enabledModels` patterns, and resolved from credentials the user saved.
 
-## Provider families
+## Purpose
 
-| Family | Id form | Example | Credential source |
-| --- | --- | --- | --- |
-| Native | plain id | `google`, `openai`, `anthropic`, `amazon-bedrock` | User BYOK row, local settings, or env |
-| OpenAI Chat Completions default | `openai-chat-completions` | Gateway or user OCC endpoint | BYOK or Neon AI Gateway |
-| Named OCC instance | `openai-chat-completions+<slug>` | A second OpenAI-compatible backend | `pi_user_providers` / local store |
-| Custom provider | `custom+<slug>` | Any supported API endpoint | `pi_user_providers` / local store |
+- Fix provider id strings so a credential, a settings value, and a saved model key agree.
+- Explain `enabledModels` glob semantics, including the `[]` deny-all case.
+- Document server resolution order and credential lookup order.
 
-`packages/pi-protocol/src/provider-catalog.ts` defines the user-facing catalog, `INFRA_PROVIDER_IDS`, `OCC_INSTANCE_ID_PREFIX`, and `CUSTOM_PROVIDER_ID_PREFIX`.
+## Provider ids
 
-Native providers in the catalog include Amazon Bedrock, OpenAI, Anthropic, Google Vertex, Google Gemini, Mistral, Groq, OpenRouter, Vercel AI Gateway, GitHub Copilot (OAuth), Ollama, and the infrastructure entries for Daytona and the OCC companion base URL/model.
+`packages/pi-protocol/src/provider-catalog.ts` is the only place ids are defined. `PI_PROVIDER_CATALOG` entries cover:
 
-The Google provider id is `google`, backed by `GEMINI_API_KEY`. `GOOGLE_CLIENT_*` variables are OAuth credentials, not model keys.
+| Group | Ids |
+| --- | --- |
+| OpenAI family | `openai`, `openai-chat-completions` and its `-base-url` / `-model` companions |
+| Anthropic, Google | `anthropic`, `google`, `google-vertex` |
+| Gateway, hosted | `openrouter`, `vercel-ai-gateway`, `amazon-bedrock`, `github-copilot` (OAuth) |
+| Fast inference, local | `groq`, `mistral`, `ollama` |
+| Infra | `daytona`, `daytona-target`, `base-url`, `model` |
+| Dynamic | `custom+<slug>` (`CUSTOM_PROVIDER_ID_PREFIX`), `openai-chat-completions+<slug>` (`OCC_INSTANCE_ID_PREFIX`) |
 
-## Custom provider API families
+Three sets are easy to confuse. `PI_LLM_RUNTIME_PROVIDER_IDS` can answer a chat turn; `CREDENTIAL_UI_PROVIDERS` is what Settings lists, excluding infra ids and OAuth providers because they are not API-key entries; `INFRA_PROVIDER_IDS` are never offered as LLM providers. The Google id is `google`, backed by `GEMINI_API_KEY`, while `GOOGLE_CLIENT_*` variables are OAuth only. `LLM_PROVIDER_ENV_SCRUB_IDS`, expanded by `PROVIDER_ENV_SCRUB_VAR_NAMES`, names env vars scrubbed from the Worker process on deploy, so org keys never back chat on Workers.
 
-`PiCustomProviderApi` accepts four families:
+## Model selection shape
 
-- `openai-completions`
-- `openai-responses`
-- `anthropic-messages`
-- `google-genai`
+`ChatModelSelection` is either a `provider/id` string or `{ provider, id, thinkingLevel? }`. `ChatThinkingLevel` is one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. The level belongs to the selection rather than a separate parameter, so a saved model key carries it and `stripThinkingLevel` recovers the bare key.
 
-The keyed record in `provider-catalog.ts` forces a compile-time error when a family is added without registering it. Custom providers register through Pi's native `registerProvider`/`composeModelProvider` path and reuse `pi_user_providers`; there is no separate table.
+## Key abstractions
 
-## Model selection
+| Name | Defined in | Meaning |
+| --- | --- | --- |
+| `ChatModelSelection` | `packages/pi-protocol/src/chat-protocol.ts` | String key or `{ provider, id, thinkingLevel? }` |
+| `ChatModelInfo` | same file | `key`, `provider`, `id`, `name`, `reasoning`, `input`, `available`, plus optional window, token, and thinking fields |
+| `ChatModelsResponse` | same file | `models`, `selectedModelKey?`, defaults, and `diagnostics` |
+| `modelMatchesPattern(model, pattern)` | `packages/pi-protocol/src/model-patterns.ts` | Case-insensitive glob or exact match over `id`, `modelId`, `name`, `key`, `provider/modelId`, `provider/id` |
+| `isModelPatternEnabled(model, patterns)` | same file | `undefined` allows all, `[]` denies all, otherwise at least one match |
+| `stripThinkingLevel(key)` | same file | Removes a trailing `:<level>` |
+| `loadChatModels(context, options)` | `apps/web/src/lib/pi/runtime/model-catalog.ts` | Builds the catalog; `scope` is `enabled` or `all` |
+| `resolveDefaultChatModel(input)` | `apps/web/src/lib/pi/runtime/default-chat-model.ts` | Picks a model when the client sent none |
+| `resolveDurableAgentModel(userId, model)` | `apps/web/src/lib/pi/durable/durable-model-resolve.ts` | Hosted provider config with base URL and API |
+| `resolveUserProviderSecret(userId, providerId)` | `apps/web/src/lib/pi/runtime/user-provider-secrets.ts` | Decrypted key for one provider |
+| `resolveProviderCredentialBundle(providerId)` | `apps/web/src/lib/pi/runtime/provider-credential-bundle.ts` | `{ providerIds, envVarNames }`; OCC expands to its triple |
 
-`ChatModelSelection` is either:
+## How it works
 
-```ts
-"provider/model"
-```
+### enabledModels patterns
 
-or:
+`isModelPatternEnabled` has three states and the difference matters:
 
-```ts
-{ provider: string; id: string; thinkingLevel?: ChatThinkingLevel }
-```
+| `patterns` | Result |
+| --- | --- |
+| `undefined` | Every model is allowed |
+| `[]` | No model is allowed |
+| `["anthropic/*"]` | Only models matching at least one pattern |
 
-`ChatThinkingLevel` is `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
+`modelMatchesPattern` trims the pattern, strips a trailing thinking level, lowercases it, and compares against six candidate strings. A pattern with `*` or `?` compiles to a regex cached in a bounded 500-entry map; without a glob character the comparison is exact, so `anthropic/claude-*:high` strips to `anthropic/claude-*` and matches any Anthropic Claude model. Because `[]` means deny-all, `.pi/settings.json` must never commit `enabledModels`: an accidental empty array would silently disable chat.
 
-`resolveModelSelection` in `apps/web/src/lib/pi/runtime/model-catalog.ts` maps the selection to a Pi `Model`. It handles Amazon Bedrock cross-region prefixes (`us.`, `eu.`, `au.`, `global.`) and inference-profile suffixes. `applyModelSelection` updates an already-live session; `resolveServerDefaultChatModel` falls back to the configured default.
+### Catalog scope
 
-## Enabled-model patterns
+`loadChatModels` takes `scope: "enabled" | "all"`, defaulting to `enabled`. It creates session services, applies runtime auth, reads `getAvailable()` and `getModels()`, and maps each to `ChatModelInfo`. For `enabled` it also pulls app-registered keys (OCC slot, custom providers) through `resolveAppAddedModelKeys`, keeping models Fleet Pi registered even when the Pi registry does not list them.
 
-`apps/web/src/lib/pi/runtime/explicit-enabled-model-ids.ts` and `packages/pi-protocol/src/model-patterns.ts` implement the policy:
+`enabled` serves the composer and the default `GET /api/chat/models` with `enabledModels` applied; `all` serves Settings LLM Models and `?scope=all` with the unfiltered catalog. The composer therefore shows only models the user added, while Settings shows everything discovered so the user can add more.
 
-- `undefined` allows all models.
-- `[]` denies all models.
-- A non-empty array allows a model when at least one pattern matches.
+### Resolution order
 
-Patterns are case-insensitive, support `*` and `?`, and match against `id`, `modelId`, `name`, `key`, `provider/id`, and `provider/modelId`. A trailing `:<thinkingLevel>` is stripped before matching, so `openai/gpt-5:high` matches the model and carries the level.
-
-The composer lists only models the user added. The full catalog is Settings-only. An empty `enabledModels` is a deliberate deny-all state, not a fallback to every discovered model.
-
-## Resolution precedence
+Local runtime, when the client sends no model:
 
 ```mermaid
-flowchart TD
-    Request[Chat request model] --> Explicit{explicit selection?}
-    Explicit -- yes --> Resolve[Resolve in registry]
-    Explicit -- no --> Default{saved default?}
-    Default -- yes --> Resolve
-    Default -- no --> Gateway{hosted + gateway configured?}
-    Gateway -- yes --> OccGateway[openai-chat-completions gateway models]
-    Gateway -- no --> First[first available model or error]
-    Resolve --> Session[applyModelSelection]
-    OccGateway --> Session
-    First --> Session
+graph TD
+    In["ChatRequest without model"] --> Restorable{"Session has restorable model?"}
+    Restorable -->|yes| SessionModel["Keep session model"]
+    Restorable -->|no| Configured{"Configured default with auth?"}
+    Configured -->|yes| UseDefault["Use settings default"]
+    Configured -->|no| Enabled{"First authenticated and enabled?"}
+    Enabled -->|yes| UseEnabled["Use that model"]
+    Enabled -->|no| Any{"First authenticated model?"}
+    Any -->|yes| UseAny["Use that model"]
+    Any -->|no| Fail["NoChatModelAvailableError"]
 ```
 
-For the OCC slot specifically:
+`sessionHasRestorableModel` mirrors Pi's restore check: the session needs messages and a recorded model whose provider still has auth. Without that, `resolveDefaultChatModel` applies the order above and never falls back to Pi's hard-coded per-provider defaults such as `openai/gpt-5.5`. With no auth at all it throws `NoChatModelAvailableError`, telling the user to add a provider in Settings.
 
-1. A complete explicit BYOK triple stored through Settings wins, even when the model id resembles a legacy platform id.
-2. Otherwise, on hosted with the Neon AI Gateway configured, the gateway models are registered.
-3. Local env `OPENAI_CHAT_COMPLETIONS_API_KEY`, `_BASE_URL`, and `_MODEL` are the local fallback.
-4. Only the configured model id is registered. The provider never fetches a remote `/models` catalog for registration.
+Hosted resolution runs through `resolveDurableAgentModel(userId, model)`. It loads persisted settings, parses the explicit selection or falls back to `defaultProvider` plus `defaultModel`, then tries in order: a matching custom provider registration (refused when `isEnabledChatModelSelection` fails), a `BUILTIN_DURABLE_PROVIDER_ENDPOINTS` entry (`anthropic`, `google`, `groq`, `mistral`, `openai`, `openrouter`, `vercel-ai-gateway`) with the user's secret resolved, then the OpenAI Chat Completions slot through `resolveOpenAiChatCompletionsConfig` with its OCC aliases. With no selection at all it uses the first custom registration. Returning `undefined` makes `streamHostedAgentTurn` answer 400 with "Choose a model in Settings."
 
-Gateway models are capped at 25,000 `max_tokens` because the gateway rejects higher values; BYOK OCC endpoints use 32,000.
+### Credential resolution
 
-## Discovery
+`resolveUserProviderSecret` branches on provider and deployment. For the OCC triple (`openai-chat-completions` plus its `-base-url` and `-model` companions), a database-backed local user gets their saved row first, then local env vars. For `LLM_PROVIDER_ENV_SCRUB_IDS`, `loadLlmProviderSecrets` reads only the user's decrypted rows on Workers and process env locally, and `stripLegacyOccByokWhenGatewayActive` drops a stale OCC key when the Neon AI Gateway backs that slot. Other known providers on a database-backed deployment return the decrypted row and never env. Custom ids are read from `pi_user_providers`, with infra ids refused.
 
-`POST /api/chat/models/discover` calls `discoverProviderModels` in `apps/web/src/lib/pi/runtime/discover-provider-models.ts`. Discovery returns candidates without registering them. The user chooses which model ids to add. This keeps a provider's remote catalog from silently expanding the enabled set.
+`resolveProviderCredentialBundle` maps one Settings entry to the rows it covers, expanding OCC to its three provider ids and env var names so removing the entry clears the whole slot, and `isRemovableCredentialProvider` gates deletions. `loadDecryptedUserProviderSecrets` reads `encrypted_key` for API-key providers and `encrypted_payload` for OAuth providers, decrypting through `apps/web/src/lib/auth/crypto.ts`.
 
-## Settings and storage
+## Integration points
 
-| Context | Store |
+| Direction | Interface |
 | --- | --- |
-| Local project settings | `.pi/settings.json` and project overrides through the settings bridge |
-| Hosted project settings | Neon `pi_user_settings` |
-| Hosted provider credentials | Encrypted `pi_user_providers` |
-| Local provider credentials | `.env.local` or the gitignored local provider store |
-| Platform gateway | `NEON_AI_GATEWAY_TOKEN` and `NEON_AI_GATEWAY_BASE_URL` |
-
-Never commit `defaultProvider`, `defaultModel`, or `enabledModels` in `.pi/settings.json`. Users choose models in Settings, and `apps/web/src/lib/pi/resource-expectations.spec.ts` enforces that rule.
-
-## Model catalog response
-
-`GET /api/chat/models` returns `ChatModelsResponse`:
-
-- `models`: `ChatModelInfo[]` with `key`, `provider`, `id`, `name`, capabilities, context window, max tokens, availability, and default thinking level.
-- `selectedModelKey`
-- `defaultProvider`, `defaultModel`, `defaultThinkingLevel`
-- `diagnostics`
-
-`GET /api/chat/settings` returns the effective settings and the project override layer separately, so the UI can show what is inherited versus what the user changed.
+| Protocol | `ChatModelSelection`, `ChatModelInfo`, `ChatModelsResponse` in `packages/pi-protocol/src/chat-protocol.ts` |
+| Catalog in | `PI_PROVIDER_CATALOG`, `KNOWN_PROVIDERS`, `CREDENTIAL_UI_PROVIDERS` in `packages/pi-protocol/src/provider-catalog.ts` |
+| Route out | `GET /api/chat/models`, `POST /api/chat/models.discover`, `GET/POST/DELETE /api/chat/providers` |
+| Settings in | `enabledModels`, `defaultProvider`, `defaultModel`, `defaultThinkingLevel` on `ChatPiSettings` |
+| Runtime out | `applyModelSelection` and `reconcileRuntimeOccModel` in `apps/web/src/lib/pi/server-runtime.ts` |
 
 ## Entry points for modification
 
-To add a native provider, update `packages/pi-protocol/src/provider-catalog.ts`, the runtime registration in `apps/web/src/lib/pi/runtime/`, and the Settings metadata in `packages/hax-design/src/components/fleet-pi/pi/config-panel/shared/provider-metadata.ts`. To change OCC behavior, start in `openai-chat-completions-provider.ts`, `openai-chat-completions-url.ts`, and `neon-ai-gateway.ts`. To change enablement policy, update `model-patterns.ts` and its tests.
+| Change | File |
+| --- | --- |
+| A provider id | `packages/pi-protocol/src/provider-catalog.ts` |
+| Glob matching | `packages/pi-protocol/src/model-patterns.ts` |
+| Default resolution or catalog assembly | `apps/web/src/lib/pi/runtime/default-chat-model.ts`, `apps/web/src/lib/pi/runtime/model-catalog.ts` |
+| Hosted resolution | `apps/web/src/lib/pi/durable/durable-model-resolve.ts` |
+| Credential lookup or bundle grouping | `apps/web/src/lib/pi/runtime/user-provider-secrets.ts`, `apps/web/src/lib/pi/runtime/provider-credential-bundle.ts` |
 
 ## Key source files
 
-| File | Purpose |
+| File | Role |
 | --- | --- |
-| `packages/pi-protocol/src/provider-catalog.ts` | Provider ids, catalog, prefixes |
-| `packages/pi-protocol/src/model-patterns.ts` | Glob and thinking-level matching |
-| `apps/web/src/lib/pi/runtime/provider-catalog.ts` | Runtime provider status |
-| `apps/web/src/lib/pi/runtime/model-catalog.ts` | Model listing, selection, defaults |
-| `apps/web/src/lib/pi/runtime/custom-provider-registry.ts` | Custom provider registration |
-| `apps/web/src/lib/pi/runtime/openai-chat-completions-provider.ts` | OCC BYOK and gateway registration |
-| `apps/web/src/lib/pi/runtime/neon-ai-gateway.ts` | Gateway config |
-| `apps/web/src/lib/pi/runtime/discover-provider-models.ts` | Model discovery |
-| `apps/web/src/lib/db/user-providers.ts` | Encrypted credential storage |
+| `packages/pi-protocol/src/provider-catalog.ts` | Provider ids and sets |
+| `packages/pi-protocol/src/model-patterns.ts` | Glob matching and thinking levels |
+| `packages/pi-protocol/src/chat-protocol.ts` | Selection and catalog types |
+| `apps/web/src/lib/pi/runtime/model-catalog.ts` | Catalog with scope |
+| `apps/web/src/lib/pi/runtime/default-chat-model.ts` | Default selection |
+| `apps/web/src/lib/pi/durable/durable-model-resolve.ts` | Hosted provider config |
+| `apps/web/src/lib/pi/runtime/user-provider-secrets.ts` | Secret lookup |
+| `apps/web/src/lib/pi/runtime/provider-credential-bundle.ts` | Credential grouping |
 
-## Related pages
-
-- [Provider and model catalog](systems--provider-model-catalog)
-- [Settings and providers](features--settings-and-providers)
-- [pi-protocol](packages--pi-protocol)
-- [Security](security)
+Related: [Primitives](primitives) · [Session and run](primitives--session-and-run) · [Settings and providers](features--settings-and-providers) · [Pi protocol](packages--pi-protocol) · [Pi integration](apps--web--pi-integration) · [Auth and tenancy](systems--auth-and-tenancy)

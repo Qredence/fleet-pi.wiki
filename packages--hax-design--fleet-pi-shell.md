@@ -1,211 +1,165 @@
-# Product shell
+# Fleet Pi shell
 
 Active contributors: Zachary Bensalem
 
-`packages/hax-design/src/components/fleet-pi/` implements the application shell and product chrome for Fleet Pi. It defines the workspace layout grid, floating header chrome, resizable side panels (Resources, Workspace, Artifacts), the tabbed Settings dialog with its configuration sections, and foundational UI primitives.
+`packages/hax-design/src/components/fleet-pi/` is the product shell. It composes `agent-elements` chat surfaces into a two-column workspace, owns the floating header, the resizable right panel with its three tabs, and the settings dialog. `apps/web` routes supply data and callbacks; layout, chrome, and panel wiring live here.
 
 ## Purpose
 
-The Fleet Pi shell wraps the reusable agent chat into a dedicated developer workspace:
-
-- **Calm, unobtrusive chrome.** Adheres to the Quiet Chrome design pattern: floating pill-shaped controls that remain subdued (`bg-sidebar`) until hovered or active (`bg-background`).
-- **Responsive workspace canvas.** Features an inline resizable panel on desktop viewports (≥960px) that transforms into a compact sheet overlay on mobile screens (<960px).
-- **Integrated workspace context.** Seamlessly connects tool execution cards in the chat transcript with file viewing, artifacts exploration, and live resource inspection.
-- **Unified settings interface.** A centralized Settings dialog following the shadcn sidebar-13 pattern to manage LLM providers, model defaults, Daytona sandboxes, and agent loop budgets.
+The shell exists so the app can stay a data layer. `apps/web/src/routes/index.tsx` builds one context value and renders `RightPanelProvider` around `ChatWorkspaceLayout` (header slots plus the chat column and `RightPanelShell`), then `SettingsDialog` beside it. Everything below that seam is the package's responsibility: per `packages/hax-design/ARCHITECTURE.md`, `apps/web` owns data fetch, `rightPanel`, canvas width, and theme, while `hax-design` owns `ChatWorkspaceLayout`, the header, `RightPanelProvider`, `RIGHT_PANEL_REGISTRY`, `ResizableCanvas`, and `MobilePanel`.
 
 ## Directory layout
 
-```text
+```
 packages/hax-design/src/components/fleet-pi/
-├── chat-command-palette.tsx        # Slash command palette overlay
-├── not-found-page.tsx              # Standalone 404 page
-├── ui-error-boundary.tsx           # Error boundary for shell surfaces
-├── auth/
-│   └── login-page.tsx              # Authentication login screen
-├── chat/
-│   ├── fleet-pi-agent-chat.tsx     # Shell chat wrapper configuring slots
-│   ├── fleet-pi-input-bar.tsx      # InputBar wrapper with suggestion styles
-│   ├── fleet-pi-tool-renderer.tsx  # Tool card router wiring workspace clicks
-│   ├── chat-stop-control.tsx       # Dedicated abort button
-│   └── fleet-pi-agent-chat.css     # Shell-specific focus outline overrides
-├── icons/
-│   └── google-icon.tsx             # Brand icon SVG
-├── layout/
-│   ├── chat-workspace-layout.tsx   # Top-level CSS grid layout
-│   ├── chat-header.tsx             # Floating pill header, account & session menus
-│   ├── right-panel-context.tsx     # Contexts: ChatPanelData, WorkspaceTree, SettingsActions
-│   ├── right-panel-registry.tsx    # Panel definitions (resources, workspace, artifacts)
-│   └── right-panel-shell.tsx       # Orchestrates ResizableCanvas and MobilePanel
+├── layout/                  # chat-workspace-layout, chat-header,
+│                            # right-panel-shell, -context, -registry
+├── chat/                    # fleet-pi-agent-chat, -input-bar,
+│                            # fleet-pi-tool-renderer, chat-stop-control, .css
 ├── pi/
-│   ├── resizable-canvas.tsx        # Desktop panel with drag-to-resize handle
-│   ├── right-panel-launcher.tsx    # TabsSubtle launcher and MobilePanel overlay
-│   ├── resources-panel.tsx         # Pi Resources list (skills, prompts, extensions)
-│   ├── workspace-panel.tsx         # Workspace directory tree and file viewer
-│   ├── artifacts-panel.tsx         # Scoped workspace viewer for agent-workspace/artifacts
-│   ├── artifacts-utils.ts          # Path filters and scopes for artifacts
-│   ├── shared.tsx                  # Resource grouping and tree search helpers
-│   ├── skeleton-loaders.tsx        # Placeholder loading skeletons
-│   ├── tool-renderers.tsx          # Custom renderers for workspace_write and Pi extensions
-│   ├── settings-dialog.tsx         # Main Settings dialog container
-│   ├── settings-sections.ts        # Section manifest and icons
-│   ├── config-panel/               # Section view components and credential editors
-│   │   ├── sections/               # Providers, models, resources, sandbox, agent-loop
-│   │   └── shared/                 # Credential fields, model patterns, brand icons
-│   └── settings/                   # Form controllers and tab pane bindings
-├── primitives/
-│   ├── chrome-pill.tsx             # Floating pill button component
-│   ├── discrete-tab.tsx            # Inline pill tabs with CSS grid label expansion
-│   ├── discrete-tab.css            # Keyframe animations for tab expansion
-│   ├── item-row.tsx                # Standard 3-slot row surface for settings and lists
-│   ├── surface.tsx                 # RowSurface component wrapping CVA tokens
-│   ├── settings-pane.tsx           # Settings content pane with header actions
-│   └── centered-loader.tsx         # Accessible spinner for full-panel loads
-└── styles/
-    └── tokens.ts                   # Composed Tailwind class strings and CVA definitions
+│   ├── resources-panel.tsx / workspace-panel.tsx / artifacts-panel.tsx
+│   ├── resizable-canvas.tsx        # desktop panel + resize handle
+│   ├── right-panel-launcher.tsx    # TabsSubtle launcher + MobilePanel
+│   ├── settings-dialog.tsx         # sidebar-13 settings dialog
+│   ├── settings-sections.ts        # SETTINGS_SECTIONS
+│   ├── settings/                   # form hooks, settings-dialog-panes
+│   ├── config-panel/sections/      # one file per settings pane
+│   ├── config-panel/shared/        # settings-mappers, provider-metadata
+│   ├── tool-renderers.tsx          # PI_TOOL_RENDERERS
+│   ├── shared.tsx                  # getResourceGroups, ResourceChipSection
+│   ├── skeleton-loaders.tsx
+│   └── hooks/use-workspace-split-layout.ts
+├── primitives/              # chrome-pill, discrete-tab, item-row,
+│                            # settings-pane, surface, centered-loader
+├── styles/tokens.ts         # chrome, panel, hit-area, suggestion classes
+├── auth/login-page.tsx, icons/, chat-command-palette.tsx,
+├── not-found-page.tsx, ui-error-boundary.tsx
 ```
-
-## Component tree
-
-```mermaid
-graph TD
-    Layout[ChatWorkspaceLayout] --> Header[chat-header: Floating Chrome]
-    Header --> HeaderLeft[headerLeft: Logo + AccountMenu]
-    Header --> HeaderCenter[headerCenter: SessionMenu + NewSessionButton]
-    Header --> HeaderRight[headerRight: RightPanelLauncher / TabsSubtle]
-
-    Layout --> ContentRow[Content Row: Grid 1fr auto]
-    ContentRow --> ChatColumn[Chat Column: FleetPiAgentChat]
-    ChatColumn --> AgentChat[AgentChat Container]
-    AgentChat --> MessageList[MessageList]
-    AgentChat --> InputBar[FleetPiInputBar]
-
-    ContentRow --> PanelShell[RightPanelShell]
-    PanelShell -->|Viewport >= 960px| DesktopCanvas[ResizableCanvas: Desktop Inline]
-    PanelShell -->|Viewport < 960px| MobileSheet[MobilePanel: Mobile Fixed Overlay]
-
-    DesktopCanvas --> PanelContent{Active Panel}
-    MobileSheet --> PanelContent
-
-    PanelContent -->|resources| Resources[ResourcesPanelContent]
-    PanelContent -->|workspace| Workspace[WorkspacePanelContent]
-    PanelContent -->|artifacts| Artifacts[ArtifactsPanelContent]
-
-    AccountMenu -.->|Open Settings| Settings[SettingsDialog: Sidebar-13 Layout]
-```
-
-## Key abstractions
-
-| Abstraction | File | Role |
-| --- | --- | --- |
-| `ChatWorkspaceLayout` | `layout/chat-workspace-layout.tsx` | Root shell grid setting `--chat-chrome-top` and `--chat-header-height` |
-| `ChatHeader` / `ChromePillButton` | `layout/chat-header.tsx` | Floating pill header row containing account and session controls |
-| `RightPanelProvider` | `layout/right-panel-context.tsx` | Composite Context for panel selection, tree navigation, and settings |
-| `RIGHT_PANEL_REGISTRY` | `layout/right-panel-registry.tsx` | Map of active panel configurations (`resources`, `workspace`, `artifacts`) |
-| `RightPanelShell` | `layout/right-panel-shell.tsx` | Orchestrates switching between `ResizableCanvas` and `MobilePanel` |
-| `ResizableCanvas` | `pi/resizable-canvas.tsx` | Desktop panel handling horizontal resize drag and width clamping |
-| `MobilePanel` | `pi/right-panel-launcher.tsx` | Mobile overlay sheet with backdrop click-to-close |
-| `RightPanelLauncher` | `pi/right-panel-launcher.tsx` | Header launcher rendering `TabsSubtle` with notification badges |
-| `WorkspacePanelContent` | `pi/workspace-panel.tsx` | Tree and file preview with 640px split layout |
-| `ArtifactsPanelContent` | `pi/artifacts-panel.tsx` | Reuses workspace viewer scoped to `agent-workspace/artifacts/` |
-| `SettingsDialog` | `pi/settings-dialog.tsx` | Modal dialog hosting settings sidebar and pane views |
-| `ItemRow` | `primitives/item-row.tsx` | Uniform row primitive for toggles, selects, and status displays |
-| `DiscreteTabs` | `primitives/discrete-tab.tsx` | Inline tab row with smooth CSS grid label expand transitions |
-| `SettingsPane` | `primitives/settings-pane.tsx` | Standard settings header layout with title, description, and commit button |
 
 ## How it works
 
-### 1. Layout system and responsive breakpoints
+### Shell layout
 
-Layout behavior is driven by constants in `packages/hax-design/src/lib/layout-constants.ts`:
+The rendered shell: floating header pills, the transcript column, and the right panel with its three discrete tabs.
 
-| Constant | Value | Purpose |
+![Fleet Pi shell with Pi Resources panel open](../../images/web-resources-panel.png)
+
+`ChatWorkspaceLayout` is a two-row CSS grid (`grid-rows-[auto_1fr]`, `h-svh`, `overflow-hidden`). The header is its own row with three columns (`grid-cols-[auto_1fr_auto]`), which lets tab tooltips extend downward over the content row without clipping: the header carries `CHAT_HEADER_LAYER_CLASS` (`relative z-10 overflow-visible`).
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│ AccountMenu        SessionControls          RightPanelLauncher   │  header row
+├───────────────────────────────────┬──────────────────────────────┤
+│ Chat column                       │ Right panel (resizable)      │
+│  MessageList (transcript)         │  header: icon + title + ⟳ ×  │
+│  InputBar (mode, model, send)     │  Pi Resources / Workspace /  │
+│                                   │  Artifacts                   │
+└───────────────────────────────────┴──────────────────────────────┘
+```
+
+The root sets three CSS variables so fixed-position mobile surfaces align to the header: `--chat-chrome-top` (`CHAT_CHROME_TOP_PX` = 12 + 36 + 8 = 56), `--chat-header-height` (36), `--chat-header-top` (12). Test hooks: `data-testid="chat-shell"`, `"chat-header"`, `"chat-column"`.
+
+```mermaid
+graph TD
+    Route["apps/web routes/index.tsx"]
+    Route --> Provider["RightPanelProvider"]
+    Provider --> Layout["ChatWorkspaceLayout"]
+    Layout --> Header["header: AccountMenu / SessionControls / RightPanelLauncherFromContext"]
+    Layout --> Column["chat column: FleetPiAgentChat"]
+    Layout --> Shell["RightPanelShell"]
+    Shell --> Mobile["MobilePanel (below 960px)"]
+    Shell --> Canvas["ResizableCanvas (960px and up)"]
+    Mobile --> Registry["getRightPanelDefinition"]
+    Canvas --> Registry
+    Registry --> Panels["Resources / Workspace / Artifacts content"]
+```
+
+### Breakpoint and panel width
+
+Two media-query constants in `packages/hax-design/src/lib/layout-constants.ts` split desktop from mobile at 960px: `DESKTOP_PANEL_HIDDEN_FLEX` (`hidden min-[960px]:flex`) on `ResizableCanvas`, and `DESKTOP_PANEL_ONLY` (`min-[960px]:hidden`) on `MobilePanel` and its backdrop. Below 960px the panel becomes a fixed overlay anchored at `top-[var(--chat-chrome-top)] right-3 bottom-3` with `PANEL_OVERLAY_CLASS`.
+
+Width comes from `apps/web/src/lib/pi/use-chat-shell-state.ts`, seeded by `readStoredResourceCanvasWidth()` and clamped through `packages/hax-design/src/lib/canvas-utils.ts`. `getResourceCanvasMaxWidth()` is `max(320, floor(innerWidth × RESOURCE_CANVAS_VIEWPORT_RATIO))`, `clampResourceCanvasWidth()` bounds 320 to that maximum, and the value persists in `localStorage` under `fleet-pi-resource-canvas-width`. Dragging uses `startHorizontalResize` from `packages/hax-design/src/lib/horizontal-resize.ts`; a viewport resize re-clamps the stored width.
+
+`RESOURCE_CANVAS_VIEWPORT_RATIO` is `0.5`, so the panel opens at half the viewport and cannot be dragged wider than half. `DESIGN.md` and `packages/hax-design/ARCHITECTURE.md` describe 50% default with a 70% maximum; the code implements one 0.5 ratio for both. Treat the code as authoritative.
+
+`ResizableCanvas` animates `x` from `width` to 0 over 0.2s ease-in-out and becomes instant under `useReducedMotion()`. Its resize handle is a 2px button (`data-testid="pi-resources-resize-handle"`); header refresh and close buttons use `PANEL_HEADER_ICON_BUTTON_CLASS` plus `HIT_AREA_EXPAND_DENSE_CLASS`.
+
+## Right panel tabs
+
+Tabs live in `RIGHT_PANEL_REGISTRY` (`packages/hax-design/src/components/fleet-pi/layout/right-panel-registry.tsx`). `RightPanelLauncher` renders them through `TabsSubtle` with `variant="pill"`; clicking the active tab closes the panel.
+
+| Panel id | Title | Icon | `data-testid` (canvas / mobile) | Loading flag | Refresh |
+| --- | --- | --- | --- | --- | --- |
+| `resources` | Pi Resources | `Library` | `pi-resources-canvas` / `pi-resources-mobile-panel` | `resourcesLoading` | `refreshResources` |
+| `workspace` | Workspace | `Folder` | `pi-workspace-canvas` / `pi-workspace-mobile-panel` | `workspaceLoading` | `refreshWorkspace` |
+| `artifacts` | Artifacts | `Package` | `pi-artifacts-canvas` / `pi-artifacts-mobile-panel` | `workspaceLoading` | `refreshWorkspace` |
+
+The launcher badges `resources` with the total Pi resource count and `artifacts` with a recursive file count under `agent-workspace/artifacts` (`findWorkspaceNode` and `countWorkspaceFiles` in `packages/hax-design/src/components/fleet-pi/pi/shared.tsx`). `ArtifactsPanelContent` is a thin wrapper: it computes `getArtifactsScopePath(workspace.root)` and passes `scopePath`, `scopeLabel="artifacts"`, `treeTestId="artifacts-tree"`, and empty-state copy into the same `WorkspacePanelContent` the Workspace tab uses. There is no separate artifacts API.
+
+**Pi Resources** renders `ResourceChipSection` groups from `getResourceGroups(resources, workspace)` (skills, prompts, extensions, packages, themes, agents files), each chip carrying activation state (`active`, `staged`, `reload-required`). **Workspace** renders a tree plus a Markdown preview: above 640px (`WORKSPACE_SPLIT_MIN_WIDTH_PX`) a two-column grid with a draggable split persisted under `fleet-pi-workspace-tree-width`, below that a stack; a Daytona 403 detected by `isDaytonaNotConnectedError` renders a "Daytona not connected" notice instead of the raw error.
+
+### Right panel context
+
+`RightPanelProvider` wraps three separate contexts so a consumer re-renders only for the slice it reads. `useChatPanelDataContext()` carries chat state (`mode`, `models`, `queue`, `resources*`, `selectedModelKey`, `status`, `activityLabel`, `planLabel`, `rightPanel`/`setRightPanel`). `useWorkspaceTreeContext()` carries the tree, loading and error state, `loadWorkspaceFile`, `selectedWorkspacePath`, `openWorkspacePath`, and `refreshWorkspace`. `useSettingsActionsContext()` carries `settings`, `saveSettings`, providers and their mutation callbacks, `modelCatalog`, `onDiscoverModels`, `themePreference`, and `loadSandboxStatus`. `useRightPanelContext()` merges all three and is documented in the file as a compatibility shim; `apps/web/src/lib/pi/use-right-panel-context-value.ts` builds the slices from route state.
+
+## Chat wrappers
+
+`FleetPiAgentChat` (`packages/hax-design/src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx`) overrides three `AgentChat` slots: `TextRenderer` becomes `GenerativeTextRenderer` from `packages/hax-design/src/components/openui/inline-renderer.tsx`, `InputBar` becomes `StableInputBarSlot` (a context-backed adapter that keeps composer identity stable across renders), and `ToolRenderer` becomes `FleetPiToolRenderer`.
+
+`FleetPiInputBar` adds `ModeSelector` (from `CHAT_MODES`: Agent, Plan, Harness) and `ModelPicker` as `leftActions`, and `ChatStopControl` as `rightActions`. It maps `"streaming"` to `"ready"` for the composer so the composer does not disable itself mid-stream, honors `onLocalSlashSubmit` (returning `true` skips the agent), and forwards `onSlashCommandSelect`. `withFleetPiSuggestionStyles` normalizes array or object suggestions and applies `SUGGESTION_LIST_CLASS` / `SUGGESTION_ITEM_CLASS`.
+
+`FleetPiToolRenderer` intercepts four cases before delegating to the generic `ToolRenderer`: `tool-Edit`/`tool-Write` render `EditTool` with `onFilePathClick` wired to `openWorkspacePath`; `tool-workspace_write` renders `WorkspaceWriteToolRenderer` with `onOpenPath`; `tool-Read` with a resolvable path renders `GenericTool` with a clickable subtitle; everything else falls through. Path resolution lives in `packages/hax-design/src/lib/workspace-path-nav.ts`, which also decides whether a path belongs to the `artifacts` or `workspace` tab.
+
+## Settings dialog model
+
+`SettingsDialog` follows shadcn sidebar-13: a `SidebarProvider`/`Sidebar` nav with icon+label items, a breadcrumb header, a `DiscreteTabs` strip that replaces the sidebar on small screens, and a `ScrollArea` holding one pane.
+
+| id | Title | Pane |
 | --- | --- | --- |
-| `CHAT_PANEL_BREAKPOINT_PX` | `960` | Switches right panel between desktop inline and mobile overlay |
-| `WORKSPACE_SPLIT_MIN_WIDTH_PX` | `640` | Minimum width required to split workspace tree and file preview |
-| `CHAT_HEADER_HEIGHT_PX` | `36` | Height of the floating header pill controls |
-| `CHAT_HEADER_OFFSET_PX` | `12` | Top margin placing the floating header over the transcript |
-| `CHAT_MOBILE_PANEL_GAP_PX` | `8` | Spacing below header before mobile overlay begins |
-| `CHAT_CHROME_TOP_PX` | `56` | Calculated top anchor (`12 + 36 + 8`) for mobile overlays |
-| `RESOURCE_CANVAS_VIEWPORT_RATIO` | `0.5` | Default width ratio (50% viewport width) when opening desktop panel |
+| `appearance` | Appearance | `PersonalizationSection` (theme preference) |
+| `sandbox` | Sandbox | `SandboxProviderSection` (Daytona key, runtime status) |
+| `providers` | Providers | `ProviderCredentialsSection` (search, inline add-provider drill-down) |
+| `llm-models` | LLM Models | `ModelDefaultsSection` (curated list, discovery) |
+| `skills` | Skills | `ResourcesSection` with `scope="skills"` |
+| `agent-loop` | Agent loop | `AgentLoopSection` (compaction, retry, delivery) |
+| `pi-harness` | Pi Harness | `ResourcesSection` with `scope="harness"` |
 
-#### Desktop viewports (≥960px)
-The right panel renders inside `ResizableCanvas` directly adjacent to the chat column. It defaults to 50% of viewport width and is resizable via a drag handle on its left border. Resizing logic in `src/lib/canvas-utils.ts` and `src/lib/horizontal-resize.ts` clamps panel width between a minimum of 320px and a maximum of 70% of viewport width (`Math.floor(window.innerWidth * 0.7)`). Width preferences persist in localStorage under the key `fleet-pi-resource-canvas-width`.
+`settingsSectionPanes(form)` in `packages/hax-design/src/components/fleet-pi/pi/settings/settings-dialog-panes.tsx` maps each id to its pane factory. `useSettingsForm` composes `useResourcesForm` (package source rows, parse errors, dirty detection, revert) and `useModelDefaultsForm` (filter, discovered models, `enabledModels` edits, `commitModelSettings`).
 
-#### Mobile viewports (<960px)
-`ResizableCanvas` is hidden using Tailwind utility `hidden min-[960px]:flex`. Instead, `RightPanelShell` mounts `MobilePanel`, rendering an overlay dialog sheet anchored at `top-[var(--chat-chrome-top)]` with a width of `min(360px, calc(100vw - 1.5rem))`, elevation `shadow-lg`, and a dimmed backdrop.
+**Saving.** Saves go through `saveSettings(update)` from the settings-actions context, wired by `apps/web` to `PATCH /api/chat/settings` (`apps/web/src/routes/api/chat/settings.ts`; body validated by `ChatSettingsUpdateRequestSchema`). Resource and model panes show `SettingsCommitActions` (revert + Commit) only while dirty, and `saveSection` sends the narrowed update from `modelSettings()` or `resourceSettings()`. `AgentLoopSection` auto-saves per switch or select, and model enable/disable plus add/remove commit through `commitModelSettings` without pressing Commit. Providers and Sandbox call `onUpdateProvider` / `onRemoveProvider`, which hit the provider APIs rather than the settings PATCH.
 
-### 2. Quiet Chrome rules
+**Closing with unsaved work.** `handleOpenChange` calls `form.requestCloseSettings()`. The result is `"wait"` while a model save is in flight, `"close"` when nothing is dirty or the silent model commit succeeded, and `"discard-prompt"` when a resource draft is dirty, opening the nested `AlertDialog`, which nests under `Dialog` so Base UI tracks the topmost dialog for Esc.
 
-The shell avoids marketing gradients, heavy IDE toolbars, and visual noise:
-- **Idle vs. active states:** Floating header pills (`ChromePillButton`) and right-panel launchers use `bg-sidebar` and `text-foreground/55` at rest. When active or hovered, they lift to `bg-background` and `text-foreground/75` with `shadow-sm`.
-- **Chroma-zero neutral base:** All surfaces adhere to neutral OKLCH values with zero chroma. Warm or cream washes are strictly forbidden.
-- **Scoped action blue:** The blue accent (`#3b82f6` light, `#60a5fa` dark) is confined entirely to chat input actions (send button and input focus outline). It never appears in header pills, panel tabs, or settings dialog navigation.
-- **Layer stacking:** The header uses `CHAT_HEADER_LAYER_CLASS` (`relative z-10 overflow-visible`), floating above the message transcript so tooltips and dropdown menus extend downward naturally.
+## Key abstractions
 
-### 3. Right panel architecture and context splitting
+`packages/hax-design/src/components/fleet-pi/primitives/` holds `ChromePillButton` (chrome pill classes plus active/inactive variant), `DiscreteTabs`/`DiscreteTabTrigger` (controlled or uncontrolled, `size` `default`/`compact`, icon, optional badge, arrow-key nav, label expansion via `packages/hax-design/src/components/fleet-pi/primitives/discrete-tab.css` grid `0fr → 1fr`), `ItemRow` and `RowSurface` (`tone` default/muted/inset/dashed, `padding` sm/md/lg, `interactive` true/lift/false), `SettingsPane` and `SettingsCommitActions`, and `CenteredLoader`. `packages/hax-design/src/components/fleet-pi/ui-error-boundary.tsx` exports `UiErrorBoundary`; routes wrap the chat column and the right panel separately.
 
-State is managed by `RightPanelProvider` (`layout/right-panel-context.tsx`), which separates concerns across three sub-contexts:
-1. `ChatPanelDataContext`: Active panel selection (`resources`, `workspace`, `artifacts`, or `null`), chat mode, active models, queue state, and resource fetch triggers.
-2. `WorkspaceTreeContext`: File tree data, active file preview loading, and path navigation.
-3. `SettingsActionsContext`: Provider list, credentials status, settings persistence (`PATCH /api/chat/settings`), and theme preference.
+## Integration points
 
-#### Panel registry
-`RIGHT_PANEL_REGISTRY` (`layout/right-panel-registry.tsx`) defines the three panels:
-- **Pi Resources (`resources`):** Lists installed and active Pi resources grouped into Skills, Prompts, Extensions, Themes, Packages, and committed Agent configurations.
-- **Workspace (`workspace`):** Full project file explorer and read-only viewer. On widths ≥640px, it splits into a collapsible file tree and a code viewer.
-- **Artifacts (`artifacts`):** Reuses the workspace viewer components but scopes the root node to `agent-workspace/artifacts/` using utilities in `pi/artifacts-utils.ts`, filtering specifically for agent outputs (`reports/`, `datasets/`, `traces/`, `diagrams/`).
-
-#### Cross-surface navigation from chat
-When an agent edits or reads a file, `FleetPiToolRenderer` extracts the file path. Clicking the path invokes `openWorkspacePath(rawPath)`. The path normalizer in `src/lib/workspace-path-nav.ts` inspects the destination:
-- Paths under `agent-workspace/artifacts/` switch the active panel to `artifacts` and select the target file.
-- All other project files switch the active panel to `workspace` and select the target file.
-
-### 4. Settings dialog and configuration sections
-
-`SettingsDialog` (`pi/settings-dialog.tsx`) implements the shadcn sidebar-13 pattern:
-- **Sidebar navigation:** Left-hand icon list defined in `SETTINGS_SECTIONS`:
-  - `appearance`: Light, dark, or system theme switcher.
-  - `sandbox`: Daytona BYOK sandbox key configuration and volume status.
-  - `providers`: Configured LLM providers with inline credentials drill-down (`use-provider-credentials-controller.ts`).
-  - `llm-models`: Curated model selection, default model assignment, and enabled-model pattern matching.
-  - `skills`: View installed and committed skills.
-  - `agent-loop`: Execution parameters, turn timeouts, max iterations, and context budgets.
-  - `pi-harness`: Evaluation and test harness settings.
-- **Auto-save and dirty checking:** Changes are tracked by `useSettingsForm()`. Switching tabs or attempting to close with uncommitted edits triggers an `AlertDialog` confirmation prompt.
-
-### 5. Fleet Pi primitives
-
-- `ItemRow` (`primitives/item-row.tsx`): Consistent 3-slot container (`icon`, `title` + `subtitle`, `trailing` control) used across all settings panes and resource lists.
-- `DiscreteTabs` (`primitives/discrete-tab.tsx`): Floating inline tab strip. An active tab smoothly expands its text label via CSS grid interpolation (`0fr -> 1fr` over 220ms) while inactive tabs show icons only with hover tooltips.
-- `RowSurface` (`primitives/surface.tsx`): Structural surface component applying `fleetPiRowSurface` CVA tokens with 4px border radius, subtle hairlines, and hover lift.
-- `SettingsPane` (`primitives/settings-pane.tsx`): Section layout enforcing standard header typography, descriptive subtext, and aligned commit/revert action buttons (`SettingsCommitActions`).
-
-## Key source files
-
-| File | Responsibility |
-| --- | --- |
-| `packages/hax-design/src/components/fleet-pi/layout/chat-workspace-layout.tsx` | Outer shell grid and CSS variables |
-| `packages/hax-design/src/components/fleet-pi/layout/chat-header.tsx` | Floating pill header chrome and menus |
-| `packages/hax-design/src/components/fleet-pi/layout/right-panel-context.tsx` | Split Context architecture for shell data |
-| `packages/hax-design/src/components/fleet-pi/layout/right-panel-registry.tsx` | Registry definitions for Resources, Workspace, and Artifacts |
-| `packages/hax-design/src/components/fleet-pi/pi/resizable-canvas.tsx` | Drag-to-resize desktop panel |
-| `packages/hax-design/src/components/fleet-pi/pi/right-panel-launcher.tsx` | TabsSubtle launcher and mobile overlay sheet |
-| `packages/hax-design/src/components/fleet-pi/pi/settings-dialog.tsx` | Multi-section Settings modal dialog |
-| `packages/hax-design/src/components/fleet-pi/primitives/item-row.tsx` | Standardized row component |
-| `packages/hax-design/src/components/fleet-pi/styles/tokens.ts` | Design token classes and CVA surfaces |
+`apps/web` supplies every value the shell renders. `apps/web/src/routes/index.tsx` mounts the shell and the settings dialog; `apps/web/src/lib/pi/use-chat-shell-state.ts` owns panel width and the open tab; `apps/web/src/lib/pi/use-right-panel-context-value.ts` builds the three context slices; `apps/web/src/lib/pi/use-chat-workspace-header.tsx` composes the header controls. The shell exports no data-fetching code of its own.
 
 ## Entry points for modification
 
-- **Adding a right panel:** Register a new panel key in `RIGHT_PANEL_REGISTRY` (`layout/right-panel-registry.tsx`), add its launcher tab in `right-panel-launcher.tsx`, and export its content component from `src/components/fleet-pi/pi/`.
-- **Adding a settings section:** Add an entry to `SETTINGS_SECTIONS` in `pi/settings-sections.ts`, create the pane view in `pi/config-panel/sections/`, and map it in `pi/settings/settings-dialog-panes.tsx`.
-- **Modifying layout dimensions:** Update breakpoints or header dimensions in `packages/hax-design/src/lib/layout-constants.ts`.
-- **Styling primitives:** Adjust CVA definitions or class tokens in `src/components/fleet-pi/styles/tokens.ts`.
+- New right-panel tab: add the id to `RightPanel` in `packages/hax-design/src/lib/canvas-utils.ts`, then to `RIGHT_PANEL_REGISTRY` in `packages/hax-design/src/components/fleet-pi/layout/right-panel-registry.tsx`, then to the `tabs` array in `packages/hax-design/src/components/fleet-pi/pi/right-panel-launcher.tsx`.
+- New settings section: add an id and icon to `SETTINGS_SECTIONS` in `packages/hax-design/src/components/fleet-pi/pi/settings-sections.ts`, add a pane factory to `settingsSectionPanes`, extend `SettingsSectionId`.
+- New header control: extend `packages/hax-design/src/components/fleet-pi/layout/chat-header.tsx` and compose it in `apps/web/src/lib/pi/use-chat-workspace-header.tsx`.
+- Chrome change: edit the class strings in `packages/hax-design/src/components/fleet-pi/styles/tokens.ts` rather than individual components.
 
-## Related links
+## Key source files
 
-- [hax-design](packages--hax-design)
-- [Agent elements](packages--hax-design--agent-elements)
-- [OpenUI renderer](packages--hax-design--openui)
-- [pi-protocol](packages--pi-protocol)
-- [Web frontend](apps--web--frontend)
-- [Architecture](overview--architecture)
+| File | Contents |
+| --- | --- |
+| `packages/hax-design/src/components/fleet-pi/layout/chat-workspace-layout.tsx` | Shell grid and CSS variables |
+| `packages/hax-design/src/components/fleet-pi/layout/right-panel-context.tsx` | Provider and narrowed hooks |
+| `packages/hax-design/src/components/fleet-pi/layout/right-panel-registry.tsx` | Tab definitions and renderers |
+| `packages/hax-design/src/components/fleet-pi/pi/resizable-canvas.tsx` | Desktop panel frame, resize handle, refresh/close |
+| `packages/hax-design/src/components/fleet-pi/pi/right-panel-launcher.tsx` | `TabsSubtle` launcher, badges, `MobilePanel` |
+| `packages/hax-design/src/components/fleet-pi/pi/settings-dialog.tsx` | Dialog shell and discard flow |
+| `packages/hax-design/src/components/fleet-pi/pi/settings/use-settings-form.ts` | Draft, tabs, save orchestration |
+| `packages/hax-design/src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx` | Slot overrides into `AgentChat` |
+| `packages/hax-design/src/components/fleet-pi/styles/tokens.ts` | Chrome, panel, suggestion, hit-area tokens |
+
+## Related pages
+
+- [hax-design](packages--hax-design) · [agent-elements](packages--hax-design--agent-elements) · [OpenUI](packages--hax-design--openui)
+- [Settings and providers](features--settings-and-providers) · [Resource browser](features--resource-browser) · [Workspace memory](features--workspace-memory)

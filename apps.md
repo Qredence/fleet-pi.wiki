@@ -2,95 +2,60 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi has one deployable unit, `apps/web`. The repository centers on a web workspace that combines a TanStack Start full-stack web application with the Pi coding agent, deployed as a Cloudflare Worker.
+Fleet Pi ships one deployable application. Everything else in the repository is a library, a data directory, or tooling.
 
-## Purpose
-
-Fleet Pi exposes agent-driven coding capabilities to developers through a web browser. The application provides HTTP and streaming endpoints, serves the frontend client bundle, manages conversational transcripts, and coordinates external sandboxes and database state.
-
-## Deployable Units
-
-Fleet Pi defines one deployable unit:
-
-| Unit | Path | Runtime Target | Primary Role |
-| --- | --- | --- | --- |
-| **Fleet Pi Web App** | `apps/web` | Cloudflare Workers (`workerd`) / Node.js | Serves the full-stack TanStack Start application, user-facing UI, REST and streaming chat APIs, workspace endpoints, and the `UserPiDurable` Durable Object transcript runtime. |
-
-### `apps/web` (the primary workspace)
-
-`apps/web` is the core application package. Built on TanStack Start (React 19 + TanStack Router), it runs in production as a Cloudflare Worker governed by `apps/web/wrangler.jsonc`. In local development, it can run directly under Node.js via Vite.
-
-Responsibilities include:
-- Serving server-rendered HTML shells and static frontend client assets.
-- Hosting the user-facing chat interface, sidebar, settings dialogs, and workspace explorer using UI components from `@workspace/hax-design`.
-- Handling all API routes under `/api/chat/*`, `/api/workspace/*`, `/api/sandbox/*`, `/api/auth/*`, and `/api/webhooks/*`.
-- Hosting `UserPiDurable`, a Cloudflare Durable Object backed by SQLite that manages user transcripts, turn gates, and conversational forks.
-- Enforcing per-request resource scoping (`apps/web/src/lib/runtime/request-scope.ts`) to avoid leaking connection pools across requests on Cloudflare Workers.
-- Enforcing edge rate limits (`apps/web/src/lib/deployment/edge-rate-limit.ts`) before chat and auth handlers run.
-
-For a full breakdown of the directory layout, routes, and lifecycles, see the [Web app](web/index.md) documentation.
-
-## Key Abstractions
-
-| Abstraction | Source Location | Description |
+| Path | Package name | Role |
 | --- | --- | --- |
-| Worker Entry | `apps/web/src/server.ts` | The entry point for Cloudflare Workers. Manages edge rate limiting, per-request scopes, and Durable Object re-exports. |
-| Chat Handlers | `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Plain request handlers (post-chat, abort, fork, new, question, resume, run, runs, session, sessions) invoked directly by route files. |
-| Request Scope | `apps/web/src/lib/runtime/request-scope.ts` | Uses `AsyncLocalStorage` to isolate database pools and environment bindings per request on Cloudflare Workers. |
-| UserPiDurable | `apps/web/src/lib/pi/durable/user-pi-durable.ts` | Cloudflare Durable Object class providing persistent SQLite transcript storage and turn concurrency control. |
+| `apps/web/` | `web` | TanStack Start app: file routes, streaming chat API, Pi runtime integration, hosted Durable Object, workspace and sandbox APIs, Cloudflare Worker entry |
+| `packages/hax-design/` | `@workspace/hax-design` | Every React component in the product |
+| `packages/pi-protocol/` | `@workspace/pi-protocol` | Wire types, Zod schemas, provider catalog, OpenUI prompt. No React |
 
-## How It Works
+`pnpm-workspace.yaml` lists exactly three workspaces: `apps/web`, `packages/hax-design`, and `packages/pi-protocol`. Adding a new app means adding it there and giving it its own build target.
+
+## The one app
+
+`apps/web` is both the browser bundle and the server. Its routes serve the chat shell, the `/api/chat` stream, the settings and provider catalogs, and the workspace browser. On Cloudflare it also exports the `UserPiDurable` Durable Object class, so the same Worker script owns both the HTTP surface and each user's transcript storage.
 
 ```mermaid
-graph TD
-    subgraph apps_web [apps/web on Cloudflare Workers]
-        ClientReq[Browser Request] --> WorkerEntry[apps/web/src/server.ts]
-        WorkerEntry --> RateLimit[enforceNamedEdgeRateLimit]
-        RateLimit --> ScopeWrap[runInRequestScope + bindWorkerEnv]
-        ScopeWrap --> TanStackEntry[TanStack Start Server Entry]
-        TanStackEntry --> WebRoutes[apps/web/src/routes/]
-        WebRoutes --> PostChatRoute[/api/chat Route]
-        PostChatRoute --> PostChatHandler[postChatHandler]
-    end
-
-    PostChatHandler --> RuntimeSelection{Deployment & Session Type}
-    RuntimeSelection -->|Cloudflare & durable:*| UserPiDO[UserPiDurable Durable Object]
-    RuntimeSelection -->|Local or JSONL| PiEngine[handleChatTurn: Pi AgentSessionRuntime]
+graph LR
+    Web["apps/web"]
+    Hax["@workspace/hax-design"]
+    Protocol["@workspace/pi-protocol"]
+    Pi["@earendil-works/pi-coding-agent"]
+    Durable["@earendil-works/pi-durable"]
+    Web --> Hax
+    Web --> Protocol
+    Hax --> Protocol
+    Web --> Pi
+    Web --> Durable
 ```
 
-When an HTTP request enters the Worker:
-1. **Edge Inspection**: Edge rate limiting runs before any application handlers execute (`FLEET_PI_CHAT_START` and `FLEET_PI_SIGN_IN`).
-2. **Scoping**: The request is wrapped in `runInRequestScope` and the Worker `env` is bound for the request.
-3. **Dispatching**: TanStack Start maps file-based routes in `apps/web/src/routes/` to HTTP verbs and calls the matching handler in `apps/web/src/lib/pi/chat-runtime/handlers/`. There is no separate router or dispatcher layer.
+The dependency arrows only point one way for UI: `apps/web` imports `@workspace/hax-design` through its export map, and `hax-design` imports `@workspace/pi-protocol`. Server code in `apps/web/src/lib` imports the protocol package but never the component package.
 
-## Integration Points
+## Not an app: `apps/codex-security`
 
-- **Shared Protocol**: Wire types and validation schemas come exclusively from `packages/pi-protocol` (`packages/pi-protocol/src/chat-protocol.ts` and `packages/pi-protocol/src/chat-protocol.zod.ts`).
-- **Shared UI Layer**: All React UI components are packaged in `packages/hax-design`. `apps/web` only renders and composes components; it never implements local UI primitives.
-- **Database & Auth**: The application interacts with Neon Postgres via `apps/web/src/lib/db/` using the non-owner role `fleet_pi_app` with forced Row Level Security (`FORCE ROW LEVEL SECURITY`). Authentication is mediated by `apps/web/src/lib/auth/chat-api-auth.ts`.
-- **Sandbox Environment**: Per-user sandboxes provided by Daytona are managed through `apps/web/src/lib/daytona/`.
+`apps/codex-security/` exists in a working checkout but is not tracked. `.gitignore` ignores `codex-security/`, `git ls-files apps/codex-security` returns nothing, and its contents (`findings.json`, `coverage.json`, `report.md`, `scan-manifest.json`, `artifacts/`, `exports/`) are local security-scan output. Treat it as build residue: never import from it, never add it to `pnpm-workspace.yaml`, and never cite it as product code. If it shows up in a diff, something wrote scan artifacts into the tree.
 
-## Key Source Files
+## Running and building
 
-| File | Purpose |
+| Command | Scope |
 | --- | --- |
-| `apps/web/src/server.ts` | Cloudflare Worker entry point, rate limiting, request-scope lifecycle, and `UserPiDurable` export. |
-| `apps/web/wrangler.jsonc` | Cloudflare Workers configuration, bindings, compatibility date, and environment definitions. |
-| `apps/web/package.json` | Web application package manifest, scripts, and runtime dependencies. |
-| `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Core chat turn handler: validation, security filtering, and hosted vs local runtime selection. |
-| `apps/web/src/lib/runtime/request-scope.ts` | `AsyncLocalStorage` scoping mechanism preventing connection leaks across Cloudflare isolates. |
+| `pnpm --filter web dev` | Vite dev server on port 3000 (root `pnpm dev` proxies through Turborepo) |
+| `pnpm --filter web build` | `vite build`, Node-oriented SSR |
+| `pnpm build:cloudflare` | `FLEET_PI_TARGET=cloudflare vite build` for the Worker |
+| `pnpm --filter web test` | Vitest, then the Workers-runtime suite (`vitest.workers.config.ts`) |
+| `pnpm --filter web e2e` | Playwright specs under `apps/web/e2e/` |
 
-## Entry Points for Modification
+Root scripts wrap the same targets, so `pnpm build`, `pnpm test`, and `pnpm e2e` run the whole monorepo through Turborepo and currently resolve to `apps/web`.
 
-- **Adding a Chat Route**: Implement the endpoint logic in `apps/web/src/lib/pi/chat-runtime/handlers/` and register the matching handler in a new route file under `apps/web/src/routes/api/chat/`. Route files call handlers directly; no dispatcher needs updating.
-- **Modifying Worker Bindings**: Edit `apps/web/wrangler.jsonc` to declare bindings (e.g., rate limiters, KV, Durable Objects) and update `apps/web/src/server.ts` to expose them within `bindWorkerEnv`.
-- **Altering Rate Limit Policies**: Adjust `EDGE_RATE_LIMIT_RULES` and `rateLimitRuleForRequest` in `apps/web/src/lib/deployment/edge-rate-limit.ts`.
+## Pages
 
-## Related Links
+| Page | Covers |
+| --- | --- |
+| [Web app](web/index.md) | Route layout, `lib/` layout, Worker entry, Wrangler config, build targets, state boundary |
+| [Chat API](web/chat-api.md) | `POST /api/chat`, request validation, ownership, NDJSON streaming, sibling routes |
+| [Pi integration](web/pi-integration.md) | Runtime creation and TTL reuse, session files, settings sources, model selection |
+| [Durable hosting](web/durable-hosting.md) | `UserPiDurable`, hosted harness, sandbox port, tombstones, account erasure |
+| [Frontend](web/frontend.md) | Client composition, hooks, query client, slash commands, theme and panel state |
 
-- [Web app](web/index.md)
-- [Chat API](web/chat-api.md)
-- [Durable hosting](web/durable-hosting.md)
-- [Pi integration](web/pi-integration.md)
-- [Architecture](overview--architecture)
-- [Deployment](deployment)
+Related: [Architecture](overview--architecture) · [Chat runtime](systems--chat-runtime) · [Durable agent runtime](systems--durable-agent-runtime) · [hax-design](packages--hax-design) · [pi-protocol](packages--pi-protocol)

@@ -2,164 +2,174 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi delegates provider and model truth to Pi's `ModelRegistry` and `SettingsManager`. The app adds a credential catalog, native registration for user-added providers, a platform gateway fallback, and a curation layer that decides which models the composer may show. Nothing in the UI hard-codes a model list.
+Models in Fleet Pi come from Pi's `ModelRegistry` and `SettingsManager`, not from a hard-coded list in the UI. This page covers the provider identifiers, how a provider becomes available, how its models reach the composer versus Settings, and the compatibility shims around OpenAI-compatible endpoints.
 
 ## Purpose
 
-- Register every provider a user configured as a native Pi provider.
-- Resolve a `ChatModelSelection` to a concrete `Model` and thinking level.
-- Default a new session without falling back to Pi's per-provider hard-coded default.
-- Distinguish the reserved OpenAI Chat Completions slot from named instances and general custom providers.
-- Back authenticated deploys without BYOK through Neon AI Gateway.
-- Filter the composer through `enabledModels` while keeping the full catalog in Settings.
+A chat turn needs a provider, a credential, and a model id. The catalog layer resolves all three from the protocol-level provider catalog, the user's stored BYOK rows (or the platform Neon AI Gateway on hosted deploys), and the user's `enabledModels` patterns. Three rules apply throughout:
+
+- The composer picker lists only models the user added. The full registry catalog is Settings-only, requested with `scope=all`.
+- `enabledModels: []` is deny-all. Undefined or `/*` is allow-all.
+- The reserved OpenAI Chat Completions provider registers only its configured model ids, never a remote `/models` catalog.
 
 ## Directory layout
 
-| Path | Role |
-| --- | --- |
-| `packages/pi-protocol/src/provider-catalog.ts` | Provider ids, prefixes, env vars, scrub lists |
-| `packages/pi-protocol/src/model-patterns.ts` | Pattern matching and thinking-level suffix stripping |
-| `apps/web/src/lib/pi/runtime/model-catalog.ts` | Catalog loading, selection, defaults, application |
-| `apps/web/src/lib/pi/runtime/settings-bridge.ts` | Read and write settings, hot reload |
-| `apps/web/src/lib/pi/runtime/session-factory.ts` | Services creation, runtime auth, provider registration |
-| `apps/web/src/lib/pi/runtime/custom-provider-registry.ts` | `custom+` and named OCC registration |
-| `apps/web/src/lib/pi/runtime/openai-chat-completions-provider.ts` | Reserved OCC slot and gateway fallback |
-| `apps/web/src/lib/pi/runtime/neon-ai-gateway.ts` | Gateway capture, scrub, curated model ids |
-| `apps/web/src/lib/pi/runtime/discover-provider-models.ts` | Remote model discovery |
-| `apps/web/src/lib/pi/runtime/user-provider-secrets.ts` | Per-user BYOK resolution |
-| `apps/web/src/lib/pi/runtime/explicit-enabled-model-ids.ts` | Registration-time model id limits |
-| `apps/web/src/routes/api/chat/models.discover.ts` | `/api/chat/models/discover` |
+```text
+packages/pi-protocol/src/
+├── provider-catalog.ts      ids, env vars, auth type, custom-provider families
+├── model-patterns.ts        glob matching, thinking-level suffixes
+└── chat-protocol.ts         PiCustomProviderApi union
+
+apps/web/src/lib/pi/runtime/
+├── model-catalog.ts                     loadChatModels, applyModelSelection
+├── discover-provider-models.ts          per-provider model discovery
+├── openai-models-list.ts                GET {baseUrl}/models parsing
+├── openai-chat-completions-provider.ts  reserved OCC slot registration
+├── openai-chat-completions-url.ts       base URL normalization and SSRF guards
+├── openai-chat-completions-compat.ts    gateway compat flags
+├── custom-provider-registry.ts          custom+<slug> and OCC instance registration
+├── neon-ai-gateway.ts                   platform Gateway config and model ids
+├── provider-catalog.ts                  configured-provider status list
+├── provider-credential-bundle.ts        removable credential groups
+├── provider-preflight.ts                misrouted-token guard
+├── user-provider-secrets.ts             secret loading per environment
+├── remove-provider-bundle.ts            credential and settings removal
+├── fleet-default-project-settings.ts    code defaults, hosted package filtering
+├── gateway-settings-migration.ts        retires pre-Gateway defaults
+├── azure-provider-migration.ts          azure-openai-responses -> azure
+├── thinking-level.ts                    thinking-level normalization
+├── default-chat-model.ts                model choice for a model-less turn
+└── explicit-enabled-model-ids.ts        registration ids from patterns
+```
 
 ## Key abstractions
 
-| Term | Meaning |
-| --- | --- |
-| Provider id | Pi provider identifier such as `openai`, `google`, `amazon-bedrock` |
-| Reserved OCC slot | `openai-chat-completions`, the BYOK triple or gateway provider |
-| Named OCC instance | `openai-chat-completions+<slug>`, a user-added OpenAI-compatible backend |
-| Custom provider | `custom+<slug>`, any OpenAI, Anthropic, or Google-compatible endpoint |
-| Model key | `provider/modelId`, used by the picker and `enabledModels` |
-| Thinking level | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
-| Scope | `enabled` for the composer, `all` for Settings curation |
+| Abstraction | Location | Behavior |
+| --- | --- | --- |
+| `PI_PROVIDER_CATALOG` / `KNOWN_PROVIDERS` | `packages/pi-protocol/src/provider-catalog.ts` | Settings credential surface: id, display name, env var, optional `authType` |
+| `INFRA_PROVIDER_IDS` | same | `daytona`, `daytona-target`, and the two OCC companion rows; excluded from credential UI |
+| `CREDENTIAL_UI_PROVIDERS` | same | `KNOWN_PROVIDERS` minus infra and OAuth-only entries; the removable set |
+| `PI_CUSTOM_PROVIDER_APIS` | same | `openai-completions`, `openai-responses`, `anthropic-messages`, `google-genai` |
+| `CUSTOM_PROVIDER_ID_PREFIX` | same | `custom+`; `toCustomProviderId(slug)` builds ids |
+| `OCC_INSTANCE_ID_PREFIX` | same | `openai-chat-completions+`; named instances keep their configured ids |
+| `normalizeCustomProviderInstance` | same | Defaults `api` to `openai-completions`, falls back from `modelIds` to `[modelId]` |
+| `isModelPatternEnabled` | `packages/pi-protocol/src/model-patterns.ts` | `undefined` allows all, `[]` denies all, otherwise any match |
+| `modelMatchesPattern` | same | Case-insensitive against `id`, `modelId`, `name`, `key`, `provider/modelId`; globs `*` and `?` |
+| `loadChatModels(context, { scope, userId })` | `model-catalog.ts` | `enabled` (default) or `all` |
+| `resolveAppAddedModelKeys` | same | The OCC slot's ids, each instance's ids, and exact `enabledModels` entries |
+| `discoverConfiguredProviderModels` | `discover-provider-models.ts` | `skip`, `unknown`, or `models` |
+| `resolveOpenAiChatCompletionsConfig` | `openai-chat-completions-provider.ts` | BYOK triple, else Neon AI Gateway |
+| `resolveDefaultChatModel` | `default-chat-model.ts` | Configured default with auth, else an authenticated enabled model, else throw |
 
 ## How it works
 
-### Provider ids and catalog
-
-`PI_PROVIDER_CATALOG` is the user-facing credential surface: Bedrock, OpenAI, OpenAI Chat Completions plus its base URL and model companions, Anthropic, Google Vertex, Google Gemini (`google`, `GEMINI_API_KEY`), Mistral, Groq, OpenRouter, Vercel AI Gateway, GitHub Copilot (OAuth), Ollama, Daytona, and Daytona target. `INFRA_PROVIDER_IDS` removes the sandbox and OCC companion entries from LLM credential UI.
-
-`PI_LLM_RUNTIME_PROVIDER_IDS` mirrors Pi's full runtime provider list. `PROVIDER_ENV_SCRUB_VAR_NAMES` covers every org key that must not back chat on Workers, including non-catalog Pi providers such as Hugging Face and Azure.
-
-### Native versus custom providers
-
-A custom provider instance stores `{ displayName, apiKey, baseUrl, api, modelIds }`. `api` is one of `openai-completions`, `openai-responses`, `anthropic-messages`, or `google-genai`; `toPiApi` maps the last to Pi's `google-generative-ai`.
-
-`listCustomProviderRegistrations` reads either the encrypted `pi_user_providers` table or the gitignored local file store, depending on `useLocalProviderStore(userId)`. Unreadable keys and rejected base URLs become `CustomProviderSkipReason` diagnostics instead of silently dropping the provider. `registerCustomProviders` then calls Pi's `registerProvider` for each instance; registration is idempotent and re-runs on hot reload.
-
-### OCC default slot and named instances
-
-`openai-chat-completions` is reserved. `registerOpenAiChatCompletionsProvider` resolves either a complete BYOK triple (`apiKey`, base URL, model id) or the Neon AI Gateway configuration. It registers only the configured model ids, never a remote `/models` catalog. Base URLs are validated by `assertSafeOpenAiCompatibleBaseUrl`; gateway hosts are detected by hostname so the 25,000 `max_tokens` cap and compatibility flags apply.
-
-A complete explicit BYOK triple wins over the gateway even when the model id matches a legacy platform id. Partial legacy leftovers are stripped so the gateway default applies.
-
-Named OCC instances keep the `openai-chat-completions+<slug>` id and are registered through `registerCustomProviders`, not the reserved slot.
-
-### Neon AI Gateway fallback
-
-`neon-ai-gateway.ts` captures `NEON_AI_GATEWAY_TOKEN` and `NEON_AI_GATEWAY_BASE_URL` into process memory once at services boot, then deletes the env vars so bash and tools cannot read them. Curated ids are `qwen35-122b-a10b` (default) and `gpt-oss-120b`. On a hosted deployment, an invalid gateway configuration throws after scrubbing rather than leaving a token in the environment. Hosted turns without OCC BYOK use this path.
-
-### Model registration
-
-`modelIdsForRegistration` combines stored ids with exact `provider/modelId` patterns. `enabledModels: []` registers nothing. A missing list or an allow-all pattern keeps stored ids. The reserved OCC slot and named instances are limited to their stored ids; other providers may add ids from exact patterns. Registration is capped at `MAX_REGISTERED_PROVIDER_MODELS` (256).
-
-`buildModelEntry` sets a 128k context window, text-only input, zero cost, and 32,000 max tokens, dropping to 25,000 with gateway compatibility flags on gateway OCC hosts.
-
-### Discovery
-
-`GET /api/chat/models/discover` takes a provider id. `discoverConfiguredProviderModels` routes:
-
-- `custom+<slug>` and named OCC ids: load stored ids and, for general custom providers, `GET {baseUrl}/models` when the API supports listing. Google uses `listGoogleGenaiModels`; OpenAI-compatible APIs use `listOpenAiCompatibleModels`.
-- Reserved OCC: return configured ids only, no remote call.
-- Everything else: `status: "skip"`.
-
-Discovery failures degrade to an empty remote list, never an exception.
-
-### Enabled-model patterns
-
-`enabledModels` is a list of exact or glob patterns matched case-insensitively against id, name, key, `provider/modelId`, and `provider/id`. `*` and `?` glob; a trailing `:<thinkingLevel>` is stripped only when the suffix names a real level. `undefined` allows all, `[]` denies all. The composer lists only added and enabled models; Settings uses `scope=all` to show the full registry catalog.
-
-### Thinking levels
-
-`normalizeChatThinkingLevel` accepts the seven levels. `loadChatModels` reports the settings default; `resolveModelSelection` returns the request's level; `applyModelSelection` calls `session.setThinkingLevel`. A model pattern may request a level via its suffix, but the suffix is not part of the model id.
-
-### Settings bridge and per-user secrets
-
-`loadChatSettings` merges effective Pi settings with persisted overrides and returns editable project settings, diagnostics, and update impact. `updateChatSettings` validates with `ChatPiSettingsUpdateSchema`, sanitizes resource paths to portable forms, persists to `.pi/settings.json` locally or `pi_user_settings` on Workers, then hot-reloads affected runtimes.
-
-Provider credentials never live in settings. `loadLlmProviderSecrets` reads decrypted BYOK rows on deployed surfaces and project environment variables locally. `applyRuntimeAuth` sets only configured providers on the `ModelRuntime`, deliberately avoiding a full provider sweep because each key change triggers an availability refresh. `session-factory.ts` scrubs `PROVIDER_ENV_SCRUB_VAR_NAMES` before services are built.
-
-The hosted durable path resolves a narrower model config in `apps/web/src/lib/pi/durable/durable-model-resolve.ts`: custom registrations, a built-in endpoint table for common providers, then OCC or gateway, all checked against the same enabled patterns.
-
-## Resolution flow
+### Resolution flow
 
 ```mermaid
-flowchart TD
-    A[ChatModelSelection or settings default] --> B{Provider id}
-    B -- custom+slug --> C[Look up registration]
-    B -- openai-chat-completions+slug --> C
-    B -- built-in provider --> D[ModelRuntime.getModel]
-    B -- openai --> D
-    D --> E{Available?}
-    E -- yes --> F[Model + thinking level]
-    E -- no, openai --> G[Search OCC ids with same model id]
-    G --> F
-    C --> H[configFromCustom model ids]
-    H --> F
-    A --> I{No selection}
-    I --> J[Settings default]
-    J --> K[Resolve server default]
-    K --> L{Authenticated model with auth?}
-    L -- no --> M[NoChatModelAvailableError]
-    L -- yes --> F
-    N[OCC config] --> O{BYOK triple?}
-    O -- yes --> P[Reserved OCC provider]
-    O -- no --> Q[Neon AI Gateway]
-    Q --> P
-    P --> F
+graph TD
+    Req["GET /api/chat/models?scope="] --> Services["createSessionServices"]
+    Services --> Auth["applyRuntimeAuth: loadLlmProviderSecrets"]
+    Auth --> Byok{"Deployed runtime?"}
+    Byok -->|yes| Rows[("pi_user_providers BYOK rows")]
+    Byok -->|no| Env["process env LLM keys"]
+    Auth --> Register["registerOpenAiChatCompletionsProvider"]
+    Auth --> Custom["registerCustomProviders"]
+    Register --> Gateway{"BYOK triple complete?"}
+    Gateway -->|no, hosted| Neon["Neon AI Gateway config"]
+    Gateway -->|yes| Triple["Configured OCC ids"]
+    Neon --> Registry[("Pi ModelRegistry")]
+    Triple --> Registry
+    Custom --> Registry
+    Registry --> Scope{"scope"}
+    Scope -->|all| Settings["Full catalog for Settings"]
+    Scope -->|enabled| Picker["Added keys AND enabledModels match"]
 ```
+
+`createSessionServices` scrubs org LLM env vars on deployed runtimes after capturing the Gateway config in memory, so bash and tools cannot read them while OCC registration still works. `applyRuntimeAuth` sets runtime keys only for providers the user actually configured and clears stale runtime keys. It never calls `modelRuntime.refresh({ providers })` over the whole Pi catalog, because that scan walks every provider and can hang on one whose credentials are absent.
+
+### Provider ids and families
+
+`packages/pi-protocol/src/provider-catalog.ts` is the authority for ids. Two prefixes matter. `custom+<slug>` is a general custom provider registered through Pi's native `registerProvider`/`composeModelProvider` and reusing `pi_user_providers` rows; `allocateProviderId` appends `-2`, `-3`, and so on, then a timestamp suffix, when a slug is taken. `openai-chat-completions+<slug>` is a named OCC instance, while the reserved `openai-chat-completions` id stays the default/Gateway slot.
+
+`PI_LLM_RUNTIME_PROVIDER_IDS` lists the full Pi provider set whose ids can pick up org credentials. `PROVIDER_ENV_SCRUB_VAR_NAMES` includes their env vars plus Fleet extras and the Daytona keys, and an integrity test fails if the two lists diverge from Pi's `env-api-keys.ts`.
+
+### The composer picker versus the Settings catalog
+
+`loadChatModels` computes both views from one pass over `getAvailable()`. `scope: "all"` returns the whole catalog for Settings curation. `scope: "enabled"` (the default) keeps a model only when its key is in `resolveAppAddedModelKeys` and it passes `enabledModels`.
+
+`resolveAppAddedModelKeys` deliberately ignores glob patterns. A pattern like `openai/*` enables models but does not add them to the picker, which shows only what the user registered: the reserved OCC slot, each instance's model ids, and exact `provider/model` patterns that resolve to an available model.
+
+If the configured default is missing from the filtered list and no available model shares its id, `loadChatModels` prepends an unavailable entry so the UI can show what settings point at. `pickSelectedChatModel` prefers an exact available match, then an OCC equivalent for an `openai` default, then a Bedrock region-family match, then any available model.
+
+`isModelPatternEnabled` defines the deny-all rule: `undefined` allows everything, `[]` denies everything, otherwise at least one pattern must match. `isAllowAllEnabledModels` treats a missing value or a `/*` entry as allow-all, and `apps/web/src/lib/pi/runtime/project-settings-merge.ts` strips an allow-all value before persisting. `apps/web/src/lib/pi/__tests__/resource-expectations.test.ts` keeps `.pi/settings.json` untracked so `defaultProvider`, `defaultModel`, and `enabledModels` are never committed.
+
+### OCC, Gateway, and compatibility
+
+`resolveOccByokConfig` needs an API key plus a base URL and model id from the user store or env. When both a complete BYOK triple and a Gateway config exist, the triple wins: `hasExplicitOccByok` in `user-provider-secrets.ts` checks all three rows, and `gateway-settings-migration.ts` only deletes legacy defaults when no explicit triple exists.
+
+The Gateway path comes from `resolveNeonAiGatewayConfig`, which reads `NEON_AI_GATEWAY_TOKEN` and `NEON_AI_GATEWAY_BASE_URL` once and keeps the value in a process-local capture after the env scrub. `NEON_AI_GATEWAY_DEFAULT_MODEL_IDS` is `qwen35-122b-a10b` and `gpt-oss-120b`. Gateway models register with `maxTokens: 25_000` and `OPENAI_CHAT_COMPLETIONS_GATEWAY_COMPAT`, because the Gateway rejects `max_tokens` above its `max_output_tokens` limit and rejects the `store` and `max_completion_tokens` fields Pi auto-detects for standard OpenAI-compatible hosts. BYOK endpoints keep 32,000.
+
+`LEGACY_FLEET_OCC_MODEL_IDS` (`deepseek-v4-flash-free`, `nemotron-3-ultra-free`) are pre-Gateway defaults. `migrateLegacyGatewayProjectOverrides` removes them when the Gateway is active and the user has no explicit triple, and `stripLegacyOccByokWhenGatewayActive` drops a partial legacy key set so the platform default applies. `provider-preflight.ts` guards a turn: if the resolved key starts with `nt_live_` but the model's base URL is not a gateway host, `assertProviderCredentialsUsable` throws instead of sending the platform token to a third party.
+
+### Custom providers and discovery
+
+`registerCustomProviders` in `custom-provider-registry.ts` maps the protocol API family to Pi's `Api` (`google-genai` becomes `google-generative-ai`), validates the base URL, loads the instance API key, and registers the provider. Unreadable keys and invalid base URLs become skip reasons (`api-key-unreadable`, `invalid-base-url`) that surface as diagnostics, so Settings does not show a healthy "Configured" row for a provider that never reached the picker.
+
+`discoverConfiguredProviderModels` is what `POST /api/chat/models/discover` calls. `custom+<slug>` fetches `GET {baseUrl}/models`, filters by `modelSupportsProviderApi`, and merges the result with configured ids. `openai-chat-completions+<slug>` and the reserved `openai-chat-completions` slot return configured ids only, the reserved slot reporting `skip` when unconfigured. Every other provider returns `skip`, and the route falls back to the `scope=all` catalog filtered by provider.
+
+`openai-models-list.ts` parses both `{ data: [...] }` and `{ models: [...] }` payloads, caps a catalog at 300 models and 2 MB, and refuses redirects so a provider key is never forwarded to another host. `modelSupportsProviderApi` filters a catalog that declares `supported_endpoints`, so a Claude model is not offered on a Chat Completions wire where it would 400.
+
+### Base URL safety, migrations, and removal
+
+`assertSafeOpenAiCompatibleBaseUrl` normalizes trailing slashes and pasted `/chat/completions` paths, requires HTTPS except for loopback in local dev, and blocks `metadata.google.internal`, `.internal` hosts, `0.0.0.0`, and `::`. `isGatewayHost` decides Gateway treatment by hostname, so a rotated Gateway key still gets the right token cap and compat flags.
+
+`azure-provider-migration.ts` rewrites the Pi 1.0.3 rename from `azure-openai-responses` to `azure` in `defaultProvider`, `enabledModels` (including negated patterns), and `modelThinkingLevels` keys. It is idempotent, and an explicit new-id entry wins over a migrated legacy one.
+
+`resolveProviderCredentialBundle` maps a provider to the rows that must go together: the OCC id expands to its api key, base URL, and model rows. `removeProviderBundle` cleans the settings overrides, then either removes the rows and settings on Cloudflare (requiring a user id) or removes env vars locally. `provider-catalog.ts` builds the Settings status list, reporting account BYOK only on hosted deploys.
+
+### Defaults on a model-less turn
+
+`resolveServerDefaultChatModel` runs when a message arrives before the picker loaded. It prefers the configured default when its provider has auth, then the first authenticated model the app registered that the user enabled, then the first authenticated model. It throws `NoChatModelAvailableError` rather than falling back to Pi's per-provider hard-coded default. `sessionHasRestorableModel` keeps that injection from overriding a session with a restorable model.
 
 ## Integration points
 
-- Session creation calls `registerOpenAiChatCompletionsProvider` and `registerCustomProviders`; see [Chat runtime](systems--chat-runtime).
-- Settings UI writes through `PATCH /api/chat/settings`; see [Settings and providers](features--settings-and-providers).
-- `/api/chat/models` uses `loadChatModels`; see [Chat endpoints](api--chat-endpoints).
-- The canonical id and pattern vocabulary is summarized in [Provider and model](primitives--provider-and-model).
-- Hosted model resolution is part of [Durable agent runtime](systems--durable-agent-runtime).
-
-## Key source files
-
-| File | Responsibility |
-| --- | --- |
-| `packages/pi-protocol/src/provider-catalog.ts` | Ids, prefixes, catalog, scrub list |
-| `packages/pi-protocol/src/model-patterns.ts` | Glob matching, thinking-level suffixes |
-| `apps/web/src/lib/pi/runtime/model-catalog.ts` | `loadChatModels`, selection, defaults |
-| `apps/web/src/lib/pi/runtime/settings-bridge.ts` | Settings read/write and hot reload |
-| `apps/web/src/lib/pi/runtime/session-factory.ts` | Services, auth, registration order |
-| `apps/web/src/lib/pi/runtime/custom-provider-registry.ts` | Instance registration and diagnostics |
-| `apps/web/src/lib/pi/runtime/openai-chat-completions-provider.ts` | Reserved slot and validation |
-| `apps/web/src/lib/pi/runtime/neon-ai-gateway.ts` | Gateway capture and defaults |
-| `apps/web/src/lib/pi/runtime/discover-provider-models.ts` | Discovery routing |
-| `apps/web/src/lib/pi/runtime/user-provider-secrets.ts` | BYOK resolution and scrub behavior |
-| `apps/web/src/lib/pi/durable/durable-model-resolve.ts` | Hosted config resolution |
+- Routes: `apps/web/src/routes/api/chat/models.ts` reads `scope`; `apps/web/src/routes/api/chat/models.discover.ts` handles discovery; `apps/web/src/routes/api/chat/providers.ts` handles credential changes.
+- Settings storage: `apps/web/src/lib/db/user-providers.ts` (encrypted rows), `apps/web/src/lib/db/user-settings.ts` (overrides), `apps/web/src/lib/db/occ-instances.ts` and `apps/web/src/lib/db/local-provider-instances.ts` (instances).
+- Sandbox: `apps/web/src/lib/daytona/secret-hosts.ts` decides which provider keys can become Daytona Secrets; see [Sandboxing](systems--sandboxing).
+- Defaults: `apps/web/src/lib/pi/runtime/fleet-default-project-settings.ts` ships no provider or model, only shared resource paths and `defaultThinkingLevel: "high"`.
 
 ## Entry points for modification
 
-- Add a provider id in `provider-catalog.ts` and its env var to the scrub list.
-- Add an API family in `PI_CUSTOM_PROVIDER_APIS` and `toPiApi`; the keyed record forces an update.
-- Change default selection in `model-catalog.ts` and `default-chat-model.ts`.
-- Change gateway models or limits in `neon-ai-gateway.ts` and the two `buildModelEntry` functions.
-- Change curation semantics in `model-patterns.ts` and `explicit-enabled-model-ids.ts`.
+- Adding a provider id: add it to `PI_PROVIDER_CATALOG`, and to `PI_LLM_RUNTIME_PROVIDER_IDS` if it can pick up org credentials; run the provider-catalog integrity test.
+- Adding a custom-provider API family: extend `PiCustomProviderApi` in `packages/pi-protocol/src/chat-protocol.ts`; the keyed `PI_CUSTOM_PROVIDER_API_SET` fails compilation until it is registered.
+- Changing picker scope: `resolveAppAddedModelKeys` and `isChatModelEnabled` in `model-catalog.ts`.
+- Changing discovery: `discover-provider-models.ts` for routing, `openai-models-list.ts` for parsing and endpoint filtering.
+- Changing registration ids: `modelIdsForRegistration` in `explicit-enabled-model-ids.ts`; OCC and named instances are limited to stored ids there.
 
-## Related links
+## Key source files
 
-[Pi integration](apps--web--pi-integration) · [Settings and providers](features--settings-and-providers) · [Resource browser](features--resource-browser) · [Provider and model](primitives--provider-and-model) · [Durable agent runtime](systems--durable-agent-runtime)
+| File | Role |
+| --- | --- |
+| `packages/pi-protocol/src/provider-catalog.ts` | Provider ids, env vars, API families, id allocation |
+| `packages/pi-protocol/src/model-patterns.ts` | Glob matching and thinking-level suffixes |
+| `apps/web/src/lib/pi/runtime/model-catalog.ts` | Catalog assembly, scope filtering, selection |
+| `apps/web/src/lib/pi/runtime/discover-provider-models.ts` | Discovery routing per provider |
+| `apps/web/src/lib/pi/runtime/openai-models-list.ts` | Remote model list fetch and parsing |
+| `apps/web/src/lib/pi/runtime/openai-chat-completions-provider.ts` | Reserved OCC slot registration |
+| `apps/web/src/lib/pi/runtime/openai-chat-completions-url.ts` | Base URL normalization and SSRF guards |
+| `apps/web/src/lib/pi/runtime/openai-chat-completions-compat.ts` | Gateway compatibility flags |
+| `apps/web/src/lib/pi/runtime/custom-provider-registry.ts` | `custom+` and named OCC registration |
+| `apps/web/src/lib/pi/runtime/neon-ai-gateway.ts` | Gateway config, model ids, legacy ids |
+| `apps/web/src/lib/pi/runtime/provider-catalog.ts` | Configured-provider status list |
+| `apps/web/src/lib/pi/runtime/provider-credential-bundle.ts` | Removable credential groups |
+| `apps/web/src/lib/pi/runtime/provider-preflight.ts` | Misrouted Gateway token guard |
+| `apps/web/src/lib/pi/runtime/user-provider-secrets.ts` | Secret loading per environment |
+| `apps/web/src/lib/pi/runtime/remove-provider-bundle.ts` | Credential and settings removal |
+| `apps/web/src/lib/pi/runtime/fleet-default-project-settings.ts` | Code-level base settings |
+| `apps/web/src/lib/pi/runtime/gateway-settings-migration.ts` | Legacy Gateway default cleanup |
+| `apps/web/src/lib/pi/runtime/azure-provider-migration.ts` | Azure id rename |
+| `apps/web/src/lib/pi/runtime/thinking-level.ts` | Thinking-level normalization |
+| `apps/web/src/lib/pi/runtime/default-chat-model.ts` | Default model choice and error |
+| `apps/web/src/lib/pi/runtime/explicit-enabled-model-ids.ts` | Registration ids from patterns |
+
+Related: [Provider and model](primitives--provider-and-model) · [Settings and providers](features--settings-and-providers) · [Extensions](systems--extensions) · [Sandboxing](systems--sandboxing) · [Auth and tenancy](systems--auth-and-tenancy) · [Pi integration](apps--web--pi-integration) · [Configuration reference](reference--configuration)

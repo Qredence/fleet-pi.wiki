@@ -2,216 +2,207 @@
 
 Active contributors: Zachary Bensalem
 
-The Fleet Pi web application is a full-stack TanStack Start application located at `apps/web`. It runs on Cloudflare Workers in production and under Node.js in development, serving the browser chat workspace and orchestrating the Pi coding agent. The app enforces strict boundaries: all React UI components reside in `@workspace/hax-design`, wire protocol types come from `@workspace/pi-protocol`, and server-side routes act strictly as thin adapters delegating to internal libraries.
+`apps/web` is the only deployable in the monorepo: a TanStack Start application that serves the browser bundle, the streaming chat API, the settings and catalog APIs, and, on Cloudflare, the `UserPiDurable` Durable Object class. The package name is `web`; scripts run through `pnpm --filter web <script>`.
 
 ## Purpose
 
-The web app delivers a responsive, browser-based coding workspace for Pi agents operating against local or remote repositories. It handles user authentication, session lifecycle management, real-time newline-delimited JSON (NDJSON) streaming, external sandbox coordination through Daytona, and dual-runtime chat execution across Cloudflare Durable Objects and local JSONL session files.
+The app owns three responsibilities that must not leak into the UI package:
 
-## Directory Layout
+1. **HTTP and streaming.** File routes under `apps/web/src/routes/` translate requests into calls against the Pi runtime, the workspace filesystem, and the auth layer.
+2. **Pi runtime orchestration.** `apps/web/src/lib/pi/` builds `AgentSessionRuntime` instances, keeps them warm for a short TTL, and streams `ChatStreamEvent` frames as NDJSON.
+3. **Hosted persistence.** On Cloudflare, new conversations are `durable:` sessions owned by a per-user Durable Object instead of Pi JSONL files.
 
-The application code lives under `apps/web/src`:
+Everything visual lives in `packages/hax-design`. The only `.tsx` files under `apps/web/src/lib` are `chat-panel.tsx`, a props adapter around a hax-design export, and `use-chat-workspace-header.tsx`, which builds header props; neither defines product markup.
 
-```text
+## Directory layout
+
+```
 apps/web/
-├── wrangler.jsonc            # Cloudflare Workers deployment config
-├── vite.config.ts            # Vite & TanStack Start build definition
 ├── src/
-│   ├── server.ts             # Cloudflare Worker entry (workerd main)
-│   ├── router.tsx            # TanStack Router configuration
-│   ├── routeTree.gen.ts      # Generated route tree (do not hand-edit)
-│   ├── routes/               # File-based TanStack Start routes
-│   │   ├── __root.tsx        # HTML document shell, head tags, TanStack Query provider
-│   │   ├── index.tsx         # Main chat workspace page
-│   │   ├── login.tsx         # User authentication route
-│   │   └── api/              # HTTP API routes
-│   │       ├── chat.ts       # POST /api/chat route definition
-│   │       ├── chat/         # Supporting chat sub-endpoints
-│   │       ├── workspace/    # Agent workspace file, search, and indexing APIs
-│   │       ├── sandbox/      # Daytona sandbox management endpoints
-│   │       ├── auth/         # Neon Auth proxy & Better Auth endpoints
-│   │       ├── webhooks/     # External webhooks (Daytona events)
-│   │       └── health.ts     # System health and readiness check
-│   └── lib/                  # Server and client core logic
-│       ├── pi/               # Chat runtime, client hooks, turn streaming
-│       │   ├── runtime/      # Session factory, settings bridge, catalogs
-│       │   ├── durable/      # Hosted UserPiDurable Durable Object path
-│       │   └── chat-runtime/ # Handlers called directly by chat route files
-│       ├── db/               # Neon Postgres schema, migrations, session mirror
-│       ├── auth/             # Managed Auth, JWT verification, BYOK encryption
-│       ├── daytona/          # Per-user Daytona sandbox & volume integration
-│       ├── workspace/        # agent-workspace contract, seed, and FS
-│       ├── deployment/       # Rate limiting, trust zones, environment flags
-│       ├── runtime/          # Per-request scoping for Cloudflare Workers
-│       ├── analytics/        # PostHog analytics integration
-│       └── logger.ts         # Pino structured logging
+│   ├── server.ts                 Worker entry (wrangler.jsonc "main")
+│   ├── router.tsx                createRouter over routeTree.gen.ts
+│   ├── routeTree.gen.ts          Generated. Never edit.
+│   ├── routes/
+│   │   ├── __root.tsx            QueryClientProvider, analytics init, Toaster
+│   │   ├── index.tsx             Chat shell composition
+│   │   ├── login.tsx             Sign-in / sign-up page
+│   │   └── api/
+│   │       ├── chat.ts           POST /api/chat
+│   │       ├── chat/             abort, account, commands, fork, models,
+│   │       │                     models.discover, new, provenance, providers,
+│   │       │                     question, resources, resume, run, runs,
+│   │       │                     session, sessions, settings
+│   │       ├── workspace/        tree, file, item, items, search, reindex, health
+│   │       ├── sandbox/          settings, preview
+│   │       ├── auth/             Neon/Better Auth proxy ($, session)
+│   │       ├── webhooks/daytona  Sandbox lifecycle webhook
+│   │       └── health.ts         GET /api/health
+│   └── lib/
+│       ├── pi/                   Chat turn logic, modes, resources, hooks
+│       │   ├── chat-runtime/     Route-facing handlers
+│       │   ├── runtime/          Services, settings bridge, catalogs, Gateway
+│       │   └── durable/          Hosted UserPiDurable, harness, workspace store
+│       ├── db/                   Postgres schema, migrations, mirror, provenance
+│       ├── daytona/              Sandbox resolution, prepare, secrets, sync
+│       ├── workspace/            Contract, bootstrap, FS abstraction, query
+│       ├── auth/                 Backend selection, JWT verify, CSRF, crypto
+│       ├── deployment/           Trust zones, readiness, rate limit, previews
+│       ├── runtime/              Request scope + Worker env binding
+│       ├── pii/                  Email and phone sanitizer
+│       ├── analytics/            posthog-js funnel events
+│       ├── app-runtime.ts        projectRoot / workspaceRoot resolution
+│       ├── api-utils.ts          wrapApiHandler error mapping
+│       ├── logger.ts             Pino with redaction
+│       └── query-client.ts       TanStack Query client factory
+├── e2e/                          Playwright specs (*.e2e.ts)
+├── scripts/                      Migrations, OpenAPI generation, readiness
+├── wrangler.jsonc                Worker config, DO binding, rate limits
+├── vite.config.ts                Vite, plugins, Cloudflare target switch
+├── openapi.json                  Generated by pnpm generate:openapi
+└── package.json                  Scripts and dependencies
 ```
 
-## Scripts
+## Key abstractions
 
-`apps/web/package.json` drives the workspace. Lint and format are `vp lint` and `vp fmt` (Oxlint and Oxfmt via the `fmt` and `lint` blocks of the root `vite.config.ts`), and TypeScript scripts run through `vpx`:
-
-| Script | Command | Purpose |
+| Abstraction | File | What it does |
 | --- | --- | --- |
-| `dev` | `vite dev --port 3000` | Local development server. |
-| `build` | `vite build` | Production build. |
-| `build:cloudflare` | `FLEET_PI_TARGET=cloudflare vite build` | Worker-targeted build. |
-| `lint` | `vp lint` | Lint the package. |
-| `format` | `vp fmt` | Format the package. |
-| `typecheck` | `tsc --noEmit` | Type check without emit. |
-| `test` | `vitest run && vitest run --config vitest.workers.config.ts` | Node and Workers test runs. |
-| `e2e` | `playwright test` | Playwright suite in `apps/web/e2e` (`*.e2e.ts`). |
-| `generate:openapi` | `vpx scripts/generate-openapi.ts` | Regenerate the OpenAPI document. |
-| `chat:migrate` | `vpx scripts/chat-migrate.ts` | Apply chat schema, grants, and RLS. |
-| `chat:purge` | `vpx scripts/purge-chat-mirror.ts` | Purge the chat mirror projection. |
-| `verify-deployment-readiness` | `vpx scripts/verify-deployment-readiness.ts` | Deployment readiness gate. |
+| `postChatHandler` | `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Owns `POST /api/chat`: auth, validation, hosted/local branch, NDJSON response |
+| `handleChatTurn` | `apps/web/src/lib/pi/handle-chat-turn.ts` | Async generator that turns one prompt into `ChatStreamEvent`s on the local path |
+| `createPiRuntime` / `retainPiRuntime` | `apps/web/src/lib/pi/server-runtime.ts` | Builds and caches `AgentSessionRuntime` per session with TTL disposal |
+| `createSessionServices` | `apps/web/src/lib/pi/runtime/session-factory.ts` | Builds Pi `AgentSessionServices` with settings, extensions, and provider auth |
+| `createSessionManager` | `apps/web/src/lib/pi/server-sessions.ts` | Opens, creates, or resets the Pi JSONL session file |
+| `UserPiDurable` | `apps/web/src/lib/pi/durable/user-pi-durable.ts` | Per-user Durable Object owning hosted transcripts and the pi-durable Harness |
+| `streamHostedAgentTurn` | `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Worker-side forwarder to the user's DO over `stub.fetch` |
+| `resolveAppRuntimeContext` | `apps/web/src/lib/app-runtime.ts` | Resolves `projectRoot` and `workspaceRoot` for every server handler |
+| `withAuthenticatedChatRequest` | `apps/web/src/lib/auth/chat-api-auth.ts` | Auth gate shared by every chat route |
+| `runInRequestScope` | `apps/web/src/lib/runtime/request-scope.ts` | Per-request resource scope required on Workers |
 
-Tests live next to the code in `__tests__/` directories. Playwright specs sit in `apps/web/e2e/` with the `.e2e.ts` suffix, with nested cases under `apps/web/e2e/__tests__/` and shared helpers in `apps/web/e2e/chat-flows-support.ts`. Artifacts go to `testInfo.outputPath()`, never a machine path.
-
-## Route Map
-
-Routes are file-based and defined under `apps/web/src/routes/`. TanStack Start compiles them into `apps/web/src/routeTree.gen.ts`.
-
-### Pages
-
-| Route | File Path | Description |
-| --- | --- | --- |
-| `/` | `apps/web/src/routes/index.tsx` | Main application shell. Renders `ChatWorkspaceShell`, managing chat transcript, model picker, settings dialog, and resizable side panels. |
-| `/login` | `apps/web/src/routes/login.tsx` | Authentication page rendering the sign-in / sign-up forms and OAuth redirects. |
-
-### API Routes: Chat
-
-Chat routes are declared under `apps/web/src/routes/api/chat.ts` and `apps/web/src/routes/api/chat/`:
-
-| Method | Path | Source File | Handler Delegation |
-| --- | --- | --- | --- |
-| `POST` | `/api/chat` | `apps/web/src/routes/api/chat.ts` | `postChatHandler` (turn streaming) |
-| `POST` | `/api/chat/new` | `apps/web/src/routes/api/chat/new.ts` | `newChatHandler` |
-| `POST` | `/api/chat/resume` | `apps/web/src/routes/api/chat/resume.ts` | `resumeChatHandler` |
-| `POST` | `/api/chat/abort` | `apps/web/src/routes/api/chat/abort.ts` | `abortChatHandler` |
-| `POST` | `/api/chat/question` | `apps/web/src/routes/api/chat/question.ts` | `questionChatHandler` |
-| `POST` | `/api/chat/fork` | `apps/web/src/routes/api/chat/fork.ts` | `forkChatHandler` |
-| `GET`, `DELETE` | `/api/chat/session` | `apps/web/src/routes/api/chat/session.ts` | `getChatSessionHandler` / `deleteChatSessionHandler` |
-| `GET` | `/api/chat/sessions` | `apps/web/src/routes/api/chat/sessions.ts` | `listChatSessionsHandler` |
-| `GET` | `/api/chat/run` | `apps/web/src/routes/api/chat/run.ts` | `getChatRunHandler` |
-| `GET` | `/api/chat/runs` | `apps/web/src/routes/api/chat/runs.ts` | `listChatRunsHandler` |
-| `GET` | `/api/chat/models` | `apps/web/src/routes/api/chat/models.ts` | Model catalog query |
-| `POST` | `/api/chat/models/discover` | `apps/web/src/routes/api/chat/models.discover.ts` | Remote model discovery |
-| `GET`, `POST`, `DELETE` | `/api/chat/providers` | `apps/web/src/routes/api/chat/providers.ts` | BYOK provider credentials |
-| `GET`, `PATCH` | `/api/chat/settings` | `apps/web/src/routes/api/chat/settings.ts` | Pi user & project settings |
-| `GET` | `/api/chat/resources` | `apps/web/src/routes/api/chat/resources.ts` | Installed skills/prompts/extensions |
-| `GET` | `/api/chat/commands` | `apps/web/src/routes/api/chat/commands.ts` | Slash command catalog |
-| `GET` | `/api/chat/provenance` | `apps/web/src/routes/api/chat/provenance.ts` | Run execution provenance |
-| `DELETE` | `/api/chat/account` | `apps/web/src/routes/api/chat/account.ts` | Erases user sessions and DO state |
-
-### API Routes: Workspace, Sandbox, and Auth
-
-| Method | Path | Source File | Description |
-| --- | --- | --- | --- |
-| `GET` | `/api/workspace/tree` | `apps/web/src/routes/api/workspace/tree.ts` | Directory tree for `agent-workspace/` |
-| `GET` | `/api/workspace/file` | `apps/web/src/routes/api/workspace/file.ts` | File content inspection |
-| `GET` | `/api/workspace/item` | `apps/web/src/routes/api/workspace/item.ts` | Single workspace item lookup |
-| `GET` | `/api/workspace/items` | `apps/web/src/routes/api/workspace/items.ts` | Semantic items (memories, plans) |
-| `GET` | `/api/workspace/search` | `apps/web/src/routes/api/workspace/search.ts` | Workspace full-text search |
-| `GET` | `/api/workspace/health` | `apps/web/src/routes/api/workspace/health.ts` | Workspace readiness probe |
-| `GET`, `POST` | `/api/workspace/reindex` | `apps/web/src/routes/api/workspace/reindex.ts` | CSRF token fetch and workspace re-indexing |
-| `GET`, `POST` | `/api/sandbox/settings` | `apps/web/src/routes/api/sandbox/settings.ts` | Daytona sandbox configuration |
-| `GET` | `/api/sandbox/preview` | `apps/web/src/routes/api/sandbox/preview.ts` | Sandbox preview handle lookup |
-| `POST` | `/api/webhooks/daytona` | `apps/web/src/routes/api/webhooks/daytona.ts` | Daytona lifecycle webhooks |
-| `GET` | `/api/health` | `apps/web/src/routes/api/health.ts` | Health and readiness check |
-| `GET` | `/api/auth/session` | `apps/web/src/routes/api/auth/session.ts` | Current auth session lookup |
-| `ALL` | `/api/auth/$` | `apps/web/src/routes/api/auth/$.ts` | Auth proxy (Neon Managed Auth or local Better Auth) |
-
-## Server/Client Boundary and Architectural Invariants
-
-The web application enforces strict isolation rules:
-
-1. **Adapter Rule**: Route files inside `apps/web/src/routes/` are thin HTTP adapters. They validate inputs, handle session authentication, and invoke backend business logic in `apps/web/src/lib/`.
-2. **No App-Local UI Components**: There is no `apps/web/src/components/` directory. All React UI surfaces (shells, modals, buttons, tool renderers, discrete tabs) are imported from `@workspace/hax-design`.
-3. **No UI Imports in Server Code**: Server-side files (`apps/web/src/lib/pi/`, `apps/web/src/lib/db/`, route handlers) import domain types and schemas from `@workspace/pi-protocol`. They never import React components from `agent-elements` or `openui`.
-4. **Zod Validation at Boundaries**: Incoming JSON payloads are parsed through Zod schemas before being passed to core functions. Client-supplied user identity fields (`userId`, `userEmail`) are explicitly stripped and overwritten with authenticated session data.
-5. **Request Scoping on Cloudflare**: Cloudflare Workers prohibit sharing stateful I/O objects (such as database connection pools or sockets) across distinct HTTP requests. `apps/web/src/server.ts` wraps each request in `runInRequestScope` (`apps/web/src/lib/runtime/request-scope.ts`), ensuring connection pools are isolated per request.
-
-## Request Lifecycle and Runtime Selection
-
-When an HTTP request reaches `apps/web`:
+## How it works
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as Browser Client
-    participant Worker as apps/web/src/server.ts
-    participant Scope as Request Scope
-    participant Route as /api/chat Route
-    participant Auth as chat-api-auth
-    participant PostChat as postChatHandler
-    participant Durable as UserPiDurable (DO)
-    participant LocalPi as handleChatTurn (Pi Runtime)
-    participant Postgres as Neon Postgres
-
-    Client->>Worker: POST /api/chat
-    Worker->>Worker: enforceNamedEdgeRateLimit (30 req / 60s)
-    Worker->>Scope: runInRequestScope & bindWorkerEnv
-    Scope->>Route: handler.fetch(request)
-    Route->>PostChat: postChatHandler(request)
-    PostChat->>Auth: withAuthenticatedChatRequest
-    Auth->>Auth: Verify JWT / Session Cookie
-    Auth->>PostChat: authSession { user }
-    PostChat->>PostChat: ChatRequestSchema.parse(body)
-    PostChat->>PostChat: Sanitize PII & enforceChatSessionOwnership
-    
-    alt Hosted Cloudflare & !isLegacySession
-        PostChat->>Durable: streamHostedAgentTurn(stub.fetch /agent)
-        Durable->>Durable: Acquire Turn Gate & Run Pi in DO
-        Durable-->>Client: Stream NDJSON Events (SQLite transcript)
-    else Local JSONL Session
-        PostChat->>LocalPi: handleChatTurn()
-        LocalPi->>Postgres: syncPiSessionMirrorSafely (RLS)
-        LocalPi-->>Client: Stream NDJSON Events (File transcript)
-    end
+graph TD
+    Edge["Enforce rate limit"] --> Scope["runInRequestScope + bindWorkerEnv"]
+    Scope --> Router["TanStack Start handler"]
+    Router --> Page["/ and /login pages"]
+    Router --> Api["/api/chat/* routes"]
+    Page --> Hooks["apps/web/src/lib/pi/use-* hooks"]
+    Hooks -->|NDJSON| Api
+    Api --> Handler["postChatHandler"]
+    Handler --> Local["handleChatTurn + createPiRuntime"]
+    Handler --> Hosted["streamHostedAgentTurn"]
+    Hosted --> DO["UserPiDurable"]
+    Local --> Pi["@earendil-works/pi-coding-agent"]
+    DO --> DurablePkg["@earendil-works/pi-durable"]
+    Page --> UI["@workspace/hax-design"]
 ```
 
-### Runtime Selection Logic
+### Server entry
 
-The routing decision occurs inside `postChatHandler` (`apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts`):
-- **Hosted Durable Runtime**: If the server environment is Cloudflare (`isCloudflareDeployment()`) and the session is not legacy (`!isLegacyChatSession(body)`), execution routes to `streamHostedAgentTurn`. The session is pinned to the user's `UserPiDurable` Durable Object, where SQLite acts as the canonical transcript storage.
-- **Local JSONL Runtime**: If running in local development or accessing an existing file-based session (`sessionFile` provided or non-`durable:` ID), the turn executes through `handleChatTurn`. This initializes or reuses an in-process `AgentSessionRuntime` and writes JSONL transcripts to `.fleet/sessions/` while asynchronously updating the Neon database projection.
+`apps/web/src/server.ts` is the Worker `main`. It does three things in order: enforce the named edge rate limit, open a per-request scope, and delegate to TanStack Start's handler.
 
-## Key Abstractions
+```ts
+export { UserPiDurable } from "@/lib/pi/durable/user-pi-durable"
 
-| Abstraction | Path | Purpose |
+export default {
+  async fetch(request: Request, ...rest: Array<unknown>) {
+    const limited = await enforceNamedEdgeRateLimit({ request, env: rest[0] })
+    if (limited) return limited
+    return runInRequestScope(() => {
+      bindWorkerEnv(rest[0])
+      return (handler.fetch)(request, ...rest)
+    })
+  },
+}
+```
+
+The re-export is what makes the Durable Object addressable: `wrangler.jsonc` maps `class_name: "UserPiDurable"` to this Worker script. `runInRequestScope` exists because Workers forbid reusing I/O objects across requests, so Neon pools are created per request (`apps/web/src/lib/runtime/request-scope.ts`).
+
+### Route layout
+
+Routes use TanStack Router file conventions, and `src/routeTree.gen.ts` is generated by the router plugin. Page routes are `/` (chat shell) and `/login`. Every other route is an API handler under `/api`. Route files stay thin: they call a named handler from `lib/`, for example `apps/web/src/routes/api/chat.ts` only declares the `POST` handler as a call to `postChatHandler`.
+
+`apps/web/src/routes/__root.tsx` mounts `QueryClientProvider` from `apps/web/src/lib/query-client.ts`, calls `initAnalytics()` once on mount, and renders the `Toaster`. Page components are one line of composition: `apps/web/src/routes/index.tsx` exports `Chat` which renders `ChatWorkspaceShell`.
+
+### Build targets
+
+`apps/web/vite.config.ts` reads `FLEET_PI_TARGET`. When it equals `cloudflare` the config adds `@cloudflare/vite-plugin` and the worker global-scope shims; when it does not, a small transform plugin rewrites `cloudflare:workers` imports in `user-pi-durable.ts` to a Node stub so the same module graph loads under `vite dev`.
+
+| Script | Command | Output |
 | --- | --- | --- |
-| `apps/web/src/server.ts` | `apps/web/src/server.ts` | Workerd entry point that executes edge rate limits and binds the request scope. |
-| `requestScoped` | `apps/web/src/lib/runtime/request-scope.ts` | Creates and caches request-local objects (e.g. database pools) via `AsyncLocalStorage`. |
-| `withAuthenticatedChatRequest` | `apps/web/src/lib/auth/chat-api-auth.ts` | Middleware wrapping API handlers to verify auth headers/cookies and inject identity. |
-| `enforceChatSessionOwnership` | `apps/web/src/lib/auth/chat-api-auth.ts` | Validates session ownership against database records before permitting read or write operations. |
-| `postChatHandler` | `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Central chat handler validating schemas, scrubbing PII, and choosing between hosted and local runtimes. |
-| `streamHostedAgentTurn` | `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Connects Worker requests to the `UserPiDurable` Durable Object. |
-| `handleChatTurn` | `apps/web/src/lib/pi/handle-chat-turn.ts` | Local turn orchestrator streaming events from the in-process Pi engine. |
+| `dev` | `vite dev --port 3000` | Node dev server |
+| `build` | `vite build` | Node-oriented SSR build |
+| `build:cloudflare` | `FLEET_PI_TARGET=cloudflare vite build` | Worker bundle |
+| `preview:cloudflare` | `FLEET_PI_TARGET=cloudflare vite preview` | Local workerd preview |
+| `deploy:cloudflare` | build then `wrangler deploy` | Deployed Worker |
 
-## Key Source Files
+`vite.config.ts` also pins `FLEET_PI_REPO_ROOT` to the monorepo root, loads `.env` then `.env.local` from that root, and ignores both files in `server.watch` so a credential save does not restart the dev server mid-request.
 
-| File | Purpose |
+### Wrangler config
+
+`apps/web/wrangler.jsonc` declares:
+
+- `name: "fleet-pi-web"`, `main: "./src/server.ts"`, `compatibility_flags: ["nodejs_compat"]`
+- One Durable Object binding `USER_PI_DURABLE` → class `UserPiDurable`, SQLite storage
+- Two rate-limit namespaces: `FLEET_PI_SIGN_IN` (10 per 60s) and `FLEET_PI_CHAT_START` (30 per 60s)
+- `vars.FLEET_PI_DEPLOYMENT = "cloudflare"`, plus a `previews` block that sets `FLEET_PI_DEPLOYMENT_TRUST_ZONE = "preview"` and rebinds the same Durable Object class
+
+`apps/web/src/lib/deployment/edge-rate-limit.ts` maps `POST /api/chat`, `/api/chat/new`, and `/api/chat/resume` onto the chat-start bucket, and auth sign-in paths onto the sign-in bucket.
+
+### The state boundary
+
+The split is deliberate and reviewable:
+
+- **`apps/web` owns data and session state.** Hooks in `apps/web/src/lib/pi/use-*.ts` fetch from `/api/chat/*`, fold `ChatStreamEvent`s into `ChatMessage[]`, persist the active session id in `localStorage`, and hold the model and mode selection.
+- **`@workspace/hax-design` owns layout and panels.** `ChatWorkspaceLayout`, `RightPanelShell`, `SettingsDialog`, and the agent chat surface accept props and callbacks. They never fetch.
+
+`apps/web/src/routes/index.tsx` is the seam: it wires the hooks to the layout's props. See [Frontend](apps--web--frontend) for the hook graph.
+
+## Integration points
+
+| Direction | Interface |
 | --- | --- |
-| `apps/web/src/server.ts` | Production Cloudflare Worker entry point. |
-| `apps/web/src/routes/index.tsx` | Primary UI route hosting the `ChatWorkspaceShell`. |
-| `apps/web/src/routes/api/chat.ts` | Server handler for the streaming chat endpoint. |
-| `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Chat request parsing, ownership checks, and runtime dispatching. |
-| `apps/web/src/lib/runtime/request-scope.ts` | Resource isolation and request-scoped environment management. |
-| `apps/web/src/lib/auth/chat-api-auth.ts` | Authentication and authorization gatekeepers for all chat APIs. |
+| To the browser | `@workspace/hax-design` exports composed in `apps/web/src/routes/index.tsx` |
+| To Pi | `@earendil-works/pi-coding-agent` in `apps/web/src/lib/pi/` |
+| To hosted transcripts | `@earendil-works/pi-durable` inside `UserPiDurable` |
+| To identity | `apps/web/src/lib/auth/` (Neon Managed Auth, Better Auth fallback, CSRF, BYOK crypto) |
+| To Postgres | `apps/web/src/lib/db/` (mirror, provenance, settings, providers) |
+| To sandboxes | `apps/web/src/lib/daytona/` |
+| To the workspace | `apps/web/src/lib/workspace/` (contract, bootstrap, FS, query) |
 
-## Entry Points for Modification
+## Entry points for modification
 
-- **Registering a New API Route**: Create a `.ts` file under `apps/web/src/routes/api/`. Use `createFileRoute` with a `server.handlers` declaration, wrap the execution in `withAuthenticatedChatRequest`, and invoke logic located in `apps/web/src/lib/`.
-- **Altering Chat Headers or Shell Layout**: Modify `apps/web/src/routes/index.tsx` or compose new header sections using `apps/web/src/lib/pi/use-chat-workspace-header.tsx`. Remember that primitive UI components must be added in `packages/hax-design`.
-- **Modifying Request Scoping**: Update `apps/web/src/lib/runtime/request-scope.ts` if new connection-pooled resources (like external clients) must be managed across isolate boundaries.
+| Task | Start at |
+| --- | --- |
+| Add or change an HTTP endpoint | Create `apps/web/src/routes/api/...`, delegate to a handler in `apps/web/src/lib/pi/chat-runtime/handlers/` |
+| Change turn semantics | `apps/web/src/lib/pi/handle-chat-turn.ts` |
+| Change event shaping or stream framing | `apps/web/src/lib/pi/server-chat-stream.ts` |
+| Change hosted behavior | `apps/web/src/lib/pi/durable/` |
+| Change a setting | `apps/web/src/lib/pi/runtime/settings-bridge.ts` plus the schema in `packages/pi-protocol` |
+| Change model listing or selection | `apps/web/src/lib/pi/runtime/model-catalog.ts` |
+| Change the chat shell composition | `apps/web/src/routes/index.tsx` (wiring) and `packages/hax-design` (markup) |
 
-## Related Links
+## Key source files
 
-- [Apps overview](apps)
+| File | Role |
+| --- | --- |
+| `apps/web/src/server.ts` | Cloudflare Worker entry: rate limit, request scope, env binding, DO export |
+| `apps/web/src/router.tsx` | TanStack Router construction over the generated tree |
+| `apps/web/src/routes/index.tsx` | Chat shell composition and hook wiring |
+| `apps/web/src/routes/api/chat.ts` | `POST /api/chat` route wrapper |
+| `apps/web/src/lib/app-runtime.ts` | `resolveAppRuntimeContext`, `RequestContextError`, `getResponseStatus` |
+| `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Chat HTTP owner |
+| `apps/web/src/lib/pi/server-runtime.ts` | Runtime cache with TTL and concurrency cap |
+| `apps/web/src/lib/pi/durable/user-pi-durable.ts` | `UserPiDurable` Durable Object |
+| `apps/web/src/lib/auth/chat-api-auth.ts` | Chat auth policy and ownership enforcement |
+| `apps/web/wrangler.jsonc` | Worker, DO binding, rate limits, preview vars |
+| `apps/web/vite.config.ts` | Build target switch, env loading, plugins |
+| `apps/web/package.json` | Scripts and dependency set |
+
+## Sub-pages
+
 - [Chat API](apps--web--chat-api)
 - [Pi integration](apps--web--pi-integration)
 - [Durable hosting](apps--web--durable-hosting)
 - [Frontend](apps--web--frontend)
-- [Chat runtime system](systems--chat-runtime)
-- [Session persistence system](systems--session-persistence)
+
+Related: [Architecture](overview--architecture) · [Chat runtime](systems--chat-runtime) · [Durable agent runtime](systems--durable-agent-runtime) · [Auth and tenancy](systems--auth-and-tenancy) · [Deployment](deployment)

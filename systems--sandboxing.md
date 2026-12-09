@@ -2,142 +2,195 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi runs agent tools against a per-user Daytona sandbox when the signed-in user supplies a Daytona API key. The agent process stays on the host; file and shell tools are proxied into the sandbox. The sandbox mounts one durable volume at `agent-workspace/`, so user files survive sandbox restarts. There is no full repository clone and no `.fleet` session volume inside the sandbox.
+Fleet Pi runs Pi tools either on the host or inside a per-user Daytona sandbox. This page covers how a sandbox is resolved, provisioned, prepared, and handed to tools, and what happens when the user has no key.
 
-On Cloudflare Workers, only the user's BYOK Daytona key can enable a sandbox. Organization keys and `DAYTONA_API_KEY` never back an end-user sandbox. Local development may fall back to `DAYTONA_API_KEY`.
+## Purpose
 
-## Provisioning flow
+The agent needs a filesystem and a shell. On a shared hosted deploy neither can be the Worker's own filesystem, so each authenticated user gets an isolated Daytona sandbox with a durable volume mounted at `/home/daytona/agent-workspace`. Locally, Daytona is optional and tools run against the host checkout.
 
-```mermaid
-flowchart TD
-  A[Authenticated chat request] --> B{User has Daytona BYOK?}
-  B -- No --> C[Host-local file and bash tools]
-  B -- Yes --> D[getUserSandbox userId]
-  D --> E{Cached sandbox healthy?}
-  E -- Yes --> F[Sync credentials if needed]
-  E -- No --> G[Find fleet-pi-v* snapshot]
-  G --> H[Create or resume fleet-pi-user-ID]
-  H --> I[Mount fleet-pi-ws-ID at /home/daytona/agent-workspace]
-  I --> J[Seed workspace if manifest.json is missing]
-  J --> K[Prepare layout and sync provider credentials]
-  K --> L[Register sandbox-backed tools]
+Three constraints shape the design:
+
+1. On Cloudflare, only the user's own Daytona key can back their sandbox.
+2. A chat stream must never block on cold sandbox creation.
+3. When no sandbox exists, the product degrades to a real workspace rather than failing.
+
+## Directory layout
+
+```text
+apps/web/src/lib/daytona/
+├── resolve-user-sandbox-context.ts  one call: sandbox, root, FS, release
+├── user-sandbox.ts                  provisioning, cache, recreate, release
+├── client.ts                        Daytona SDK wrapper
+├── sandbox-prepare.ts               volume layout, seed, migration, auth.json
+├── resolve-ready-sandbox.ts         cache or warm-up with timeout
+├── sandbox-operations.ts            read/write/edit/bash/grep/find/ls adapters
+├── sandbox-provider-secrets.ts      plaintext injection for non-Secrets providers
+├── secret-hosts.ts                  HTTPS allowlists for Secrets egress
+├── sync-daytona-secrets.ts          org Secret upsert and mount map
+├── refresh-sandbox-credentials.ts   push credential changes into a live sandbox
+├── harness-settings.ts              persist activated resource paths
+├── harness-write-target.ts          host vs sandbox write resolution
+├── tool-context.ts                  session -> userId registry
+├── snapshot-config.ts               latest fleet-pi-v* snapshot
+└── resource-cache-path.ts           temp skill cache -> volume path
 ```
 
-`getUserSandbox` in `apps/web/src/lib/daytona/user-sandbox.ts` deduplicates concurrent requests for the same user. It keeps a process-local cache (`MAX_LOCAL_SANDBOXES = 32`) and evicts idle entries after 15 minutes (`SANDBOX_IDLE_MS`). Health checks are cached for 30 seconds (`SANDBOX_HEALTH_TTL_MS`).
+Adapter and routes: `.pi/extensions/daytona-sandbox.ts`, `apps/web/src/routes/api/sandbox/settings.ts`, `apps/web/src/routes/api/sandbox/preview.ts`, `apps/web/src/routes/api/webhooks/daytona.ts`.
 
-The sandbox is named `fleet-pi-user-{userId}`. The volume is `fleet-pi-ws-{userId}`. Both derive from the authenticated user id, not from a session or project.
+## Key abstractions
 
-## Volume and seeding
+| Abstraction | Location | Behavior |
+| --- | --- | --- |
+| `resolveUserSandboxContext({ userId, userEmail?, apiKey, surface })` | `resolve-user-sandbox-context.ts` | Returns `{ workspaceRoot, sandbox, handle, workspaceFS, release }`; `surface` is `"chat"` or `"workspace"` |
+| `getUserSandbox(config)` | `user-sandbox.ts` | Deduplicates concurrent requests per user, reuses a healthy cached sandbox, otherwise provisions |
+| `isDaytonaEnabled(userId, clientApiKey?)` | same | True with a user id and any resolved key; without an explicit key it falls back to `DAYTONA_API_KEY` only when org keys are allowed |
+| `getVolumeName(userId)` | same | `fleet-pi-ws-{userId}` |
+| `getSandboxName(userId)` | same | `fleet-pi-user-{userId}` |
+| `releaseUserSandbox(userId)` | same | Stops the sandbox and drops the cache entry |
+| `recreateUserSandboxForSecrets(config)` | same | Deletes and recreates the sandbox with the same volume so Secrets remount |
+| `resolveReadySandbox(userId)` | `resolve-ready-sandbox.ts` | `ready` / `warming` / `missing`; waits at most `SANDBOX_WARMUP_TIMEOUT_MS` (15 s) |
+| `createSandboxOperations(sandbox, boundRoot)` | `sandbox-operations.ts` | Pi `ToolOperations` with every path guarded against the volume root |
+| `resolveHarnessWriteTarget({ cwd, sessionId, sessionFile })` | `harness-write-target.ts` | `sandbox` / `host` / `unavailable` |
+| `SANDBOX_WORKSPACE_ROOT` | `sandbox-prepare.ts` | `/home/daytona/agent-workspace` |
+| `LEGACY_SANDBOX_ROOT` | same | `/home/daytona/fleet-pi`, deleted on prepare unless it is a mountpoint |
 
-The volume is the only durable filesystem on the sandbox. It mounts at `/home/daytona/agent-workspace`, which is `SANDBOX_WORKSPACE_ROOT` in `apps/web/src/lib/daytona/sandbox-prepare.ts`. The legacy whole-repo checkout at `/home/daytona/fleet-pi` is removed during prepare unless it is a volume mount; mounted legacy layouts trigger a sandbox recreation instead of deletion.
+## How it works
 
-Seeding is deliberately sparse and non-destructive:
+### Provisioning
 
-- A sparse checkout seeds `agent-workspace/` only when `manifest.json` is missing.
-- Copying uses non-clobber semantics (`cp -an` in the prepare shell script).
-- The seed revision is recorded in `.fleet/seed-revision` and on the sandbox label `fleetPiSeedRev`.
-- `bootstrapAgentWorkspace` then creates missing Markdown stubs with exclusive creation, so user-authored files are never overwritten.
-- Scratch content older than seven days is swept (`SCRATCH_TTL_DAYS`).
+```mermaid
+sequenceDiagram
+    participant Route as "/api/chat"
+    participant Runtime as server-runtime
+    participant Ctx as resolveUserSandboxContext
+    participant Sandbox as user-sandbox
+    participant Daytona
+    participant Volume as "fleet-pi-ws-{userId}"
+    Route->>Runtime: authenticated userId
+    Runtime->>Runtime: resolveDaytonaRuntimeApiKey(userId)
+    alt cached sandbox
+        Runtime->>Runtime: attach cached FS, no await
+    else no cache
+        Runtime->>Ctx: background warm-up (surface "chat")
+        Ctx->>Sandbox: getUserSandbox
+        Sandbox->>Volume: getOrCreateVolume
+        Sandbox->>Daytona: syncDaytonaSecrets + findLatestSnapshot
+        Sandbox->>Daytona: createUserSandboxInstance or reuseOrRecreate
+        Sandbox->>Sandbox: prepareSandboxLayout (seed, migrate, sweep)
+    end
+```
 
-The volume keeps `pi/packages`, `pi/extensions/staged`, `pi/extensions/enabled`, `pi/skills`, and `pi/prompts` directories in place. Resource installs can land there without rebuilding the sandbox image.
+`getUserSandbox` keeps three maps: cached handles, in-flight requests, and last-touch timestamps. A second call for the same user joins the in-flight promise rather than starting a second sandbox. Cached handles are health-checked with a 30-second TTL before reuse, and the local cache evicts after 15 minutes idle or 32 entries.
 
-## Snapshots
+`provisionUserSandbox` refuses to run on Cloudflare without a key (`DaytonaCredentialRequiredError`, 403). It then loads the user's configured provider secrets, calls `syncDaytonaSecrets`, and builds a plaintext credential set for providers that cannot use Secrets. `assertCloudflareSecretsMount` throws when a Secrets-eligible provider has a configured key but no mounted placeholder, so a hosted deploy never silently writes plaintext keys into a sandbox.
 
-New sandboxes try the newest `fleet-pi-v*` snapshot first (`findLatestSnapshot` in `apps/web/src/lib/daytona/snapshot-config.ts`). A snapshot can pre-bake Node 22, pnpm, and system packages. Without a snapshot, creation falls back to the `node:22-bookworm` image.
+`reuseOrRecreate` keeps the volume and recreates the sandbox when any of these hold: the only mount is not `/home/daytona/agent-workspace`, the mounted volume id differs, the Secrets fingerprint changed, or the sandbox state is `error`. A sandbox in `stopped` or `archived` is started instead. Sandboxes whose labels do not say `managedBy: fleet-pi` with a matching `userId` are refused.
 
-Snapshots are an optimization, not a persistence mechanism. Durable files live on the volume. Deleting a sandbox never deletes the volume; deleting a volume is permanent.
+Snapshots are optional: `findLatestSnapshot` picks the newest active `fleet-pi-v*` snapshot and the client falls back to `node:22-bookworm` when none exists.
 
-## Tool adapter
+### Prepare
 
-`.pi/extensions/daytona-sandbox.ts` is the web adapter. When a sandbox is attached on `session_start`, it registers sandbox-backed versions of:
+`prepareSandboxLayout` runs one shell script built by `buildPrepareSandboxCommand`:
 
-| Tool | Behavior |
+| Step | Effect |
 | --- | --- |
-| `bash` | Runs in the sandbox, with cwd inside the workspace or project root |
-| `read`, `write`, `edit` | Operates on the sandbox filesystem |
-| `ls`, `find`, `grep` | Searches the sandbox filesystem |
-| `daytona_get_status` | Read-only status for the managed sandbox |
-| `preview_url` | Returns a preview URL for a port |
+| `ensureGitInstalledCommand` | Installs or verifies `git` in the image |
+| `removeLegacySandboxRootsCommand` | Deletes `/home/daytona/fleet-pi` only when it is not a mountpoint |
+| `migrateLegacyWorkspaceVolumeCommand` | Flattens a nested `agent-workspace/` and quarantines foreign root entries to `.fleet-pi-quarantine/` |
+| `migrateLegacySkillsCommand` | Moves `skills/<name>/` to `pi/skills/<name>/` or quarantines the duplicate |
+| `ensureAgentWorkspaceSeedCommand` | Applies the seed template; see [Workspace store and seeding](systems--workspace-store-and-seeding) |
+| `sweepScratchCommand` | Deletes `scratch/` files older than seven days, keeping `.gitkeep` |
+| `piDirs` | Ensures `pi/packages`, `pi/extensions/{staged,enabled}`, `pi/skills`, `pi/prompts` |
 
-The adapter replaces host-local builtins rather than adding a second set. Plan mode does not receive the Daytona status or preview tools, consistent with its read-only allowlist.
+Provider credentials are written separately: `ensureUserCredentials` uploads `/home/daytona/.pi/agent/auth.json` and is skipped when the `{sandboxId}:{fingerprint}` pair is unchanged.
 
-The stock `npm:@daytona/pi` package is CLI-only. The web resource loader excludes it (`apps/web/src/lib/pi/exclude-stock-daytona-pi.ts`) so it cannot collide with the adapter. Do not list it in the project `.pi/settings.json`. Keeping it in a personal `~/.pi` config for local `pi --daytona` is fine outside this repository, but it conflicts with the adapter when both load.
+### Secrets versus plaintext
 
-## Sandbox status in the UI
+`secret-hosts.ts` defines the static host allowlist per provider (`api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, `api.mistral.ai`, `api.groq.com`, `openrouter.ai`, `ai-gateway.vercel.sh`) and derives OpenAI Chat Completions hosts from the configured base URL. It excludes OAuth, ADC, signing-key, and config-only providers entirely.
 
-The client reads sandbox state from `GET /api/sandbox/settings`. `loadSandboxRuntimeStatus()` in `apps/web/src/lib/pi/sandbox-runtime-status.ts` fetches that route and returns `{ keyPresent, sandboxReady, volumeName }` when the response body carries a non-empty `volumeName`; it returns `null` for a non-OK response, a non-object body, or a missing volume name. `keyPresent` maps from `daytonaApiKeyConfigured` and `sandboxReady` from `sandboxReady`.
+`syncDaytonaSecrets` upserts each eligible key into the user's Daytona organization as `fleet_pi_<providerId>` with those hosts, and returns an env-var-name to secret-name map for `createSandbox({ secrets })`. The sandbox sees `dtn_secret_*` placeholders and Daytona substitutes the real value on egress. When the Secrets API answers with an access or permission error, the result degrades to `mode: "plaintext-fallback"` instead of failing the provision.
 
-The companion UI component is `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/sandbox-runtime-status.ts`, which renders the resolved status in the config panel. The server side of the route is `apps/web/src/routes/api/sandbox/settings.ts`, which calls `readHostedSandboxStatus` from `apps/web/src/lib/pi/durable/durable-sandbox.ts`.
+`refreshSandboxProviderCredentials` pushes later changes into a live sandbox. A changed Secrets fingerprint, or a Secrets-eligible key that was never mounted, recreates the sandbox so placeholders remount; otherwise it rewrites `auth.json`.
 
-## Credentials
+### Resolving a ready sandbox without blocking
 
-Provider credentials reach the sandbox in one of two ways.
+`resolveReadySandbox` implements the "never block the stream" rule at the tool boundary:
 
-### Daytona Secrets
+```mermaid
+graph LR
+    Ask["Tool needs a sandbox"] --> Cache{"getCachedUserSandbox"}
+    Cache -->|hit| Ready["status ready"]
+    Cache -->|miss| InFlight{"getInFlightUserSandbox"}
+    InFlight -->|exists| Wait["settleHandle, 15 s"]
+    InFlight -->|none| Key["resolveDaytonaRuntimeApiKey"]
+    Key -->|none| Missing["status missing"]
+    Key -->|present| Start["start warm-up"]
+    Start --> Wait
+    Wait -->|resolved| Ready
+    Wait -->|timeout| Warming["status warming"]
+```
 
-Providers with known HTTPS API hosts sync into the user's Daytona organization as Secrets named `fleet_pi_<providerId>`. The sandbox receives opaque `dtn_secret_*` placeholders through the create-time `secrets` map; Daytona substitutes the real value only on egress to allowlisted hosts. The allowlists live in `apps/web/src/lib/daytona/secret-hosts.ts`.
+`server-runtime.ts` applies the same idea earlier: a cached sandbox is attached to the request context synchronously, otherwise `resolveUserSandboxContext` runs as a background promise whose rejection is logged and swallowed, so a failed volume mount cannot crash the process.
 
-When a Secrets-backed value changes while a sandbox is cached, Fleet recreates the sandbox with the same volume so the new placeholders mount. Updating `auth.json` alone cannot change create-time Secrets.
+### Tool binding
 
-### Plaintext fallback
+`.pi/extensions/daytona-sandbox.ts` registers `bash`, `read`, `write`, `edit`, `ls`, `find`, `grep`, `daytona_get_status`, and `preview_url`. On `session_start` it reads `resolveDaytonaToolUser(sessionId, sessionFile)` from `tool-context.ts`; when a user is tracked, the session is marked Daytona-expected and the extension attaches only a sandbox that was already warmed by a gated server path. It deliberately does not call `getUserSandbox` itself, which would bypass the BYOK check.
 
-Some credentials cannot use Secrets egress: OAuth tokens such as GitHub Copilot, Google Vertex ADC, Bedrock signing keys, Ollama base URLs, and OCC base URL/model id. These are written into `/home/daytona/.pi/agent/auth.json` and the sandbox environment.
+When a session expects Daytona and no sandbox attaches, tools fail closed with `SANDBOX_UNAVAILABLE_MESSAGE` instead of running on the host. `applySandboxCwdToPrompt` points the structured `<cwd>` section at `/home/daytona/agent-workspace (Daytona sandbox <id>)`.
 
-If the Daytona Secrets API is unavailable for the user's organization, Fleet falls back to plaintext injection instead of failing provisioning. A partial Secrets sync keeps the providers that succeeded and recreates sandboxes that still hold stale placeholders when the rest fall back.
+Every path through `sandbox-operations.ts` goes through `guardPath`, which maps a disposable resource-cache path onto the volume (`resource-cache-path.ts`) and then asserts the result stays under the bound root. `assertPathWithinWorkspaceBound` throws on traversal.
 
-Org keys are scrubbed from the Worker process before session creation (`captureAndScrubNeonAiGatewayEnv`), so a sandbox cannot inherit them by accident.
+### Workspace and preview surfaces
 
-## Lifecycle and failure modes
+`resolveUserSandboxContext({ surface: "workspace" })` gives the panel the same volume through `createSandboxWorkspaceFS`, so tree and file reads see exactly what tools write. `GET /api/sandbox/preview?port=3000` needs an authenticated user, a resolved key, a valid port, and a cached sandbox; it returns `{ url, token, port }` with a 404 when no sandbox is active. `GET /api/sandbox/settings` reports `daytonaApiKeyConfigured`, `sandboxReady`, and `volumeName`, and on local installs also issues a CSRF token for the write path. `POST` is rejected on Cloudflare and validated by CSRF locally.
 
-| Situation | Behavior |
+`apps/web/src/routes/api/webhooks/daytona.ts` verifies an HMAC-SHA256 signature over the raw body, and on a `sandbox.error` event for a `fleet-pi-user-*` name clears that user's cache entry. Without `DAYTONA_WEBHOOK_SECRET` it returns 503 on Cloudflare and ignores side effects locally.
+
+### Graceful degradation and the CLI caveat
+
+Without a key, `isDaytonaEnabled` is false. On a hosted deploy the workspace falls back to the Durable Object store, and `WORKSPACE_FREE_EXTENSIONS` plus `createFleetPiCoreExtension` strip filesystem tools and inject a no-tools prompt section, so the model is told to ask for a Daytona key instead of calling tools that would fail. Locally, tools run on the host checkout.
+
+Stock `npm:@daytona/pi` creates per-session sandboxes and clones the full repository, and it registers the same tool names as the Fleet adapter. The web loader filters it out with `excludeStockDaytonaPiExtension`, but the Pi CLI does not apply that filter, so a global `npm:@daytona/pi` package makes `pi` exit with tool-conflict errors inside this repo. Keep that package out of `~/.pi/agent/settings.json` while working here.
+
+## Integration points
+
+- Chat: `apps/web/src/lib/pi/server-runtime.ts` owns eager warm-up and cached attachment.
+- Workspace: `apps/web/src/lib/workspace/workspace-context.ts` and `apps/web/src/lib/workspace/server.ts`.
+- Hosted agent: `apps/web/src/lib/pi/durable/durable-sandbox-port.ts` opens a port from a client-supplied sandbox connection, and `apps/web/src/lib/pi/durable/durable-sandbox.ts` reads status for Settings.
+- Writes from init-only extensions: `installHarnessWriteResolver` in `harness-write-target.ts` is registered from `apps/web/src/lib/pi/runtime/session-factory.ts`.
+- Credentials: `apps/web/src/lib/pi/runtime/user-provider-secrets.ts` resolves the key; `apps/web/src/lib/db/user-providers.ts` stores it encrypted.
+
+## Entry points for modification
+
+- Changing the workspace path: `SANDBOX_WORKSPACE_ROOT` and `USER_VOLUME_ROOT` (`apps/web/src/lib/pi/mutation-tier.ts`) must change together, plus the migration in `sandbox-prepare.ts`.
+- Adding a Secrets-eligible provider: add hosts to `DAYTONA_SECRET_HOSTS` and, if it must never use Secrets, to `DAYTONA_SECRETS_EXCLUDED_PROVIDER_IDS`.
+- Adjusting warm-up behavior: `SANDBOX_WARMUP_TIMEOUT_MS` and the three status values in `resolve-ready-sandbox.ts`.
+- Changing reuse rules: `reuseOrRecreate` and `shouldRecreateForSecretsState` are the only decision points.
+- Adding a tool: extend `createSandboxOperations` and register the tool in `.pi/extensions/daytona-sandbox.ts`.
+
+## Key source files
+
+| File | Role |
 | --- | --- |
-| No Daytona key on Workers | Host-local tools; no org fallback |
-| No Daytona key locally | Host-local tools; `DAYTONA_API_KEY` may enable sandboxing |
-| Sandbox missing or unhealthy | Provision or resume on next request |
-| Volume mount at legacy path | Recreate sandbox, keep volume |
-| Sandbox stuck in `error` | Recreate on warm-up with the same volume |
-| Secrets changed | Recreate sandbox with the same volume |
-| Cold start during chat | Warm up in the background; never block the stream |
-| Sandbox idle | Local cache evicts after 15 minutes; Daytona auto-stops per org policy |
-| Account deletion | Erase hosted storage; the Daytona volume is deleted only by explicit user action or an operator reset |
+| `apps/web/src/lib/daytona/resolve-user-sandbox-context.ts` | Single entry point for sandbox, root, FS, release |
+| `apps/web/src/lib/daytona/user-sandbox.ts` | Provisioning, caching, reuse, recreate, release |
+| `apps/web/src/lib/daytona/sandbox-prepare.ts` | Volume layout, seed, migration, credential injection |
+| `apps/web/src/lib/daytona/resolve-ready-sandbox.ts` | Non-blocking readiness with timeout |
+| `apps/web/src/lib/daytona/sandbox-operations.ts` | Guarded tool operations |
+| `apps/web/src/lib/daytona/client.ts` | Daytona SDK wrapper |
+| `apps/web/src/lib/daytona/secret-hosts.ts` | Secrets host allowlists and exclusions |
+| `apps/web/src/lib/daytona/sync-daytona-secrets.ts` | Secret upsert and fallback mode |
+| `apps/web/src/lib/daytona/sandbox-provider-secrets.ts` | Plaintext injection rules |
+| `apps/web/src/lib/daytona/refresh-sandbox-credentials.ts` | Live credential refresh |
+| `apps/web/src/lib/daytona/harness-write-target.ts` | Host, sandbox, or unavailable writes |
+| `apps/web/src/lib/daytona/harness-settings.ts` | Persist activated resource paths |
+| `apps/web/src/lib/daytona/tool-context.ts` | Session to user mapping |
+| `apps/web/src/lib/daytona/snapshot-config.ts` | Latest snapshot selection |
+| `apps/web/src/lib/daytona/resource-cache-path.ts` | Temp cache to volume path mapping |
+| `.pi/extensions/daytona-sandbox.ts` | Tool registration and status/preview |
+| `apps/web/src/lib/pi/exclude-stock-daytona-pi.ts` | Removes stock `@daytona/pi` from the web loader |
+| `apps/web/src/routes/api/webhooks/daytona.ts` | Signed webhook handling |
+| `apps/web/src/routes/api/sandbox/settings.ts` | Sandbox status and local key write |
+| `apps/web/src/routes/api/sandbox/preview.ts` | Authenticated preview URL |
 
-Failures surface as `daytona_credential_required` when no user key is available and `daytona_sandbox_not_ready` when provisioning has not completed. Both leave the chat usable with host-local tools where policy allows. The config panel shows the same state through `loadSandboxRuntimeStatus()` and its `keyPresent` and `sandboxReady` fields.
-
-## Security properties
-
-- One sandbox and one volume per user, keyed by user id.
-- BYOK isolation on Workers: a user's sandbox runs under that user's Daytona account and key.
-- The volume mount is the only intended durable path; the rest of the sandbox filesystem is replaceable.
-- Secrets are scoped to allowlisted hosts and are not written into prompts or transcript storage.
-- File tools and bash cwd stay inside the active project or workspace root.
-- Bash goes through `apps/web/src/lib/pi/command-policy.ts`, which filters destructive commands by mode.
-- Plan mode never gets mutating sandbox tools.
-- FUSE volumes support one writer per path; one sandbox per user enforces that naturally.
-
-The sandbox is isolation for tool execution and files, not a security boundary for the host network. The agent process still runs on the Worker or local server and can reach whatever that process can reach.
-
-## Key files
-
-| File | Purpose |
-| --- | --- |
-| `apps/web/src/lib/daytona/user-sandbox.ts` | Per-user sandbox and volume provisioning, cache, health |
-| `apps/web/src/lib/daytona/client.ts` | Daytona SDK wrapper: create, start, stop, delete, files, commands |
-| `apps/web/src/lib/daytona/sandbox-prepare.ts` | Layout preparation, sparse seed, legacy cleanup, scratch sweep |
-| `apps/web/src/lib/daytona/sandbox-operations.ts` | Tool operations for bash, read, write, edit, ls, find, grep |
-| `apps/web/src/lib/daytona/secret-hosts.ts` | HTTPS allowlists for Secrets-eligible providers |
-| `apps/web/src/lib/daytona/sync-daytona-secrets.ts` | Upsert org Secrets and build the create-time secrets map |
-| `apps/web/src/lib/daytona/resolve-user-sandbox-context.ts` | Resolve the per-surface sandbox context and workspace FS |
-| `apps/web/src/lib/daytona/harness-write-target.ts` | Route harness writes to the sandbox workspace |
-| `apps/web/src/lib/pi/sandbox-runtime-status.ts` | `loadSandboxRuntimeStatus` reads `GET /api/sandbox/settings` for the config panel |
-| `apps/web/src/lib/workspace/workspace-fs.ts` | `WorkspaceFS` abstraction for local and sandbox paths |
-| `.pi/extensions/daytona-sandbox.ts` | Fleet adapter: tool registration, status, preview |
-| `apps/web/src/lib/pi/exclude-stock-daytona-pi.ts` | Exclude stock `@daytona/pi` from the web loader |
-
-## Related pages
-
-- [Systems index](systems)
-- [Workspace system](systems--workspace-system)
-- [Auth and tenancy](systems--auth-and-tenancy)
-- [Agent workspace contract](primitives--agent-workspace-contract)
-- [Security](security)
-- [Deployment](deployment)
+Related: [Workspace system](systems--workspace-system) · [Workspace store and seeding](systems--workspace-store-and-seeding) · [Auth and tenancy](systems--auth-and-tenancy) · [Extensions](systems--extensions) · [Security](security) · [Deployment](deployment) · [Durable agent runtime](systems--durable-agent-runtime)

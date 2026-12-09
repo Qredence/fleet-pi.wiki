@@ -1,194 +1,140 @@
 # Tooling
 
-Fleet Pi uses pnpm workspaces, Turborepo, TypeScript, Oxlint and Oxfmt (through Vite+), Husky, and a set of repository-specific scripts. CI runs the same commands contributors run locally.
+Fleet Pi runs on pnpm workspaces with Turborepo for task orchestration, Vite+ (`vp`) as the single host for formatting and linting, and small Node and shell scripts for checks that do not fit a plugin. This page is the reference for what each command checks and when CI runs it.
 
-## Package and task management
+## Purpose
 
-- **pnpm 11.1.3** is pinned in `package.json#packageManager`. Use Corepack.
-- **Turborepo** orchestrates `build`, `typecheck`, `test`, `e2e`, and `dev` across the three workspaces. Root `pnpm lint` and `pnpm format` call `vp` directly and cover the whole repository; per-workspace `lint` and `format` scripts exist for `pnpm --filter` runs.
-- The workspace list is in `pnpm-workspace.yaml`: `apps/web`, `packages/hax-design`, `packages/pi-protocol`.
-- One lockfile only: the root `pnpm-lock.yaml`.
+Two constraints shape the toolchain. First, there is exactly one formatter and one linter, configured in one file, so a local run and a CI run cannot disagree. Second, every generated artifact has a regeneration command and, where cheap, a `--check` mode so staleness fails a job instead of landing in `main`.
 
-Useful filters:
+## Workspaces and task graph
+
+`pnpm-workspace.yaml` lists three packages: `apps/web` (name `web`), `packages/hax-design` (name `@workspace/hax-design`), and `packages/pi-protocol` (name `@workspace/pi-protocol`). Dependencies use the `workspace:*` protocol, enforced by syncpack's `pinVersion` rule.
+
+`turbo.json` defines the task graph:
+
+| Task | Depends on | Notes |
+| --- | --- | --- |
+| `build` | `^build` | Outputs `dist/**`, inputs include `.env*`, env includes `FLEET_PI_TARGET` |
+| `lint`, `format`, `typecheck`, `test` | same task in dependencies | |
+| `e2e` | `^build` | Playwright needs the built app |
+| `dev` | none | `cache: false`, `persistent: true` |
+
+`globalEnv` carries `FLEET_PI_TARGET`, which switches the web build between the local Node target and `FLEET_PI_TARGET=cloudflare` for the Worker bundle.
+
+## Vite+ host: Oxfmt and Oxlint
+
+`vite.config.ts` at the repo root is the static-analysis host. It is not an app config; the TanStack Start build lives in `apps/web/vite.config.ts`. The header comment states the important invariant: a `fmt` or `lint` block added to a nested `vite.config.ts` replaces the root block instead of merging, so all policy stays in the root file.
+
+### Oxfmt (`fmt` block)
+
+`printWidth: 80`, `semi: false`, `singleQuote: false` (double quotes), `trailingComma: "es5"`, `tabWidth: 2`, `endOfLine: "lf"`, `sortPackageJson: false` for byte parity with Prettier, and Tailwind class sorting against `packages/hax-design/src/styles/globals.css` with `cn` and `cva` as the recognized functions.
+
+`sortImports` uses seven groups in order (`builtin`, `external`, `internal`, `parent`, `sibling`, `index`, `type`) with `@workspace/`, `~/`, `@/`, and `#` treated as internal. Import ordering and Tailwind sorting are Oxfmt features, which is why there is no `import/order` rule and no `prettier-plugin-tailwindcss`.
+
+`ignorePatterns` excludes build output, generated files (`**/routeTree.gen.ts`, `packages/pi-protocol/src/openui-signatures.ts`), `pnpm-lock.yaml`, prose and agent-owned trees (`agent-workspace/**`, `docs/**`, `.pi/settings.json`, `.pi/skills/**`, `.pi/prompts/**`, `.pi/packages/**`, `.pi/themes/**`, `.pi/*.md`), plus `.pi/extensions/vendor/**` so an upstream refresh stays a clean diff. First-party code in `.pi/extensions/` is deliberately not ignored.
+
+### Oxlint (`lint` block)
+
+Categories: `correctness: error`, `suspicious: warn`. Plugins: `typescript`, `import`, `unicorn`, `react`, `oxc`. `typeAware: true` with `typeCheck: false` feeds the nursery rules from each file's own `tsconfig` while `tsc --noEmit` remains the type gate.
+
+Rules with repo history behind them:
+
+| Rule | Setting | Origin |
+| --- | --- | --- |
+| `complexity` | `error`, 85 | Ported from the retired ESLint configs |
+| `max-lines` / `max-lines-per-function` | `error`, 1200 / 460 | Same |
+| `unicorn/prefer-node-protocol` | `error` | Replaces `node/prefer-node-protocol` |
+| `typescript/no-unnecessary-condition` | `error` | Ported; off in `agent-elements/**` and `.pi/extensions/**` |
+| `react/set-state-in-effect`, `react/refs`, `react-hooks/exhaustive-deps` | `warn` | 60 pre-existing findings need behavioral refactors |
+| `typescript/unbound-method` | off in tests | Fires only on `vi.mocked(...)` spy assertions |
+| `typescript/no-unsafe-type-assertion` | off in tests | Test doubles narrow `unknown` payloads by design |
+| `no-restricted-imports` | `error` | `@/components/*` banned in `apps/web/**`; `@workspace/hax-design/*` banned inside that package |
+
+`check` sets both `fmt: true` and `lint: true`, so `pnpm exec vp check` runs format then lint.
+
+### The guard against ESLint and Prettier
+
+`scripts/guard-no-eslint-prettier.mjs` walks the repo (skipping `node_modules`, `dist`, `.turbo`, `.output`, `.nitro`, `.tanstack`, `.vinxi`, `coverage`, `.git`, `bundle-report`) and fails when any file starts with `eslint.config.`, `.eslintrc`, `.eslintignore`, `.prettierrc`, or `.prettierignore`. `.syncpackrc` backs it up, marking `eslint`, `prettier`, `prettier-plugin-tailwindcss`, `@tanstack/eslint-config`, and `typescript-eslint` as `isBanned` so the dependency cannot return either.
+
+## Commands and what CI runs
+
+| Command | What it checks | CI job |
+| --- | --- | --- |
+| `pnpm lint` | `vp check --no-fmt` (Oxlint over the repo) | `lint` in `.github/workflows/ci.yml`; `lint` in `.circleci/config.yml` |
+| `pnpm format` / `pnpm format:check` | Oxfmt write / check | `vp fmt --check` in the `lint` job |
+| `pnpm guard:no-eslint-prettier` | No retired config files | `lint` job |
+| `pnpm typecheck` | `tsc --noEmit` per workspace | `typecheck` |
+| `pnpm test` | Vitest across workspaces | `test` runs `pnpm --filter web test` |
+| `pnpm build` | Turborepo build | `build` |
+| `pnpm e2e` | Playwright | `e2e-smoke` runs only `smoke.e2e.ts`; full suite in `e2e.yml` |
+| `pnpm syncpack` | Dependency version drift | `syncpack` |
+| `pnpm knip` | Unused files, exports, dependencies | `knip` |
+| `pnpm jscpd` | Copy-paste duplication | `jscpd` |
+| `pnpm tech-debt` | TODO/FIXME/HACK/XXX/BUG markers | `tech-debt`, `continue-on-error: true` |
+| `pnpm validate-agents-md` | Every backticked `pnpm` command in `AGENTS.md` exists and runs | `agents-md-validation` |
+| `pnpm generate:openapi -- --check` | `apps/web/openapi.json` matches the schemas | `lint` job |
+| `pnpm generate:openui-signatures -- --check` | `packages/pi-protocol/src/openui-signatures.ts` matches hax-design exports | `lint` job |
+| `pnpm verify-deployment-readiness` | Env contract, trust zone, migration probes | `cloudflare-release-gate`; `deploy-readiness` in CircleCI |
+| `pnpm check-design-drift` | Design token and pattern violations | Not wired into either pipeline; run manually |
+
+`pnpm generate:docs` regenerates `docs/api.md`, `docs/architecture.md`, `docs/architecture.mmd`, and `docs/project-structure.md`. It is not a CI gate, so run it when you change the generator or the OpenAPI document.
+
+## Quality scripts
+
+**syncpack.** `pnpm syncpack` is `syncpack lint --dependency-types prod,dev,peer`; `syncpack:fix` applies fixes. `.syncpackrc` declares three version groups: workspace dependencies pinned to `workspace:*`, `nitro` and `tempo-sdk` ignored (tag-based versions), and the retired ESLint/Prettier packages banned.
+
+**knip.** `knip.json` declares per-workspace `entry` and `project` globs. Entry points define public surface: for `apps/web` that includes routes, `scripts/**/*.ts`, `user-pi-durable.worker.ts`, and tests; for `packages/hax-design` it includes tests. `ignoreIssues` whitelists export counts in eleven shadcn primitives that intentionally export more than one symbol.
+
+**jscpd.** `.jscpd.json` sets `threshold: 5`, `minTokens: 50`, `minLines: 5`, and ignores tests, `routeTree.gen.ts`, and build output. Reports land in `report/`; CI uploads them.
+
+**Tech debt.** `scripts/scan-tech-debt.sh` runs ripgrep for `TODO|FIXME|HACK|XXX|BUG` in comment position across `apps/web/src` and `packages/hax-design/src`, writes `tech-debt-report.json`, and exits 1 on any hit. CI marks the step `continue-on-error: true`.
+
+**Design drift.** `pnpm check-design-drift` (`scripts/check-design-drift.js`) scans `packages/hax-design/src` for five violation classes: `--an-*` tokens in `components/fleet-pi`, raw Tailwind palette colors in fleet-pi, `rounded-[100px]` instead of `rounded-full`, inline `style` props, and CSS with animation or transition but no `prefers-reduced-motion` guard. It is a manual gate.
+
+**AGENTS.md validator.** `scripts/validate-agents-md.js` extracts every backticked `pnpm ...` command from `AGENTS.md`, resolves the script name against the root `package.json`, and executes the safe ones. Three sets skip execution: `EXISTENCE_ONLY_SCRIPTS` (mutating or credential-dependent, such as `e2e`, `chat:migrate`, and the `neon:*` commands), `CI_JOB_COVERED_SCRIPTS` (each already has its own job), and skip patterns for Pi tool commands and placeholders. In CI it also skips `pnpm test` so it runs in parallel with the test job.
+
+## Generators
+
+| Generator | Script | Output |
+| --- | --- | --- |
+| OpenAPI document | `apps/web/scripts/generate-openapi.ts` | `apps/web/openapi.json`, formatted through the `vp` CLI so it inherits the root `fmt` block |
+| OpenUI signatures | `packages/hax-design/scripts/generate-openui-signatures.ts` | `packages/pi-protocol/src/openui-signatures.ts` |
+| Reference docs | `scripts/generate-docs.js` | `docs/api.md`, `docs/architecture.md`, `docs/architecture.mmd`, `docs/project-structure.md` |
+| Route tree | `@tanstack/router-plugin` | `apps/web/src/routeTree.gen.ts`, regenerated on dev/build |
+
+## Database and repair scripts
+
+| Command | Script | Requires |
+| --- | --- | --- |
+| `pnpm chat:migrate` | `apps/web/scripts/chat-migrate.ts` | `FLEET_PI_CHAT_MIGRATION_DATABASE_URL` (owner) |
+| `pnpm auth:migrate` | `scripts/auth-migrate.sh` → `auth-migrate.ts`, `auth-post-migrate.ts` | `FLEET_PI_AUTH_MIGRATION_DATABASE_URL` (owner) |
+| `pnpm --filter web chat:purge` | `apps/web/scripts/purge-chat-mirror.ts` | Owner connection |
+| `pnpm quarantine-orphan-sessions` | `apps/web/scripts/quarantine-orphan-sessions.ts` | Owner; `--dry-run` first, `--purge` after approval |
+| `pnpm remap-auth-user-ids -- --file=remap.csv` | `apps/web/scripts/remap-auth-user-ids.ts` | Owner; supports `--dry-run` |
+| `pnpm verify-deployment-readiness` | `apps/web/scripts/verify-deployment-readiness.ts` | Deployment env; migration URLs enable live probes |
+
+`chat:migrate` resolves the app role (default `fleet_pi_app`, overridable with `FLEET_PI_APP_ROLE`), applies registered migrations in one transaction, then grants runtime privileges. `quarantine-orphan-sessions` copies `user_id IS NULL` rows into `pi_sessions_quarantine` and only deletes with `--purge`. `remap-auth-user-ids` rewrites `user_id` in `pi_user_providers`, `pi_user_settings`, `pi_sessions`, and `pi_session_tombstones` after verifying the new id against `neon_auth."user"`.
+
+## Neon infrastructure
+
+| Command | What it does |
+| --- | --- |
+| `pnpm neon:plan` | `neon config plan` with `NEON_API_KEY` unset |
+| `pnpm neon:deploy` | `neon deploy --env .env.local --update-existing --allow-protected` |
+| `pnpm neon:env-pull` | `neon env pull` into local env |
+| `pnpm neon:verify` | `node scripts/verify-neon-backend.mjs` |
+| `pnpm build:cloudflare` | `FLEET_PI_TARGET=cloudflare vite build` in `apps/web` |
+
+The declarative source is `neon.ts` (Managed Auth, AI Gateway, preview branches, `dataApi: false`). `neon deploy` provisions services only; run both migrations separately.
+
+## shadcn registry
+
+Primitives come from the registry into `packages/hax-design`, never into the app:
 
 ```zsh
-pnpm --filter web dev
-pnpm --filter web test
-pnpm --filter @workspace/hax-design typecheck
-pnpm --filter @workspace/pi-protocol test
+pnpm dlx shadcn@latest add <name> -c packages/hax-design
 ```
 
-## TypeScript
+`packages/hax-design/components.json` uses style `base-nova`, `src/styles/globals.css` for variables, `lucide` icons, and two remote registries (`@fluid`, `@agent-elements`). Export the component through the package `exports` map if a route needs it; knip will flag it otherwise.
 
-`pnpm typecheck` runs `tsc --noEmit` in each workspace through Turborepo. TypeScript 7 (`^7.0.2`) is the current compiler across all three workspaces. The web app uses path aliases (`@/lib/...`) resolved by the Vite `resolve.tsconfigPaths` setting and by Vitest.
-
-`tsc --noEmit` remains the authoritative type gate. Oxlint's `typeAware: true` option only feeds the type-aware nursery rules; it is not a second compiler gate.
-
-Protocol types are the source of truth for wire shapes. Do not duplicate them in app code.
-
-TypeScript scripts run through `vpx`, the Vite+ script runner that replaced `tsx`. Examples live in `apps/web/package.json` and `packages/hax-design/package.json`:
-
-```zsh
-pnpm --filter web exec vpx scripts/generate-openapi.ts
-pnpm --filter web chat:migrate
-```
-
-## Linting and formatting
-
-Formatting and linting run through **Vite+** (`vite-plus`, the `vp` CLI), which hosts **Oxlint** and **Oxfmt**. ESLint and Prettier are retired.
-
-All configuration lives in the `fmt` and `lint` blocks of the root `vite.config.ts`. A `fmt` or `lint` block added to a nested `vite.config.ts` replaces the root block instead of merging, so every static-analysis policy belongs at the root. `apps/web/vite.config.ts` deliberately holds only build configuration.
-
-### Oxfmt
-
-| Setting | Value |
-| --- | --- |
-| Print width | 80 |
-| Indent | 2 spaces |
-| Semicolons | off |
-| Trailing commas | ES5 |
-| Quotes | double |
-| End of line | LF |
-
-Oxfmt also sorts imports, replacing the retired ESLint `import/order` rule. The groups are `builtin`, `external`, `internal`, `parent`, `sibling`, `index`, `type`, with `@workspace/`, `~/`, `@/`, and `#` treated as internal prefixes. Tailwind class strings are sorted against `packages/hax-design/src/styles/globals.css`, including class strings passed to `cn` and `cva`.
-
-`sortPackageJson` is off so `package.json` files keep byte parity with the Prettier era.
-
-Ignored: build output (`dist`, `.turbo`, `.output`, `.nitro`, `.tanstack`, `.vinxi`, `coverage`, `.pnpm-store`), generated files (`**/routeTree.gen.ts`, `packages/pi-protocol/src/openui-signatures.ts`), `pnpm-lock.yaml`, the prose trees (`agent-workspace/**`, `docs/**`, `.pi/settings.json`, `.pi/*.md`, `.pi/skills/**`, `.pi/prompts/**`, `.pi/packages/**`, `.pi/themes/**`), and vendored extensions under `.pi/extensions/vendor/**`.
-
-`.pi/extensions` outside `vendor/` is deliberately not ignored: it is first-party code and must be formatted.
-
-### Oxlint
-
-The lint posture mirrors the retired ESLint configuration:
-
-- `correctness` rules are errors, `suspicious` rules are warnings. `--deny-warnings` is not used, so warnings stay advisory.
-- Active plugins: `typescript`, `import`, `unicorn`, `react`, `oxc`.
-- `options.typeAware` is on and `options.typeCheck` is off. tsgolint reads each file's own tsconfig.
-
-Rules of note in `vite.config.ts`:
-
-| Rule | Setting |
-| --- | --- |
-| `complexity` | error at 85 |
-| `max-lines` | error at 1200 |
-| `max-lines-per-function` | error at 460 |
-| `unicorn/prefer-node-protocol` | error |
-| `typescript/no-unnecessary-condition` | error, disabled for `agent-elements` and `.pi/extensions` |
-| `typescript/no-unsafe-type-assertion` | error in source, off in `__tests__` |
-| `react/set-state-in-effect`, `react/refs`, `react-hooks/exhaustive-deps` | warn |
-| `no-restricted-imports` | error in `apps/web` for `@/components/*`; error in `packages/hax-design` for `@workspace/hax-design/*` |
-
-Tests additionally load the `vitest` plugin. `.pi/extensions` disables `no-console` because console output is intentional CLI behavior.
-
-Naming is no longer a lint rule. `@typescript-eslint/naming-convention` was retired; naming conventions are documented in `AGENTS.md` and enforced in review. See [Patterns and conventions](how-to-contribute--patterns-and-conventions).
-
-### Retired-config guard
-
-`pnpm guard:no-eslint-prettier` runs `scripts/guard-no-eslint-prettier.mjs`. It walks the repository and fails if any file starts with `eslint.config.`, `.eslintrc`, `.eslintignore`, `.prettierrc`, or `.prettierignore`. CI runs it in the `lint` job.
-
-`.syncpackrc` separately bans the packages `eslint`, `prettier`, `prettier-plugin-tailwindcss`, `@tanstack/eslint-config`, and `typescript-eslint`, so `pnpm syncpack` fails if any reappears in a manifest.
-
-Never add `.prettierrc`, `.prettierignore`, or an `eslint.config.*`. The guard exists because both toolchains were removed on purpose.
-
-### Husky and lint-staged
-
-`.husky/pre-commit` runs `pnpm exec lint-staged`, which applies `vp fmt` to staged `ts,tsx,js,jsx,json,css,md` files and `vp lint --fix` to staged source files in `apps/web`, `packages/hax-design`, `packages/pi-protocol`, and `.pi/extensions`. `git config core.hooksPath` must point at `.husky`.
-
-```zsh
-pnpm lint
-pnpm format
-pnpm format:check
-```
-
-Do not bypass the hook with `--no-verify`. Fix the lint error or adjust the root `vite.config.ts` block with a reason.
-
-## Repository quality scripts
-
-| Command | What it checks |
-| --- | --- |
-| `pnpm format` | Rewrite files with Oxfmt |
-| `pnpm format:check` | Fail if Oxfmt would change any file |
-| `pnpm guard:no-eslint-prettier` | Fail if a retired ESLint/Prettier config file reappears |
-| `pnpm syncpack` | Dependency version consistency across workspaces |
-| `pnpm syncpack:fix` | Apply consistent versions |
-| `pnpm knip` | Unused files, exports, and dependencies |
-| `pnpm jscpd` | Duplicate code with a 5% threshold |
-| `pnpm tech-debt` | TODO/FIXME/HACK/XXX/BUG markers |
-| `pnpm validate-agents-md` | Runs backticked `pnpm` commands in `AGENTS.md` |
-
-`knip.json` defines entry points per workspace, including routes, scripts, Workers tests, and the Durable Object worker entry. When adding a new entry point, update `knip.json` or knip will report it as unused.
-
-`jscpd` scans `apps/web/src` and `packages/hax-design/src` with a 50-token, 5-line minimum. The configured threshold is 5%.
-
-`scripts/scan-tech-debt.sh` scans source comments and writes `tech-debt-report.json`. CI treats findings as informational rather than a hard failure.
-
-## Documentation generation
-
-`pnpm generate:docs` runs `scripts/generate-docs.js`:
-
-1. Regenerates `apps/web/openapi.json` with `pnpm --filter web generate:openapi`.
-2. Writes `docs/api.md` from the OpenAPI document.
-3. Writes `docs/architecture.mmd` and `docs/architecture.md`.
-4. Writes `docs/project-structure.md`.
-
-Never edit those outputs by hand. Change the generator or the source schemas.
-
-`pnpm generate:openui-signatures` regenerates `packages/pi-protocol/src/openui-signatures.ts` from the hax-design OpenUI library. CI runs the generator with `-- --check` to catch drift.
-
-## Build and bundle analysis
-
-```zsh
-pnpm build
-pnpm --filter web build
-```
-
-The web build writes `apps/web/bundle-report/stats.html` through `rollup-plugin-visualizer`. Open it after a build to inspect bundle composition. The Cloudflare build uses `pnpm --filter web build:cloudflare`, which enables the Cloudflare Vite plugin and worker-global-scope shims.
-
-## Test and QA tooling
-
-- Vitest for unit and integration tests; see [Testing](how-to-contribute--testing).
-- Playwright for browser flows, with a dev server started by the config.
-- `.github/workflows/qa.yml` runs a manual QA automation job with the Droid CLI and ImageMagick installed.
-- `.factory/skills/qa/` contains the QA skill configuration when present.
-
-## CI and release tooling
-
-| Workflow | Tooling |
-| --- | --- |
-| `.github/workflows/ci.yml` | Lint and format checks, retired-config guard, typecheck, syncpack, tests, build, knip, jscpd, tech-debt, AGENTS validation, E2E smoke, release gate |
-| `.circleci/config.yml` | Mirrors the GitHub gates and adds `deploy-readiness` plus an approval-gated production redeploy |
-| `.github/workflows/e2e.yml` | Full Playwright suite on schedule or `e2e:full` label |
-| `.github/workflows/cloudflare.yml` | Wrangler build and deploy; preview isolation checks |
-| `.github/workflows/neon_workflow.yml` | Neon branch create/diff/delete per PR |
-| `.github/workflows/release.yml` | Tag release checks |
-| `.github/workflows/qa.yml` | Manual QA automation |
-
-CI runs on Blacksmith runners. Node comes from `.nvmrc` (`24.22.2`); pnpm comes from the pinned package manager field.
-
-### CircleCI lane
-
-`.circleci/config.yml` mirrors the GitHub Actions gate list so a branch can be validated in either system. It runs `lint` (which includes `pnpm exec vp check --no-fmt`, `pnpm exec vp fmt --check`, `pnpm guard:no-eslint-prettier`, the OpenUI signature check, and the OpenAPI drift check), `typecheck`, `syncpack`, `knip`, `jscpd`, `tech-debt`, `test`, `build`, `validate-agents-md`, and `deploy-readiness`.
-
-On `main`, an `approval` job holds the production path before `deploy-production` runs, so the CircleCI redeploy cannot race the GitHub Actions deploy on push. `deploy-production` records a CircleCI deployment through `circleci run release` for tracking and rollback.
-
-CircleCI uses the `cimg/node:24.22.2` image and installs pnpm by hand at the pinned version. There are no orbs: corepack and the node orb conflict with pnpm 11. `.circleci/info.yml` and `.circleci/rollback.yml` support the pipeline.
-
-## Dependency governance
-
-`pnpm-workspace.yaml` holds:
-
-- Security floors and compatibility overrides with a reason and review date.
-- `minimumReleaseAgeExclude` for trusted publishers whose releases would otherwise fail the 24-hour freshness guard.
-- `allowBuilds` for packages that need install scripts.
-
-`pnpm syncpack` checks direct dependency versions across manifests. Dependabot opens grouped update PRs. Do not remove an override without re-resolving the lockfile and testing the affected path.
-
-`.syncpackrc` also carries an `isBanned` group for the retired ESLint/Prettier packages, so syncpack fails if one is reintroduced.
-
-## Related pages
-
-- [Development workflow](how-to-contribute--development-workflow)
-- [Testing](how-to-contribute--testing)
-- [Deployment](deployment)
-- [Dependencies reference](reference--dependencies)
+Related: [Development workflow](how-to-contribute--development-workflow) · [Testing](how-to-contribute--testing) · [Patterns and conventions](how-to-contribute--patterns-and-conventions) · [Deployment](deployment) · [Configuration](reference--configuration)

@@ -2,191 +2,154 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi runs in production on Cloudflare Workers (`workerd`) paired with Cloudflare Durable Objects and SQLite storage. The architecture hosts conversational transcripts inside a stateful, per-user `UserPiDurable` Durable Object, while using stateless worker isolates to serve HTTP routing, authentication, edge rate limiting, and client assets.
+On Cloudflare, a new conversation is a `durable:<id>` session whose transcript lives in the signed-in user's `UserPiDurable` Durable Object. The Worker keeps the HTTP surface, Settings, and catalogs; the object keeps the conversation, the `@earendil-works/pi-durable` Harness, and, without a Daytona key, a small text-only workspace.
 
 ## Purpose
 
-This document explains how Fleet Pi operates within Cloudflare's serverless edge environment. It details the Worker entry point, request lifecycle scoping, rate limit enforcement, transcript storage in Durable Object SQLite, turn concurrency gating, conversational forking, and account erasure.
+Local and legacy sessions are Pi JSONL files on a disk a Worker does not have. Hosted sessions need a transcript that survives isolate restarts, a harness that owns tool execution, and a deletion path that removes user data. `apps/web/src/lib/pi/durable/` supplies all three behind a `durable:` id.
 
-## Directory and Layout
+## Directory layout
 
-The durable hosting infrastructure spans:
-
-```text
-apps/web/
-├── wrangler.jsonc            # Cloudflare Workers bindings, DO declarations, and env vars
-├── src/
-│   ├── server.ts             # Cloudflare Worker entry (fetch handler & DO re-export)
-│   └── lib/
-│       ├── runtime/
-│       │   └── request-scope.ts  # AsyncLocalStorage per-request resource scoping
-│       ├── deployment/
-│       │   ├── edge-rate-limit.ts # Edge rate limiter implementation & bindings
-│       │   └── environment.ts     # Deployment target detection (Cloudflare vs Node)
-│       └── pi/
-│           ├── durable/
-│           │   ├── user-pi-durable.ts        # Core UserPiDurable Durable Object class
-│           │   ├── user-pi-durable.worker.ts # Standalone DO Worker entry (404 fetch)
-│           │   ├── hosted-harness.ts         # Pi Durable harness: models, tools, conversations
-│           │   ├── hosted-agent-turn.ts      # Worker-to-DO dispatch and proxy logic
-│           │   ├── hosted-sandbox-env.ts     # Hosted sandbox port contract and exec env
-│           │   ├── hosted-sandbox.ts         # Daytona-backed hosted sandbox operations
-│           │   ├── hosted-tool-registry.ts   # Tool registry and plan path policy
-│           │   ├── hosted-extensions.ts      # Hosted extension selection
-│           │   ├── durable-session.ts        # durable:* ID formatting and detection
-│           │   ├── durable-binding.ts        # Durable Object namespace stub helpers
-│           │   ├── durable-events.ts         # View diffing and NDJSON translation
-│           │   ├── durable-loop-settings.ts  # Harness loop/thinking settings mapping
-│           │   ├── durable-mcp.ts            # Hosted MCP server validation
-│           │   ├── durable-model.ts          # Provider stream registration for the DO
-│           │   ├── durable-model-resolve.ts  # BYOK model resolution inside the DO
-│           │   ├── durable-sandbox.ts        # Daytona sandbox lookup for the DO
-│           │   └── durable-sandbox-port.ts   # Daytona sandbox port for tool calls
-│           └── chat-runtime/handlers/
-│               └── post-chat.ts              # Hosted vs local routing branch
+```
+apps/web/src/lib/pi/durable/
+├── user-pi-durable.ts          UserPiDurable Durable Object class
+├── user-pi-durable.worker.ts   Worker entry for the Workers test runtime
+├── durable-namespace.ts        Binding lookup from request scope
+├── durable-binding.ts          userPiDurableName, userPiDurableStub
+├── durable-session.ts          durable: ids, isLegacyChatSession
+├── hosted-agent-turn.ts        Worker-side forwarder, list, fork, erase
+├── hosted-harness.ts           pi-durable Harness, tools, turn driver
+├── hosted-tool-registry.ts     Per-mode gating and workspace guards
+├── hosted-workspace-context.ts Prompt sections from the volume
+├── hosted-sandbox.ts           Daytona adapter over HostedSandboxPort
+├── hosted-sandbox-env.ts       ExecutionEnv over a HostedSandboxPort
+├── durable-sandbox.ts          readHostedSandboxStatus
+├── durable-sandbox-port.ts     openDaytonaSandboxPort
+├── durable-model.ts            createDurableModels
+├── durable-model-resolve.ts    resolveDurableAgentModel
+├── durable-loop-settings.ts    Loop settings, hostedHarnessKey
+├── durable-mcp.ts              HTTPS-only MCP validation
+├── hosted-extensions.ts        Re-export of selectHostedExtensions
+├── durable-events.ts           ConversationView to ChatStreamEvent
+├── do-workspace-store.ts       Text-only workspace in DO SQLite
+├── durable-workspace-fs.ts     WorkspaceFS over the DO store
+├── seed-template-bundle.ts     Bundled templates/agent-workspace
+├── cloudflare-workers.d.ts     Local cloudflare:workers typings
+└── cloudflare-workers-node-stub.ts  Node stand-in for that import
 ```
 
-## Cloudflare Worker Entry: `apps/web/src/server.ts`
+## Key abstractions
 
-The Worker entry point wraps TanStack Start's server handler to satisfy Cloudflare platform constraints:
-
-```typescript
-export { UserPiDurable } from "@/lib/pi/durable/user-pi-durable"
-
-export default {
-  async fetch(request: Request, ...rest: Array<unknown>) {
-    const limited = await enforceNamedEdgeRateLimit({
-      request,
-      env: rest[0] instanceof Object ? rest[0] : undefined,
-    })
-    if (limited) return limited
-
-    return runInRequestScope(() => {
-      bindWorkerEnv(rest[0])
-      return handler.fetch(request, ...rest)
-    })
-  },
-}
-```
-
-### Worker Entry Responsibilities
-
-1. **Durable Object Export**: Re-exports `UserPiDurable` so the Cloudflare runtime can instantiate Durable Object isolates based on `wrangler.jsonc`.
-2. **Edge Rate Limiting**: Intercepts requests before reaching application or auth layers, applying rate limiting rules.
-3. **Request Scope Binding**: Stores the Cloudflare `env` object in request-local storage via `runInRequestScope` and `bindWorkerEnv` before delegating to the TanStack Start server entry.
-
-## Request-Scoped Environment and Connection Isolation
-
-Cloudflare Workers prohibit sharing stateful I/O resources (such as active TCP sockets or database connection pools) across separate HTTP requests. Sharing a module-level Postgres pool between requests causes workerd to throw exceptions or hang.
-
-To resolve this, `apps/web/src/lib/runtime/request-scope.ts` uses `AsyncLocalStorage`:
-
-- `runInRequestScope(fn)` creates an isolated `Map` for the active request.
-- `bindWorkerEnv(env)` attaches the Cloudflare worker environment to this map.
-- `requestScoped(key, create)` returns a cached instance of a resource for the duration of the current request, or instantiates a fresh one if absent.
-- Outside of Cloudflare (e.g. local Node.js development or testing), `runInRequestScope` falls back to direct execution and preserves module-level singletons.
-
-## Hosted vs Local Routing
-
-When a chat turn reaches `postChatHandler` (`apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts`), it evaluates the deployment environment and session identifier:
-
-- **Hosted Route**: Triggered when `isCloudflareDeployment()` is true AND `!isLegacyChatSession(body)`. A session is hosted if it has a `durable:<conversationId>` prefix or if it is a newly created session on Cloudflare. Execution forwards to `streamHostedAgentTurn`.
-- **Local Route**: If the request specifies an explicit file path (`sessionFile`) or an existing UUID without the `durable:` prefix, it falls back to `handleChatTurn` in-process.
-
-## The `UserPiDurable` Durable Object
-
-Fleet Pi creates one `UserPiDurable` instance per user, addressed by the deterministic name returned by `userPiDurableName(userId)` (`apps/web/src/lib/pi/durable/durable-binding.ts`), which is the user id itself, rejected if empty or longer than 1024 bytes.
-
-### Architecture and SQLite Storage
-
-`UserPiDurable` (`apps/web/src/lib/pi/durable/user-pi-durable.ts`) extends `DurableObject` from `cloudflare:workers` and uses `@earendil-works/pi-durable/storage/sqlite/cloudflare`:
-
-- **Canonical Transcript**: Unlike local development, where JSONL files are canonical, hosted chat transcripts reside directly inside the Durable Object's SQLite storage.
-- **No Session Mirror on the Hosted Path**: The hosted turn returns from `streamHostedAgentTurn` without touching the local JSONL path, so no `pi_sessions` mirror write happens for it. Session lists come from the DO through `listHostedDurableSessions` (`apps/web/src/lib/pi/durable/hosted-agent-turn.ts`) and are merged with local summaries by `mergeDurableSessions`. Neon still holds auth, user settings, and BYOK credentials.
-- **Daytona Tool Port**: Tool executions within the DO are proxied to the user's remote Daytona workspace sandbox via `openDaytonaSandboxPort`.
-
-### Turn Concurrency Gate
-
-To prevent race conditions, `UserPiDurable` enforces a mutual-exclusion gate (`#gate`):
-
-```text
-Idle ──> [Acquire Turn Claim] ──> Running Turn ──> [Release Claim] ──> Idle
-  │                                    │
-  ├──> [Incoming Turn (whenBusy)]      ├──> [POST /agent/abort] ──> Aborted
-  │      ├── "steer" -> Inject         │
-  │      └── "followUp" -> Queue       └──> [Incoming Turn (no queue)] ──> 409 Busy
-  └──> [Incoming Fork] ──> Fork Claim ──> Complete ──> Idle
-```
-
-- **Turn Claim**: When `POST /agent` runs, it acquires a `TurnClaim`. If another turn request arrives without queue instructions, the DO responds immediately with `409 Conflict` (agent turn busy).
-- **Steering and Follow-Up**: If `whenBusy: "steer"` or `"followUp"` is specified, the prompt is injected into the active Pi session or placed on the follow-up queue without interrupting current execution.
-- **Forking**: `POST /fork` locks the gate with a `ForkClaim`, copies conversation history in SQLite to a new branch, and returns a fresh `durable:` session ID.
-
-### Tombstone Deletion
-
-Pi Durable 1.2 does not support granular, single-conversation hard deletion in SQLite. To delete an individual session, `DELETE /session?id=...` registers the conversation ID in a tombstone set under `fleet-pi:deleted-conversations`. Subsequent requests to load or resume that conversation return `404 Not Found`.
-
-### Account Erasure
-
-When a user triggers full data erasure via `DELETE /api/chat/account`:
-1. The server calls `eraseUserPiData(userId)` to delete Neon Postgres rows (mirrored sessions, settings, and BYOK credentials).
-2. The server calls `eraseHostedDurableData(userId)` which sends `DELETE /data` to the Durable Object.
-3. The DO aborts any active turn, clears internal queues, and invokes `await this.ctx.storage.deleteAll()`, permanently wiping all conversations and tombstones from SQLite.
-
-## Edge Rate Limiting
-
-Rate limiting is evaluated in `apps/web/src/lib/deployment/edge-rate-limit.ts` before requests reach application routes:
-
-| Rule Name | Target Paths | Limit | Window |
-| --- | --- | --- | --- |
-| `FLEET_PI_CHAT_START` | `POST /api/chat`, `POST /api/chat/new`, `POST /api/chat/resume` | 30 requests | 60 seconds |
-| `FLEET_PI_SIGN_IN` | `/api/auth/*` (sign-in, sign-up, callback) | 10 requests | 60 seconds |
-
-In production, rate limits use Cloudflare Workers rate limiting bindings (`env.FLEET_PI_CHAT_START` and `env.FLEET_PI_SIGN_IN`) declared in `apps/web/wrangler.jsonc`. When the binding is absent and the request runs on Cloudflare, or when `allowMemoryLimit` is passed explicitly, the limiter falls back to an in-memory sliding-window bucket capped at 2,048 entries.
-
-## Cloudflare Workers vs Local Node Development
-
-| Characteristic | Cloudflare Workers (`apps/web`) | Local Node development |
+| Abstraction | File | What it does |
 | --- | --- | --- |
-| **Runtime** | Cloudflare Workers (`workerd`) | Node.js via Vite |
-| **Transcript Storage** | Durable Object SQLite (`UserPiDurable`) | JSONL in `.fleet/sessions/` |
-| **Data Durability** | Transcripts survive isolate teardown | Transcripts live on the local disk |
-| **Concurrency Control** | Stateful turn claims and turn gate inside the DO | In-process active session map |
-| **Rate Limiting** | Native Cloudflare rate limiting bindings | In-memory token bucket fallback |
-| **Auth Surface** | Cookie and session auth through `withAuthenticatedChatRequest` | Same auth checks, optional local Better Auth |
+| `UserPiDurable` | `apps/web/src/lib/pi/durable/user-pi-durable.ts` | Routes `/agent`, `/agent/abort`, `/sessions`, `/session`, `/fork`, `/data`, `/workspace/fs` |
+| `userPiDurableName` | `apps/web/src/lib/pi/durable/durable-binding.ts` | Object name is the user id; rejects empty or over 1024 UTF-8 bytes |
+| `streamHostedAgentTurn` | `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Resolves model and sandbox, then `stub.fetch("/agent")` |
+| `openHostedHarness` / `runAgentTurn` | `apps/web/src/lib/pi/durable/hosted-harness.ts` | Opens the harness and drives one turn against it |
+| `HostedToolMode` / `hostedToolAllowed` | `apps/web/src/lib/pi/durable/hosted-tool-registry.ts` | `sandbox`, `workspace` (file tools only), `model-only`; per-mode gating mirroring Plan mode |
+| `HostedSandboxPort` | `apps/web/src/lib/pi/durable/hosted-sandbox-env.ts` | `read`, `write`, `exec`, optional `list` |
+| `createDurableModels` / `resolveDurableAgentModel` | `apps/web/src/lib/pi/durable/durable-model.ts`, `durable-model-resolve.ts` | One-model pi-ai registry with a captured key; selection and OCC fallback |
+| `DoWorkspaceStore` | `apps/web/src/lib/pi/durable/do-workspace-store.ts` | Text-only workspace with write allowlists and size caps |
+| `eventsFromConversationView` | `apps/web/src/lib/pi/durable/durable-events.ts` | Diffs a conversation view into stream events |
 
-## Key Abstractions
+## How it works
 
-| Abstraction | Path | Purpose |
-| --- | --- | --- |
-| `apps/web/src/server.ts` | `apps/web/src/server.ts` | Worker entry point orchestrating rate limits, request scopes, and DO exports. |
-| `UserPiDurable` | `apps/web/src/lib/pi/durable/user-pi-durable.ts` | Cloudflare Durable Object managing per-user conversation state and SQLite transcripts. |
-| `streamHostedAgentTurn` | `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Proxies chat requests from the Worker to the `UserPiDurable` instance. |
-| `openHostedHarness` | `apps/web/src/lib/pi/durable/hosted-harness.ts` | Opens the Pi Durable harness inside the DO with hosted models and conversation operations. |
-| `runInRequestScope` | `apps/web/src/lib/runtime/request-scope.ts` | Guarantees connection pool isolation per HTTP request. |
+```mermaid
+graph TD
+    Browser["Browser NDJSON"] --> Worker["postChatHandler"]
+    Worker --> Forward["streamHostedAgentTurn"]
+    Forward --> Settings[("Neon: pi_user_settings, pi_user_providers")]
+    Forward --> Stub["USER_PI_DURABLE.getByName(userId)"]
+    Stub --> DO["UserPiDurable"]
+    DO --> SQL[("DO SQLite transcript")]
+    DO --> Harness["pi-durable Harness"]
+    Harness --> Registry["Tools: read, search, write, edit, bash, codemode, MCP"]
+    Registry --> Port{"HostedSandboxPort"}
+    Port -->|sandbox creds present| Daytona["Daytona volume"]
+    Port -->|no Daytona key| Store[("DO workspace store")]
+```
 
-## Key Source Files
+### Object naming
 
-| File | Purpose |
+One object per user id, and the name is the id itself. `userPiDurableName` rejects an empty id and any id over 1024 bytes, then `userPiDurableStub` calls `namespace.getByName(userId)`. Every read, write, fork, and erase for that user lands in the same object, so no cross-user lookup is possible without the id. `readDurableNamespace` reads `USER_PI_DURABLE` through `readBoundWorkerEnv()` from `apps/web/src/lib/runtime/request-scope.ts`, and returns `undefined` off Workers.
+
+### Request path
+
+`streamHostedAgentTurn` does the Worker-side preparation: read the namespace (missing means `503 {"message":"Hosted agent runtime is unavailable."}`), resolve the model via `resolveDurableAgentModel` (no result means `400 {"message":"Choose a model in Settings."}`), read sandbox status via `readHostedSandboxStatus` and project settings via `loadUserProjectSettings`, then `stub.fetch` at `https://user-pi-durable/agent` with `signal`. The body carries `prompt`, `create`, `conversationId`, `model`, `workspace`, and, when present, `mode`, `whenBusy`, `loop`, `extensions`, `codemode`, `mcpServers`, and `sandbox` (only when the sandbox is ready and has an `apiKey` and `sandboxId`).
+
+**Worker to DO trust zone.** The BYOK model config (`apiKey`) and the Daytona sandbox credentials (`apiKey`, `sandboxId`, `apiUrl`, `target`) cross into the Durable Object inside that JSON body. A comment in `hosted-agent-turn.ts` records the intent to resolve credentials inside the DO from Neon later instead of forwarding plaintext keys. Until then treat the DO request body as secret material: do not log it, and keep new credential fields on a key name redacted by `apps/web/src/lib/logger.ts`.
+
+### Durable Object surface
+
+`UserPiDurable` extends `DurableObject` from `cloudflare:workers`, declared locally in `apps/web/src/lib/pi/durable/cloudflare-workers.d.ts` so the DOM+Node tsconfig does not need `@cloudflare/workers-types`. The constructor runs `blockConcurrencyWhile` to open and seed the workspace store, then open the harness in `sandbox` mode.
+
+| Method and path | Behavior |
 | --- | --- |
-| `apps/web/wrangler.jsonc` | Cloudflare Worker configuration, DO definitions, and compatibility settings. |
-| `apps/web/src/server.ts` | Cloudflare Workers entry point and handler delegation. |
-| `apps/web/src/lib/pi/durable/user-pi-durable.ts` | Durable Object implementation with SQLite transcript storage. |
-| `apps/web/src/lib/pi/durable/hosted-harness.ts` | Pi Durable harness wiring models, tools, and conversation operations. |
-| `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | HTTP communication layer bridging Worker requests to Durable Objects. |
-| `apps/web/src/lib/deployment/edge-rate-limit.ts` | Edge rate limiting policy and binding handlers. |
+| `POST /agent` | Start or steer a turn; concurrent requests return 409 unless a same-conversation steer or follow-up |
+| `POST /agent/abort` | Abort the in-flight turn's `AbortController` |
+| `GET /sessions`, `GET /session?id=` | List conversations minus tombstoned ids; read one as `ChatMessage[]`, 404 on tombstone or missing |
+| `DELETE /session?id=`, `DELETE /data` | Tombstone one conversation; or abort, `ctx.storage.deleteAll()`, re-seed |
+| `POST /fork`, `POST /workspace/fs` | Fork (404 missing, 400 empty); Workspace panel file operations against the DO store |
 
-## Entry Points for Modification
+A turn is gated by a `TurnClaim` reserved before the first await, so a fork cannot pass the idle check while the body is still being read. The claim holds the conversation id, the abort controller, and a `settled` promise. Once the NDJSON stream is returned, `handedOff` is true and the stream releases the gate in its own `finally` after `controller.close()`; if the response never hands off, `#startAgentTurn` releases it instead.
 
-- **Adding Durable Object HTTP Endpoints**: Add route dispatch branches inside `UserPiDurable.fetch` in `apps/web/src/lib/pi/durable/user-pi-durable.ts`. The current endpoints are `POST /agent`, `POST /agent/abort`, `GET /sessions`, `GET /session`, `DELETE /session`, `POST /fork`, and `DELETE /data`.
-- **Adjusting Rate Limits**: Modify the thresholds or windows in `EDGE_RATE_LIMIT_RULES` and the path matching in `rateLimitRuleForRequest`, both inside `apps/web/src/lib/deployment/edge-rate-limit.ts`.
-- **Configuring Cloudflare Bindings**: Update bindings in `apps/web/wrangler.jsonc` and expose them through `bindWorkerEnv` in `apps/web/src/server.ts`.
+### Harness reuse
 
-## Related Links
+The harness is per object, not per conversation. `#ensureHarness` reuses the open harness only when the tool mode, the model config, `hostedHarnessKey`, and the sandbox port all match. The model comparison (`sameDurableModelConfig`) covers provider, modelId, apiKey, baseUrl, and api; the key is built from `loop`, `extensions`, `codemode`, and `mcpServers`.
 
-- [Apps overview](apps)
-- [Web app](apps--web)
-- [Chat API](apps--web--chat-api)
-- [Pi integration](apps--web--pi-integration)
-- [Deployment](deployment)
-- [Durable agent runtime system](systems--durable-agent-runtime)
+On a turn, `runAgentTurn` either creates a conversation with `ownership: { kind: "ownerless" }` and the turn's model, or opens the existing `conversationId`, then calls `conversation.configure({ tools, model })` so a resumed conversation switches to this turn's model and mode. It reads `viewState`, subscribes to updates, submits, and waits while honoring the abort signal. `createDurableModels` rebuilds the one-model registry with the key captured at open time, so a rotated key forces a reopen; gateway hosts (`*.neon.tech`) get `max_tokens` 25000, other endpoints 32000.
+
+### Events and tools
+
+`eventsFromConversationView` diffs each new `ConversationView` against a `DurableViewDiff` (text per entry key, tool snapshots, live text, compaction key) and emits `delta`, `tool`, and `compaction` frames. The first view only baselines entry ids. A new user entry flushes the queue with `{type:"queue", steering:[], followUp:[]}`. The turn closes with `done` carrying accumulated text and tool parts, or with `stopReason: "aborted"` on `AbortError`.
+
+`sandboxTools` defines `read`, `search`, `write`, `edit`, and `bash` against the execution env, gated by `hostedPathBlock` (the path must resolve inside `/home/daytona/agent-workspace`) and `hostedBashBlock` (Plan-mode command policy plus workspace guards). `optionalTools` adds `workspace_status`, `codemode`, and one stub tool per validated HTTPS MCP server. `toolsForChatMode` filters: `model-only` gets nothing, `workspace` keeps only the four file tools, `sandbox` keeps everything the chat mode allows. Harness-mode writes into protected paths need `confirm: true`.
+
+Bundled hosted extensions are fixed by `selectHostedExtensions` in `packages/pi-protocol/src/hosted-resources.ts`: `hosted-sandbox`, `workspace-context`, `workspace-status`. Volume JavaScript is never evaluated.
+
+### Workspace without a Daytona key
+
+Without a sandbox the turn runs in `workspace` mode against the DO store. It is text-only, capped at 64 KiB per file, 2 MiB total, 500 files, 500 directories, and 1024 bytes per path. Writes are limited to `AGENTS.md`, `README.md`, and the directories `artifacts/`, `evals/`, `instructions/`, `memory/`, `pi/prompts/`, `pi/skills/`, `plans/`, `scratch/`, `system/`. `exec` always returns the "shell needs a Daytona sandbox" message. When a sandbox connection later appears, `#syncWorkspaceStore` copies store files onto the volume without blocking the turn and without overwriting differing files, which land under `.fleet/do-import/`.
+
+`bundledSeedTemplate()` (`apps/web/src/lib/pi/durable/seed-template-bundle.ts`) inlines `templates/agent-workspace/**/*.{md,json}` and `.gitkeep` directory markers at build time through eager `?raw` globs, and requires a numeric `version` in `template.json`. A seed failure is logged and never blocks chat.
+
+### Tombstones and account erasure
+
+Pi Durable 1.2 has no per-conversation delete, and `ctx.storage.deleteAll()` is all-or-nothing. Deleting one hosted session records a tombstone: `#deleteSession` aborts any in-flight turn for that conversation, verifies it exists, and appends its id to the `fleet-pi:deleted-conversations` list in DO KV. Every read path checks that list, so `#listSessions` filters and `#readSession`, `#agentTurn` (non-`create`), and `#forkSession` return 404. Entries stay until account erasure; deleting a tombstoned session again returns `{deleted:true}`.
+
+`DELETE /api/chat/account` (`apps/web/src/routes/api/chat/account.ts`) requires a signed-in user, then calls `eraseUserPiData(userId)` in `apps/web/src/lib/db/pi-session-deletion.ts` to drop mirrored sessions and BYOK rows (500 with `erased.reason`), then `eraseHostedDurableData(userId)` to call the DO's `DELETE /data` (500 with `hosted_erase_failed`). Inside the object, `#eraseAll` aborts any turn, waits for it to settle, awaits the workspace handover, drops the harness and storage references, clears the queue, resets the sandbox port and its connection key, runs `ctx.storage.deleteAll()`, then reopens the workspace store and the harness in `sandbox` mode. Both steps matter: the first alone leaves transcripts, the second alone leaves the Neon projection. The response reports `scope: "pi-mirror+hosted"` when a DO was erased and `"pi-mirror"` when no binding existed; auth identity rows are untouched.
+
+## Integration points
+
+- **Chat API:** this path runs when `isCloudflareDeployment()` and the session is not legacy. See [Chat API](apps--web--chat-api).
+- **Pi runtime:** `apps/web/src/lib/pi/server-runtime.ts` is never used for `durable:` sessions. See [Pi integration](apps--web--pi-integration).
+- **Session APIs:** `/api/chat/sessions` merges `listHostedDurableSessions`; `/api/chat/session` and `/api/chat/resume` route `durable:` ids to `readHostedDurableSession`.
+- **Daytona:** `readHostedSandboxStatus` and `openDaytonaSandboxPort` wrap `apps/web/src/lib/daytona/`.
+
+## Entry points for modification
+
+| Change | File |
+| --- | --- |
+| Add a DO endpoint | `apps/web/src/lib/pi/durable/user-pi-durable.ts` (`fetch`), then a caller in `hosted-agent-turn.ts` |
+| Change what crosses Worker to DO | `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` body plus `AgentTurnBody` |
+| Add a hosted tool | `apps/web/src/lib/pi/durable/hosted-harness.ts`, gating in `hosted-tool-registry.ts` |
+| Change hosted model resolution | `apps/web/src/lib/pi/durable/durable-model-resolve.ts` |
+| Change workspace store rules | `apps/web/src/lib/pi/durable/do-workspace-store.ts` |
+| Change seed bundling | `apps/web/src/lib/pi/durable/seed-template-bundle.ts` |
+
+## Key source files
+
+| File | Role |
+| --- | --- |
+| `apps/web/src/lib/pi/durable/user-pi-durable.ts` | DO class: routing, turn gate, tombstones, erasure |
+| `apps/web/src/lib/pi/durable/user-pi-durable.worker.ts` | Worker entry for `apps/web/vitest.workers.config.ts` |
+| `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Worker to DO forwarder plus list, read, fork, abort, erase |
+| `apps/web/src/lib/pi/durable/hosted-harness.ts` | Harness open, tool definitions, turn driver, fork, list |
+| `apps/web/src/lib/pi/durable/hosted-tool-registry.ts` | Mode gating, path and bash guards |
+| `apps/web/src/lib/pi/durable/durable-session.ts` | `durable:` id helpers and legacy detection |
+| `apps/web/src/lib/pi/durable/do-workspace-store.ts` | Text-only workspace store with limits |
+| `apps/web/src/lib/pi/durable/seed-template-bundle.ts` | Build-time seed template |
+| `apps/web/src/lib/pi/durable/durable-events.ts` | View to `ChatStreamEvent` conversion |
+| `apps/web/src/routes/api/chat/account.ts` | Account erasure endpoint |
+
+Related: [Web app](apps--web) · [Chat API](apps--web--chat-api) · [Pi integration](apps--web--pi-integration) · [Durable agent runtime](systems--durable-agent-runtime) · [Workspace store and seeding](systems--workspace-store-and-seeding) · [Deployment](deployment)

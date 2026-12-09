@@ -2,186 +2,130 @@
 
 Active contributors: Zachary Bensalem
 
-The Resource browser is the Pi Resources panel in the right canvas. It shows what the current Pi runtime can actually load: skills, prompts, extensions, packages, themes, and the AGENTS context files that shape a session. It is a read-only inventory. Installation happens through the `resource_install` tool or Settings, not from this panel.
-
-This page covers the panel, the resource catalog API, and the install lifecycle. For extension internals see [extensions](systems--extensions), for the full file tree see [workspace-memory](features--workspace-memory), and for the shell see [frontend](apps--web--frontend).
+The right panel is the workspace view next to the transcript. It holds three tabs, each scoped to `agent-workspace/`: Pi Resources (what Pi can load), Workspace (the file tree), and Artifacts (generated output). On desktop it opens inline at half the viewport and can be dragged wider; below 960px it becomes an overlay sheet.
 
 ## Purpose
 
-- Answer "what does the agent have available right now?" without opening `.pi/settings.json`.
-- Show workspace-installed resources alongside built-in and packaged resources.
-- Surface activation state so users know whether a resource is active, staged, or waiting on a reload.
-- Refresh automatically after the agent installs a resource mid-conversation.
-- Keep a clear distinction between Pi resources and arbitrary workspace files.
+- Show which Pi skills, prompts, extensions, packages, and themes are present, and whether they are active, staged, or reload-required.
+- Browse `agent-workspace/` without leaving the chat, with a file preview capped at 256 KB.
+- Surface `artifacts/` separately because generated output is not part of the agent home's source of truth.
+- Keep every read workspace-scoped so a panel cannot escape the project root.
 
 ## Key abstractions
 
-| Abstraction | Where it lives | Role |
+| Name | Defined in | Meaning |
 | --- | --- | --- |
-| `ChatResourceInfo` | `packages/pi-protocol/src/chat-protocol.ts` | Item shape: `name`, `path`, `workspacePath`, `source`, `activationStatus`, `installedInWorkspace`, optional description. |
-| `ChatResourcesResponse` | `packages/pi-protocol/src/chat-protocol.ts` | Arrays for `packages`, `skills`, `prompts`, `extensions`, `themes`, `agentsFiles`, plus `diagnostics`. |
-| `getResourceGroups` | `packages/hax-design/src/components/fleet-pi/pi/shared.tsx` | Turns the response into the six rendered groups. |
-| `ResourcesPanelContent` | `packages/hax-design/src/components/fleet-pi/pi/resources-panel.tsx` | Renders notices, skeleton, and grouped chips. |
-| `RIGHT_PANEL_REGISTRY.resources` | `packages/hax-design/src/components/fleet-pi/layout/right-panel-registry.tsx` | Right-panel definition titled "Pi Resources", with its refresh callback. |
-| `loadChatResources` | `apps/web/src/lib/pi/runtime/resource-catalog.ts` | Server-side catalog assembly. |
-| `loadWorkspaceResourceOverlay` | `apps/web/src/lib/pi/workspace-resource-catalog.ts` | Reads `agent-workspace/pi` and workspace settings. |
-| `ResourceActivationStatus` | `.pi/extensions/lib/resource-install.ts` | `active`, `staged`, or `reload-required`. |
-| `ResourceInstallResult` | `.pi/extensions/lib/resource-install.ts` | `kind`, `name`, `installedPath`, `activationStatus`, `settingsUpdated`, `reloadRequired`. |
-| `planResourceInstallRefresh` | `apps/web/src/lib/pi/resource-install-refresh.ts` | Pure decision for when to refetch after install. |
-| `useResourceInstallRefresh` | `apps/web/src/lib/pi/use-resource-install-refresh.ts` | Wires that decision into the chat page. |
+| `RIGHT_PANEL_REGISTRY` | `packages/hax-design/src/components/fleet-pi/layout/right-panel-registry.tsx` | `Record<ActiveRightPanel, RightPanelDefinition>` for `resources`, `workspace`, `artifacts` |
+| `RightPanelContentProps` | same file | The full prop bag a panel receives: mode, models, settings, resources, workspace tree, refresh handlers, `loadWorkspaceFile` |
+| `ResourcesPanelContent` | `packages/hax-design/src/components/fleet-pi/pi/resources-panel.tsx` | Renders grouped resource chip sections or a skeleton |
+| `getResourceGroups(resources, workspace)` | `packages/hax-design/src/components/fleet-pi/pi/shared.tsx` | Group ids: `skills`, `prompts`, `extensions`, `packages`, `themes`, `agentsFiles` |
+| `ResizableCanvas` | `packages/hax-design/src/components/fleet-pi/pi/resizable-canvas.tsx` | Pointer-drag width control with loading state |
+| `ChatResourceInfo` | `packages/pi-protocol/src/chat-protocol.ts` | `{ name, description?, activationStatus?, ... }` per resource |
+| `WorkspaceTreeNode` | `packages/pi-protocol/src/chat-protocol.ts` | Tree node with `name`, `path`, children |
+| `WorkspaceFileResponse` | `packages/pi-protocol/src/chat-protocol.ts` | `{ path, name, content, mediaType, size, status }` where status is `ok`, `too-large`, or `unsupported` |
+| `WORKSPACE_PREVIEW_MAX_BYTES` | `apps/web/src/lib/workspace/server.ts` | `256 * 1024` |
 
 ## How it works
 
-### Panel composition and groups
+Three tabs share one resizable canvas. Pi Resources groups skills, prompts, and extensions with source and status labels.
 
-The right canvas renders `Pi Resources` through `RIGHT_PANEL_REGISTRY`. `ResourcesPanelContent` receives `resources`, `loading`, `error`, and the workspace tree. It shows an error notice on failure, a skeleton on first load, then one chip section per group.
+![Fleet Pi Resources panel](../images/web-resources-panel.png)
 
-`getResourceGroups` defines the order:
+Workspace is a tree over `agent-workspace/` with a preview pane for the selected file.
 
-| Group | Label | Source |
-| --- | --- | --- |
-| `skills` | Skills | Workspace-installed skills from the API, merged with `agent-workspace/skills/*/SKILL.md` nodes found in the workspace tree. |
-| `prompts` | Prompts | `resources.prompts`. |
-| `extensions` | Extensions | `resources.extensions`. |
-| `packages` | Packages | `resources.packages`. |
-| `themes` | Themes | `resources.themes`. |
-| `agentsFiles` | Context | `resources.agentsFiles`, usually AGENTS files. |
+![Fleet Pi Workspace panel](../images/web-workspace-panel.png)
 
-Each section is a list of `ResourceChip` rows. A chip shows the name, a source badge, and an activation-status badge when present. Empty groups render an `Empty` chip rather than disappearing, so the panel has a stable shape. Hover text includes the description and the displayed path.
-
-The skills merge matters: `getWorkspaceSkillResources` reads the workspace tree directly, while the API's skills array can be limited to resources the loader resolved. Merging them means a newly written `SKILL.md` appears even before the Pi loader reports it.
-
-### Catalog API
-
-The panel's data comes from `GET /api/chat/resources`, handled by `apps/web/src/routes/api/chat/resources.ts`. The route authenticates with `withAuthenticatedChatRequest`, then calls `loadChatResources(context, { userId })`.
-
-`loadChatResources`:
-
-1. Builds `AgentSessionServices` through `createSessionServices`, using the project root and optional user id.
-2. Reads workspace Pi settings from `.pi/settings.json`.
-3. Asks the Pi `resourceLoader` for skills, prompts, extensions, themes, and AGENTS files.
-4. Loads the workspace overlay from `agent-workspace/pi`.
-5. Merges loader results with overlay entries by portable path, applying workspace metadata and activation status.
-6. Converts cache-backed sandbox paths into durable `agent-workspace/...` paths for the catalog.
-7. Appends diagnostics from the services and from resource-expectation checks.
-
-The workspace overlay reads `agent-workspace/pi/extensions/staged`, `extensions/enabled`, `packages`, and uses `.pi/settings.json` compatibility entries to decide whether workspace prompts, skills, and packages are active. It never invents resources. It only annotates what exists on disk.
-
-Themes and AGENTS files come straight from the loader. Packages come from the overlay plus workspace settings, because a package directory alone does not prove the package is active.
+### From launcher to canvas
 
 ```mermaid
-flowchart LR
-  A[Browser right panel] --> B[useChatResources]
-  B --> C[GET /api/chat/resources]
-  C --> D[loadChatResources]
-  D --> E[createSessionServices]
-  E --> F[Pi resourceLoader]
-  F --> G[skills / prompts / extensions / themes / AGENTS]
-  D --> H[loadWorkspaceResourceOverlay]
-  H --> I[agent-workspace/pi]
-  H --> J[.pi/settings.json]
-  G --> K[mergeResourceInfo]
-  I --> K
-  J --> L[activation status]
-  K --> M[ChatResourcesResponse]
-  L --> M
-  M --> B
-  B --> N[getResourceGroups]
-  N --> O[Skills / Prompts / Extensions / Packages / Themes / Context]
+graph LR
+    Header["ChatHeader launcher"] --> Shell["RightPanelShell"]
+    Shell --> Registry["RIGHT_PANEL_REGISTRY"]
+    Registry --> Resources["ResourcesPanelContent"]
+    Registry --> Workspace["WorkspacePanelContent"]
+    Registry --> Artifacts["ArtifactsPanelContent"]
+    Shell --> Resize["ResizableCanvas"]
+    Resources --> ResAPI["GET /api/chat/resources"]
+    Workspace --> TreeAPI["GET /api/workspace/tree"]
+    Workspace --> FileAPI["GET /api/workspace/file"]
+    Artifacts --> TreeAPI
+    FileAPI --> Store["Workspace server / FS"]
 ```
 
-### Install lifecycle
+`RightPanelShell` reads the active tab from the right-panel context, looks the definition up in `RIGHT_PANEL_REGISTRY`, and renders `definition.render(props)` inside `ResizableCanvas`. The definition also supplies the title, icon, loading predicate, refresh callback, and test ids (`pi-resources-canvas`, `pi-workspace-canvas`, `pi-artifacts-canvas`, plus `-mobile-panel` variants). Adding a tab means adding a registry entry, not editing the shell.
 
-Resources are installed by the `resource_install` Pi tool in `.pi/extensions/resource-install.ts`. It accepts `kind` (`skill`, `prompt`, `extension`, `package`), `name`, `source`, `sourceType` (`content`, `path`, `url`), and an optional `activate` flag.
+Panel state lives in `apps/web/src/lib/pi/use-chat-shell-state.ts` as `rightPanel`, `selectedWorkspacePath`, and `resourceCanvasWidth`, so switching tabs or resizing does not reset the conversation.
 
-It resolves the write target with `resolveHarnessWriteTarget`. A local runtime writes directly into the repository. A Daytona-backed session writes into a temporary directory and uploads the result to the sandbox volume, then persists `.pi/settings.json`. This keeps workspace writes in one place whether or not a sandbox is present.
+### Pi Resources
 
-`installWorkspaceResource` in `.pi/extensions/lib/resource-install.ts` then:
+`ResourcesPanelContent` renders one `ResourceChipSection` per group returned by `getResourceGroups`. The groups come from `GET /api/chat/resources`, which returns `{ skills, prompts, extensions, packages, themes, agentsFiles }` plus workspace-derived entries. Each `ChatResourceInfo` carries `activationStatus`:
 
-- Ensures `agent-workspace/pi/{skills,prompts,extensions/staged,extensions/enabled,packages}` exist.
-- Writes a skill as `agent-workspace/pi/skills/<name>/SKILL.md`.
-- Writes a prompt as `agent-workspace/pi/prompts/<name>.md`.
-- Writes an extension as a single TypeScript file under `extensions/staged` or `extensions/enabled`.
-- Copies a package directory into `packages/<name>` after checking it looks like a Pi package.
-- Adds the compatibility paths for `skills`, `prompts`, and `extensions` to `.pi/settings.json`.
-- Adds the package path too when `activate: true`.
+| Status | Meaning in the UI |
+| --- | --- |
+| `active` | Pi has loaded the resource for this session |
+| `staged` | Installed under `agent-workspace/pi/` but not activated |
+| `reload-required` | Installed and enabled; needs the next session to take effect |
 
-Activation status is deliberately blunt:
+This distinction mirrors the install rule: chat-driven installs land under `agent-workspace/pi/{skills,prompts,extensions,packages}`, skills and prompts apply after a reload, and extensions and packages stay staged until the user asks to activate them. `resource_install` is the tool that performs the write; see [Modes and plan mode](features--modes-and-plan-mode).
 
-| Kind | `activate` absent or false | `activate: true` |
+### Workspace and Artifacts
+
+Both tabs take the same `WorkspaceTreeResponse` from `GET /api/workspace/tree` and the same `loadWorkspaceFile` callback. They differ in scope: Workspace shows the whole `agent-workspace/` tree, Artifacts narrows to `<workspace root>/artifacts` through `getArtifactsScopePath` in `packages/hax-design/src/components/fleet-pi/pi/artifacts-utils.ts`. `isPathWithinScope` in `packages/hax-design/src/lib/workspace-path-nav.ts` keeps path navigation inside the owning tab, so a link cannot open a file from the other tab's subtree.
+
+File preview goes through `GET /api/workspace/file`. The server resolves the requested path against the workspace root, rejects anything that escapes it, then:
+
+- returns `status: "too-large"` with empty content when the file exceeds 256 KB (`WORKSPACE_PREVIEW_MAX_BYTES`);
+- samples the first 8 KB (`BINARY_SAMPLE_BYTES`) to decide whether the file is binary, returning `status: "unsupported"` with `mediaType: "application/octet-stream"`;
+- otherwise returns `status: "ok"` with `mediaType` set to `text/markdown`, `text/plain`, or `application/octet-stream`.
+
+Those three response fields are exactly what the client needs to choose between markdown rendering, plain text, and a "cannot preview" notice.
+
+Content search uses `GET /api/workspace/search?q=…`, which returns `createWorkspaceSearchResponse(context, q)`. `GET /api/workspace/health` reports store availability, and `POST /api/workspace/reindex` rebuilds the index. On hosted deploys the same routes are served from the Daytona volume or, without a Daytona key, from the Durable Object workspace store described in [Workspace store and seeding](systems--workspace-store-and-seeding).
+
+### Install-flow entry points
+
+Pi Resources is not read-only in every sense. Three entry points create resources:
+
+| Entry | Trigger | Path |
 | --- | --- | --- |
-| Skill | `reload-required` | `reload-required` |
-| Prompt | `reload-required` | `reload-required` |
-| Extension | `staged` | `reload-required` |
-| Package | `staged` | `reload-required` |
+| Chat | User asks for a skill or prompt | `resource_install` tool under `agent-workspace/pi/` |
+| Settings | Skills section toggles | `packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/resources-section.tsx` writing settings |
+| Slash command | `/config`, `/settings` open the dialog | `apps/web/src/lib/pi/use-local-slash-actions.ts` |
 
-Skills and prompts are content, so writing them is enough once the runtime reloads. Executable extensions and packages stay staged unless the user explicitly asks to activate them. The tool result repeats this: start a new session or reload before relying on the new resource.
-
-`reloadRequired` is always true for an install. The Settings Pi Harness pane can later flip extensions between Active and Staged and save the resource lists.
-
-### Refresh after install
-
-The chat page calls `useResourceInstallRefresh` with the current messages, resource and workspace refresh callbacks, the session id, and whether the workspace tree is loaded.
-
-`planResourceInstallRefresh` scans assistant messages for `tool-resource_install` parts whose state is `output-available` and whose `details.installedPath` is a string. It dedupes by `toolCallId` in a ref set that clears when the session changes. When it finds a new completed install, the hook refreshes resources and refreshes the workspace tree if it was already loaded or is expected to load.
-
-This means an install from chat updates the panel without a page reload, but it does not activate the resource. Activation still requires a runtime reload or a new session. A settings save also invalidates the resources query, so toggling extensions in Settings refreshes the same panel.
-
-### Resources versus workspace files
-
-The two right-panel views answer different questions:
-
-- Pi Resources is the resolved loader inventory. It is organized by resource type and is the place to check activation state and diagnostics.
-- Workspace is the raw `agent-workspace/` tree with file preview. It includes memory, plans, evals, artifacts, and anything else the agent wrote.
-
-They overlap on `agent-workspace/pi`, but the resource panel filters to loadable Pi resource types and adds status metadata. A file can exist in the workspace tree and never appear in Pi Resources, for example a plan or a scratch note. A package can appear in Pi Resources while its full file tree is only browsable through Workspace.
-
-The workspace tree is also the fallback signal for new skills, as described above. `countWorkspaceFiles`, `findWorkspaceNode`, and `displayResourcePath` in `shared.tsx` support that relationship and path display.
+There is no drag-and-drop uploader in the panel; the panel shows state, and the write paths live in the tool and settings layers.
 
 ## Integration points
 
-- `apps/web/src/routes/index.tsx` fetches resources with `useChatResources`, passes them to `RightPanelProvider`, and triggers `useResourceInstallRefresh`.
-- `apps/web/src/lib/pi/chat-queries.ts` owns the `["chat", "resources"]` key and invalidates it after settings and provider changes.
-- `packages/hax-design/src/components/fleet-pi/layout/right-panel-registry.tsx` maps the resources tab to `ResourcesPanelContent` and `refreshResources`.
-- `apps/web/src/lib/pi/runtime/session-factory.ts` creates the `resourceLoader` that produces the catalog.
-- `apps/web/src/lib/pi/workspace-resource-catalog.ts` supplies overlay entries and activation metadata.
-- `.pi/extensions/resource-install.ts` exposes the install tool; `.pi/extensions/lib/resource-install.ts` performs the writes.
-- `apps/web/src/lib/pi/slash-commands.ts` turns active skills and prompts into InputBar slash commands when `enableSkillCommands` is on.
-- [workspace-memory](features--workspace-memory) covers the non-resource parts of the same workspace tree.
-
-## Key source files
-
-| File | Purpose |
+| Direction | Interface |
 | --- | --- |
-| `packages/hax-design/src/components/fleet-pi/pi/resources-panel.tsx` | Panel content, error and loading states. |
-| `packages/hax-design/src/components/fleet-pi/pi/shared.tsx` | Group definitions, skill merge, path display, chip section. |
-| `packages/hax-design/src/components/fleet-pi/pi/workspace-panel.tsx` | Adjacent Workspace tree and preview panel. |
-| `packages/hax-design/src/components/fleet-pi/layout/right-panel-registry.tsx` | Right-panel tab registry and refresh wiring. |
-| `apps/web/src/routes/api/chat/resources.ts` | `GET /api/chat/resources`. |
-| `apps/web/src/lib/pi/runtime/resource-catalog.ts` | `loadChatResources` assembly. |
-| `apps/web/src/lib/pi/workspace-resource-catalog.ts` | Workspace overlay and activation status. |
-| `apps/web/src/lib/pi/resource-install-refresh.ts` | Pure refresh-plan logic. |
-| `apps/web/src/lib/pi/use-resource-install-refresh.ts` | Refresh effect and per-session dedupe. |
-| `.pi/extensions/resource-install.ts` | `resource_install` tool definition and sandbox upload. |
-| `.pi/extensions/lib/resource-install.ts` | File writes, package checks, settings updates, status rules. |
-| `packages/pi-protocol/src/chat-protocol.ts` | `ChatResourceInfo` and `ChatResourcesResponse`. |
-| `packages/pi-protocol/src/hosted-resources.ts` | Bundled hosted extension names used by Settings. |
+| Shell in | `RightPanelProvider` in `packages/hax-design/src/components/fleet-pi/layout/right-panel-context.tsx` supplies `chatPanelData`, `settingsActions`, `workspaceTree` |
+| Server in | `GET /api/chat/resources` (`apps/web/src/routes/api/chat/resources.ts`), `GET /api/workspace/tree`, `file`, `search`, `health` |
+| Protocol | `ChatResourcesResponse`, `WorkspaceTreeNode`, `WorkspaceTreeResponse`, `WorkspaceFileResponse` |
+| Path guard | `isPathWithinScope`, `WORKSPACE_ARTIFACTS_SCOPE` in `packages/hax-design/src/lib/workspace-path-nav.ts` |
+| Layout constants | `RESOURCE_CANVAS_VIEWPORT_RATIO` and related values in `packages/hax-design/src/lib/layout-constants.ts` |
 
 ## Entry points for modification
 
-- Add a resource group: extend `ChatResourcesResponse`, populate it in `loadChatResources`, then add an entry in `getResourceGroups` with an icon. The panel maps groups generically.
-- Change activation semantics: edit `activationStatusFor` in `.pi/extensions/lib/resource-install.ts` and `activationStatusForWorkspacePath` in `workspace-resource-catalog.ts` together. The two paths must agree.
-- Change install targets or validation: edit `installSkill`, `installPrompt`, `installExtension`, or `installPackage` in the extension library.
-- Change refresh behavior: edit `planResourceInstallRefresh` for decision logic and `useResourceInstallRefresh` for effect wiring.
-- Change how workspace skills appear: edit `getWorkspaceSkillResources` in `shared.tsx` and the skills merge in `loadChatResources`.
-- Add diagnostics: extend `collectDiagnostics` or `collectResourceExpectationDiagnostics` rather than formatting messages in the panel.
+| Change | File |
+| --- | --- |
+| Add a tab | `packages/hax-design/src/components/fleet-pi/layout/right-panel-registry.tsx` plus a panel component |
+| Change tab titles or icons | `RIGHT_PANEL_REGISTRY` entries |
+| Change preview size limit or binary detection | `apps/web/src/lib/workspace/server.ts` |
+| Change resource grouping | `getResourceGroups` in `packages/hax-design/src/components/fleet-pi/pi/shared.tsx` |
+| Change resize bounds | `packages/hax-design/src/lib/layout-constants.ts` and `packages/hax-design/src/components/fleet-pi/pi/resizable-canvas.tsx` |
+| Add a workspace route | `apps/web/src/routes/api/workspace/` |
 
-## Related links
+## Key source files
 
-- [provider-model-catalog](systems--provider-model-catalog)
-- [extensions](systems--extensions)
-- [workspace-memory](features--workspace-memory)
-- [frontend](apps--web--frontend)
-- [security](security)
-- [fleet-pi-shell](packages--hax-design--fleet-pi-shell)
-- [workspace-and-platform-endpoints](api--workspace-and-platform-endpoints)
+| File | Role |
+| --- | --- |
+| `packages/hax-design/src/components/fleet-pi/layout/right-panel-registry.tsx` | Tab registry |
+| `packages/hax-design/src/components/fleet-pi/layout/right-panel-shell.tsx` | Launcher and canvas host |
+| `packages/hax-design/src/components/fleet-pi/pi/resources-panel.tsx` | Pi Resources tab |
+| `packages/hax-design/src/components/fleet-pi/pi/workspace-panel.tsx` | Workspace tab |
+| `packages/hax-design/src/components/fleet-pi/pi/artifacts-panel.tsx` | Artifacts tab |
+| `packages/hax-design/src/components/fleet-pi/pi/resizable-canvas.tsx` | Width control |
+| `apps/web/src/routes/api/chat/resources.ts` | Resources endpoint |
+| `apps/web/src/lib/workspace/server.ts` | Tree, preview, search implementation |
+
+Related: [Features](features) · [Chat](features--chat) · [Workspace memory](features--workspace-memory) · [Agent workspace contract](primitives--agent-workspace-contract) · [Workspace system](systems--workspace-system) · [Fleet Pi shell](packages--hax-design--fleet-pi-shell) · [Workspace endpoints](api--workspace-and-platform-endpoints)

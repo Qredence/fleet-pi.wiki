@@ -1,217 +1,173 @@
-# Agent elements
+# agent-elements
 
 Active contributors: Zachary Bensalem
 
-`packages/hax-design/src/components/agent-elements/` is Fleet Pi's reusable agent conversation interface. It provides message list virtualization, tool execution cards, auto-scrolling streaming output, markdown formatting, user interactive questionnaires, and an expandable composer input bar.
+`packages/hax-design/src/components/agent-elements/` is the chat UI kit. It renders a transcript from the protocol's `ChatMessage` shape, owns the composer, and dispatches tool parts to specialized renderers. It is deliberately domain-agnostic: Fleet Pi wraps it (`FleetPiAgentChat`) rather than forking it, and nothing in the kit imports from `fleet-pi/`.
 
 ## Purpose
 
-The agent-elements module decouples agent chat interaction mechanics from Fleet Pi's specific application shell:
+The kit answers four questions for a chat surface:
 
-- **Universal agent chat.** Built without dependencies on Fleet Pi workspace paths, routes, or backend APIs. It can render any standard agent stream following the message/part protocol.
-- **Rich tool execution displays.** Dedicated visual cards for command execution, file reading, unified diffs, search queries, reasoning traces, and nested subagent runs.
-- **Streaming and interaction ergonomics.** Smooth auto-scrolling with interruption detection, copy toolbars, image preview lightboxes, and keyboard-navigable question prompts.
+1. How does a `ChatMessage[]` become a list of turns, tool cards, and markdown blocks?
+2. How does the composer collect text, attachments, slash commands, and answers to a pending question?
+3. How does a tool part get a card appropriate to its type (bash, edit, search, plan, todo, MCP, question)?
+4. How does streamed assistant text render as markdown, with an extension point for richer content?
+
+That last extension point is the `TextRenderer` slot, which Fleet Pi fills with `GenerativeTextRenderer` for OpenUI blocks (see [OpenUI](packages--hax-design--openui)).
+
+## Component tree
+
+```mermaid
+graph TD
+    AgentChat["AgentChat (agent-chat.tsx)"]
+    AgentChat --> EmptyState["Centered empty state + Suggestions"]
+    AgentChat --> MessageList["MessageList (message-list.tsx)"]
+    AgentChat --> InputBarSlot["InputBar slot (default InputBar)"]
+
+    MessageList --> AutoScroll["useChatAutoScroll"]
+    MessageList --> UserTurn["UserTurn"]
+    MessageList --> AssistantTurn["AssistantTurn"]
+    MessageList --> Planning["ToolRowBase planning row + SpiralLoader"]
+
+    UserTurn --> UserMessage["UserMessage + ImageLightbox + MessageToolbar"]
+    AssistantTurn --> BuildElements["buildAssistantElements()"]
+    BuildElements --> TextRenderer["TextRenderer slot (Markdown default)"]
+    BuildElements --> ToolRenderer["ToolRenderer"]
+    BuildElements --> ErrorMessage["ErrorMessage"]
+
+    ToolRenderer --> ToolCards["Bash / Edit / Search / Plan / Todo / Mcp / Question / Generic"]
+```
 
 ## Directory layout
 
-```text
+```
 packages/hax-design/src/components/agent-elements/
-├── agent-chat.tsx                 # Top-level chat orchestrator and suggestions
-├── message-list.tsx               # Virtualized turn list and auto-scroll container
-├── message-turns.tsx              # UserTurn, AssistantTurn, and buildAssistantElements
-├── input-bar.tsx                  # Textarea composer, send button, mode/model selectors
-├── markdown.tsx                   # Streamdown renderer with syntax highlighting
-├── user-message.tsx               # User message bubble and attachment cards
-├── message-factories.ts           # Pure factories for constructing local messages
-├── error-message.tsx              # Error display card
-├── message-toolbar.tsx            # Copy and timestamp hover toolbar
-├── image-lightbox.tsx             # Fullscreen image preview modal
-├── spiral-loader.tsx              # Animated SVG turn loading spinner
-├── text-shimmer.tsx               # Animated text placeholder for streaming turns
-├── types.ts                       # AgentChatProps, slot overrides, and theme definitions
-├── agent-ui.css                   # Scoped --an-* CSS custom properties
-├── hooks/
-│   ├── use-chat-auto-scroll.ts    # Auto-scroll and scroll pinning
-│   ├── use-elapsed-time.ts        # Live timer for running tool cards
-│   ├── use-question-bar-navigation.ts # Keyboard navigation for question options
-│   └── use-tool-complete.ts       # Completion transitions for tool cards
-├── input/
-│   ├── send-button.tsx            # Pill send button with action accent
-│   ├── mode-selector.tsx          # Agent / Plan / Harness dropdown
-│   ├── model-picker.tsx           # Pill model selection dropdown
-│   ├── question-bar.tsx           # Inline question prompt overlay
-│   ├── suggestions.tsx            # Suggested prompt chip carousel
-│   ├── attachment-button.tsx      # File attachment trigger
-│   └── file-attachment.tsx        # File chip preview inside composer
-├── question/
-│   ├── question-prompt.tsx        # Multiple-choice questionnaire renderer
-│   └── question-tool.tsx          # Tool card wrapper for agent questions
-├── tools/
-│   ├── tool-renderer.tsx          # Primary tool part dispatcher
-│   ├── tool-registry.ts           # Tool metadata registry (icons, titles, subtitles)
-│   ├── tool-row-base.tsx          # Shared tool card header, timing, and collapse
-│   ├── tool-group.tsx             # Collapsible container for subagent tasks
-│   ├── bash-tool.tsx              # Command execution card with terminal output
-│   ├── edit-tool.tsx              # File edit card with diff line stats and viewer
-│   ├── search-tool.tsx            # Grep, Glob, and WebSearch card
-│   ├── plan-tool.tsx              # Plan state and approval action card
-│   ├── todo-tool.tsx              # Checklist task status card
-│   ├── thinking-tool.tsx          # Collapsible model reasoning block
-│   ├── mcp-tool.tsx               # Model Context Protocol tool card
-│   └── generic-tool.tsx           # Fallback tool card for unknown tools
-└── utils/
-    ├── chat-message-parts.ts      # Type guards for message parts
-    ├── format-tool.ts             # Status extractors and output formatting
-    ├── tool-adapters.ts           # Step state mapping and diff calculation
-    └── tool-part-normalizer.ts    # Stringified JSON parser for tool inputs/outputs
+├── agent-chat.tsx        # drop-in AgentChat (slots, suggestions, question injection)
+├── agent-ui.css          # --an-* token namespace, keyframes, markdown/code overrides
+├── input-bar.tsx         # composer: attachments, slash commands, question bar
+├── message-list.tsx      # scroll container, turn grouping, planning row
+├── message-turns.tsx     # UserTurn, AssistantTurn, buildAssistantElements()
+├── message-toolbar.tsx   # copy button + timestamp formatting
+├── message-factories.ts  # createAssistantMessage(id, parts)
+├── markdown.tsx          # Streamdown wrapper with normalized fences
+├── types.ts              # AgentChatProps, ChatSlots, CustomToolRendererProps
+├── user-message.tsx      # bubble + attachment thumbs + lightbox trigger
+├── image-lightbox.tsx    # portal fullscreen gallery
+├── error-message.tsx, text-shimmer.tsx, icons.tsx
+├── spiral-loader.tsx     # Lottie wait state (spiral-loader-data.ts, -lottie.tsx)
+├── hooks/                # use-chat-auto-scroll, use-question-bar-navigation
+├── input/                # suggestions, attachments, info-bar, mode-selector,
+│                         # model-picker, question-bar, send-button
+├── question/             # question-prompt.tsx (form), question-tool.tsx (card)
+├── tools/                # tool-renderer, tool-registry, tool-group, row-base,
+│                         # per-tool cards, tool-approval-footer
+├── types/timeline.ts     # TimelineStep union for demo/typing timelines
+├── utils/                # chat-message-parts, cn, format-tool, tool-adapters
+└── __tests__/            # message-factories, message-turns
 ```
 
 ## Key abstractions
 
-| Abstraction | Source file | Responsibility |
+| Abstraction | File | Role |
 | --- | --- | --- |
-| `AgentChat` | `agent-chat.tsx` | Main conversation container combining message list, empty states, and input bar |
-| `MessageList` | `message-list.tsx` | Scroll container managing turn grouping, scroll pinning, and loader animations |
-| `UserTurn` | `message-turns.tsx` | Renders user bubbles, attachments, timestamps, and hover copy buttons |
-| `AssistantTurn` | `message-turns.tsx` | Renders assistant tool cards, errors, thinking blocks, and trailing markdown |
-| `buildAssistantElements` | `message-turns.tsx` | Pure function walking message parts to assemble React nodes and group subtasks |
-| `ToolRenderer` | `tools/tool-renderer.tsx` | Dispatches tool parts to specialized cards (`BashTool`, `EditTool`, etc.) |
-| `toolRegistry` | `tools/tool-registry.ts` | Map of icons, title formatters, and subtitles for built-in tools |
-| `InputBar` | `input-bar.tsx` | Multi-action prompt composer supporting attachments, modes, and model picking |
-| `Markdown` | `markdown.tsx` | Streamdown wrapper with normalized code fences and GitHub syntax highlighting |
-| `QuestionTool` | `question/question-tool.tsx` | Interactive card prompting the user to answer structured questions |
-| `normalizeAssistantToolParts` | `utils/tool-part-normalizer.ts` | Parses stringified JSON inside tool inputs and outputs |
+| `AgentChat` | `packages/hax-design/src/components/agent-elements/agent-chat.tsx` | Root component. Resolves slots, injects question callbacks into `tool-Question` parts, positions suggestions |
+| `AgentChatProps` | `packages/hax-design/src/components/agent-elements/types.ts` | Props contract: messages, status, error, classNames, slots, toolRenderers, attachments, suggestions, questionTool |
+| `ChatSlots` | same | `InputBar`, `UserMessage`, `ToolRenderer`, `TextRenderer` overrides |
+| `MessageList` | `packages/hax-design/src/components/agent-elements/message-list.tsx` | Scroll container, turn grouping, planning indicator |
+| `buildAssistantElements` | `packages/hax-design/src/components/agent-elements/message-turns.tsx` | Pure walk over assistant parts producing ordered elements |
+| `InputBar` | `packages/hax-design/src/components/agent-elements/input-bar.tsx` | Composer with `leftActions`/`rightActions`, `slashCommands`, `questionBar` |
+| `ToolRenderer` | `packages/hax-design/src/components/agent-elements/tools/tool-renderer.tsx` | Switch over `part.type` to specialized tool cards |
+| `toolRegistry` | `packages/hax-design/src/components/agent-elements/tools/tool-registry.ts` | `ToolMeta` per tool type: icon, title, subtitle, variant |
+| `createAssistantMessage` | `packages/hax-design/src/components/agent-elements/message-factories.ts` | Builds a typed `ChatMessage` with a collision-free id |
+| `--an-*` tokens | `packages/hax-design/src/components/agent-elements/agent-ui.css` | The kit's private visual namespace |
 
 ## How it works
 
-### 1. Message and part model
+### Turn grouping and rendering
 
-The chat model represents conversations as an array of `ChatMessage` objects:
+`MessageList` first normalizes legacy messages (a bare `content`/`text` string becomes a single `text` part), then groups messages into turns with a `user` message followed by zero or more assistant messages. `useChatAutoScroll` (`packages/hax-design/src/components/agent-elements/hooks/use-chat-auto-scroll.ts`) owns the container and content refs, a `ResizeObserver` pair that keeps the scroll pinned while content grows, and a `SCROLL_THRESHOLD` of 80px for releasing the pin when the user scrolls up. A "planning" row (`ToolRowBase` with `SpiralLoader`) shows while the last user message has no assistant content yet.
 
-```typescript
-export type ChatMessage = {
-  id: string
-  role: "user" | "assistant"
-  parts: Array<ChatMessagePart>
-  createdAt?: Date | string | number
-  experimental_attachments?: Array<{ contentType?: string; url?: string }>
-}
+`AssistantTurn` calls `buildAssistantElements`, which walks parts in order and:
 
-export type ChatMessagePart = ChatTextPart | ChatErrorPart | ChatToolPart
-```
+- suppresses `tool-TaskOutput` parts,
+- groups nested `toolCallId` children (`parent:child`) onto their parent `tool-Task` or `tool-Agent` card,
+- renders error parts as `ErrorMessage`,
+- collects all remaining text parts into one trailing text block rendered by the `TextRenderer` slot.
 
-> **Wire type location:** Chat types come only from `@workspace/pi-protocol/chat-types`. The former local re-export `packages/hax-design/src/components/agent-elements/chat-types.ts` was deleted, so `ChatMessage`, `ChatMessagePart`, and `ChatToolPart` resolve to `packages/pi-protocol/src/chat-types.ts`, and runtime Zod schemas to `packages/pi-protocol/src/chat-protocol.ts`.
+### Tool rendering
 
-Before rendering, messages undergo normalization:
-- `normalizeMessages` in `message-list.tsx` checks if a message contains legacy flat string `content` or `text` fields and converts them into structured `{ type: "text", text }` parts.
-- `normalizeAssistantToolParts` in `utils/tool-part-normalizer.ts` traverses assistant parts. If an upstream agent delivered JSON arguments or results as stringified text inside `input`, `output`, or `result`, it safely parses them into JavaScript objects.
-- `groupMessagesIntoTurns` organizes flat chronological messages into logical conversational turns consisting of one `userMsg` followed by an array of `assistantMsgs`.
+`ToolRenderer` (`packages/hax-design/src/components/agent-elements/tools/tool-renderer.tsx`) switches on `part.type` for `tool-Bash`, `tool-Edit`/`tool-Write`, `tool-WebSearch`/`tool-Grep`/`tool-Glob`, `tool-PlanWrite`, `tool-TodoWrite`, `tool-Question`, and MCP-prefixed names parsed by `parseMcpToolType`. Anything else falls through to `GenericTool` using metadata from `toolRegistry`. `getToolStatus` in `packages/hax-design/src/components/agent-elements/utils/format-tool.ts` distinguishes pending during streaming from interrupted after the stream ends. Custom renderers can be injected per tool name through the `toolRenderers` prop (`Record<string, ComponentType<CustomToolRendererProps>>`); Fleet Pi uses this for its own runtime tools (see [Fleet Pi shell](packages--hax-design--fleet-pi-shell)).
 
-### 2. Tool card dispatch and rendering
+### Composer behavior
 
-When an assistant message contains parts where `isV5ToolPart(part)` is true (types prefixed with `tool-`), rendering delegates to `ToolRenderer` (`tools/tool-renderer.tsx`):
+`InputBar` composes the composer from `input/` pieces: `AttachmentButton`, `FileAttachment` chips and thumbnails, `InputInfoBar`, `Suggestions` (plain suggestions and `slashCommands`), `InputQuestionBar`, `SendButton`, plus whatever the caller passes as `leftActions` and `rightActions`. `InputQuestionBar` uses `useQuestionBarNavigation` and supports dismissing a question by id so the same question is not shown twice; the message-stream copy is suppressed through `suppressQuestionTool`.
 
-```mermaid
-graph TD
-    Part[ChatMessagePart] --> CheckType{Part Type}
-    CheckType -->|tool-Bash| Bash[BashTool]
-    CheckType -->|tool-Edit / tool-Write| Edit[EditTool]
-    CheckType -->|tool-WebSearch / tool-Grep / tool-Glob| Search[SearchTool]
-    CheckType -->|tool-PlanWrite| Plan[PlanTool]
-    CheckType -->|tool-TodoWrite| Todo[TodoTool]
-    CheckType -->|tool-Question| Question[QuestionTool]
-    CheckType -->|tool-Task / tool-Agent| Group[ToolGroup with Nested Tools]
-    CheckType -->|tool-Thinking| Thinking[ThinkingTool]
-    CheckType -->|tool-mcp__*| MCP[parseMcpToolType -> McpTool or Custom]
-    CheckType -->|Custom Registry Match| Custom[toolRenderers prop]
-    CheckType -->|Fallback| Generic[GenericTool using toolRegistry]
-```
+### Question prompts
 
-Specific tool behaviors:
-- **Bash execution (`BashTool`):** Strips system path prefixes (such as `/Users/...` or `/project/sandbox/`), formats the executed command, displays elapsed execution time, and provides an expandable ANSI terminal output surface.
-- **File editing and diffs (`EditTool`):** Calculates diff statistics (`+added -removed`) using patch lines or string comparison, displays the target file path, and shows unified diff additions/deletions. When configured, clicking the file path invokes the workspace navigator.
-- **Search and exploration (`SearchTool`):** Collapses search queries, patterns, and path locations into compact badge rows showing the count of matched files.
-- **Subagent tasks (`ToolGroup`):** When agents spawn subtasks (`tool-Task` or `tool-Agent`), child tool calls carry composite `toolCallId` values formatted as `parentId:childId`. `buildAssistantElements` identifies child tools, filters them out of the top-level transcript, and nests them inside the parent `ToolGroup` accordion.
-- **Model reasoning (`ThinkingTool`):** Collapses extensive chain-of-thought output into an unobtrusive block showing an active timer during generation and total reasoning duration upon completion.
-- **Model Context Protocol (`McpTool`):** `parseMcpToolType` extracts server and tool names from `tool-mcp__<server>__<tool>` and unrolls output payloads.
+`packages/hax-design/src/components/agent-elements/question/question-prompt.tsx` exports `QuestionConfig`, `QuestionOption`, `QuestionAnswer`, and `QuestionPrompt`. `AgentChat` injects `onSubmitAnswer`, labels, and skip behavior into matching `tool-Question` parts before they reach the list; `packages/hax-design/src/components/agent-elements/question/question-tool.tsx` renders the answered or skipped state.
 
-### 3. Assistant turn assembly
+### Attachments and markdown
 
-`buildAssistantElements` in `message-turns.tsx` processes assistant parts sequentially:
-1. Filters out transient `tool-TaskOutput` parts.
-2. Identifies subtask tool calls and maps them to parent `ToolGroup` instances.
-3. Maps `ChatErrorPart` entries to `ErrorMessage` cards.
-4. Renders tool calls through `ToolRendererComponent`.
-5. Accumulates all `ChatTextPart` content across the turn and merges them into a single trailing markdown container (`TextRendererComponent`).
+`packages/hax-design/src/components/agent-elements/image-lightbox.tsx` is a portal fullscreen gallery with keyboard navigation and Esc to close, triggered from `packages/hax-design/src/components/agent-elements/user-message.tsx` for message images and from `packages/hax-design/src/components/agent-elements/input/file-attachment.tsx` for staged attachments. `enableImagePreview` (default true) turns it off so thumbnails render static. `packages/hax-design/src/components/agent-elements/markdown.tsx` wraps `Streamdown` with `@streamdown/code` (GitHub light/dark themes) and normalizes two things first: numbered-list breaks (`1.\n\n` collapses to `1. `) and code-fence languages (unknown languages become `text`). All node overrides use `--an-*` utilities (`text-an-foreground/80`, `border-an-border-color`, `rounded-an-tool-border-radius`).
 
-This prevents tool cards from fragmenting adjacent text responses while keeping tool outputs in strict chronological execution order.
+## The `--an-*` token namespace
 
-### 4. Interactive questions
+`packages/hax-design/src/components/agent-elements/agent-ui.css` declares the kit's own tokens in `:root` and `.dark`, then maps them to Tailwind utilities in an `@theme inline` block:
 
-When the agent uses the `tool-Question` capability, `QuestionTool` renders `QuestionPrompt`:
-- Renders multiple-choice questions with keyboard-driven arrow navigation (`useQuestionBarNavigation`).
-- Supports free-form custom input when predefined options do not fit.
-- Disables interaction once submitted or when the chat stream is aborted.
-- Emits answers back to the active session turn.
+| Token group | Examples |
+| --- | --- |
+| Geometry | `--an-border-radius` (16px), `--an-message-border-radius`, `--an-input-border-radius`, `--an-tool-border-radius` (10px), `--an-max-width` (768px) |
+| Surfaces | `--an-background`, `--an-background-secondary`, `--an-background-tertiary`, `--an-foreground`, `--an-border-color` |
+| User message | `--an-user-message-bg`, `--an-user-message-text` |
+| Input | `--an-input-background`, `--an-input-border-color`, `--an-input-placeholder-color`, `--an-input-focus-outline` |
+| Actions | `--an-primary-color`, `--an-send-button-bg`, `--an-send-button-color` |
+| Tools | `--an-tool-background`, `--an-tool-border-color`, `--an-tool-color`, `--an-tool-color-muted` |
+| Code and diff | `--an-code-background`, `--an-diff-added-*`, `--an-diff-removed-*` |
 
-### 5. Composer: InputBar
+The `@theme inline` mapping produces utilities such as `bg-an-background`, `text-an-foreground-muted`, `border-an-border-color`, `rounded-an-tool-border-radius`, and `max-w-an`.
 
-`InputBar` (`input-bar.tsx`) manages turn authoring:
-- **Textarea auto-resize:** Expands dynamically up to 200px maxHeight. Enter submits the draft; Shift+Enter creates a new line.
-- **Mode switcher:** Changes chat execution mode between `Agent`, `Plan`, and `Harness`.
-- **Model picker:** Displays the active model name with quick switching through `ModelPicker` (`input/model-picker.tsx`). It is driven by `ModelOption` (`id`, `name`, optional `version`) and renders no provider badge. The former package-level `ModelBadge` and `ProviderSummary` exports were removed as dead code and are not part of the public export map.
-- **Action accent:** The send button uses `--an-send-button-bg` (`#3b82f6` light, `#60a5fa` dark with `#0a0a0a` text for contrast), isolated to the interactive chat layer.
-- **Suggestion chips:** Renders actionable suggestion pills below the composer via `Suggestions`.
+**Scoping rule.** These tokens belong to `agent-elements/` only. Fleet Pi chrome, settings, and navigation use the core semantic tokens from `packages/hax-design/src/styles/globals.css` (`bg-background`, `text-muted-foreground`, `border-border`, `text-label`). `packages/hax-design/src/components/fleet-pi/chat/fleet-pi-agent-chat.css` is the single documented bridge: it sets `--an-input-focus-outline` on `.fleet-pi-agent-chat` for light and dark. The reverse direction (Fleet Pi chrome reading `--an-*`) is forbidden by `DESIGN.md` under "The Scoped Blue Rule" and the dark-mode seam rule.
 
-### 6. Markdown formatting
+Two consequences follow. Dark mode has two backgrounds (`--background` at `oklch(0.145 0 0)` and `--an-background` at `#0a0a0a`) that should never be composed side by side as separate surfaces. And the blue action accent (`#3b82f6` light, `#60a5fa` dark) stays inside the chat layer; it is not a brand color.
 
-`Markdown` (`markdown.tsx`) uses `Streamdown` and `@streamdown/code`:
-- Standardizes code fence languages via `normalizeCodeFenceLanguages` (converting unknown dialects to `text`).
-- Corrects streaming numbered list breaks with `fixNumberedListBreaks`.
-- Applies syntax highlighting for both light and dark backgrounds using GitHub themes.
-- Renders tables, blockquotes, links, and code blocks matching the `--an-*` styling tokens.
+## Motion
 
-## Design tokens: `agent-ui.css`
-
-`agent-elements` encapsulates its visual styling within `agent-ui.css` using the `--an-*` variable prefix:
-
-- **Geometry:** Base radius `--an-border-radius: 16px`, tool card radius `--an-tool-border-radius: 10px`, message bubble radius `--an-message-border-radius: 16px`.
-- **Surfaces:** `--an-background` (`#ffffff` light, `#0a0a0a` dark), `--an-tool-background` (`#f5f5f5` light, `#141414` dark), `--an-border-color` (`#e4e4e7` light, `#2a2a2a` dark).
-- **Action blue accent:** Scoped to `--an-primary-color` and `--an-send-button-bg` (`#3b82f6` light, `#60a5fa` dark). In dark mode, `--an-send-button-color` is set to `#0a0a0a` to guarantee WCAG contrast against the light blue button background.
+`agent-ui.css` defines `an-shimmer`, `an-blink`, `loading-dots`, and `an-ellipsis` keyframes plus the `an-text-shimmer` and `an-ellipsis` classes. A `@media (prefers-reduced-motion: reduce)` block disables the shimmer and ellipsis animations and clamps all animation/transition durations. `message-list.tsx` uses `useReducedMotion()` from `motion/react` to skip the per-turn opacity/translate entrance. `TextShimmer` accepts `duration`, `spread`, and `delay` and writes them as CSS custom properties plus animation properties; `TextShimmer` and `spiral-loader.tsx` are the only looping visual elements, both tied to waiting states.
 
 ## Integration points
 
-`agent-elements` is consumed by `FleetPiAgentChat` (`packages/hax-design/src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx`), which overrides default slots:
-- Injects `GenerativeTextRenderer` from `openui` as `slots.TextRenderer` to support inline generative UI blocks.
-- Injects `FleetPiToolRenderer` as `slots.ToolRenderer` to wire file clicks directly into the right-panel workspace viewer.
-- Injects `FleetPiInputBar` as `slots.InputBar` to inject Fleet Pi suggestion styling and command palette triggers.
-
-## Key source files
-
-| File | Role |
+| Consumer | What it uses |
 | --- | --- |
-| `packages/hax-design/src/components/agent-elements/agent-chat.tsx` | Chat view container handling empty states and suggestions |
-| `packages/hax-design/src/components/agent-elements/message-list.tsx` | Message list scroll area and turn grouping logic |
-| `packages/hax-design/src/components/agent-elements/message-turns.tsx` | Part processing and turn element builder |
-| `packages/hax-design/src/components/agent-elements/tools/tool-renderer.tsx` | Tool card dispatch switch |
-| `packages/hax-design/src/components/agent-elements/tools/tool-registry.ts` | Built-in tool metadata definitions and MCP parser |
-| `packages/hax-design/src/components/agent-elements/input-bar.tsx` | Multi-action composer and attachment handler |
-| `packages/hax-design/src/components/agent-elements/markdown.tsx` | Streamdown markdown formatting component |
-| `packages/hax-design/src/components/agent-elements/agent-ui.css` | Scoped CSS variable definitions |
+| `apps/web/src/lib/pi/chat-panel.tsx` | `FleetPiAgentChat` with `questionTool` wiring and `UiErrorBoundary` |
+| `apps/web/src/routes/index.tsx` | Passes `onOpenUIAction` down to `sendWhenModelReady`, so OpenUI buttons send messages |
+| `apps/web/src/lib/pi/use-chat-view.ts` | Builds `SuggestionItem[]` for the empty-state suggestions |
+| `apps/web/src/lib/pi/use-pending-question-bar.ts` | Feeds `questionBar` into the composer |
+
+Server code never imports this directory.
 
 ## Entry points for modification
 
-- **Adding a built-in tool card:** Create `src/components/agent-elements/tools/<name>-tool.tsx`, add its metadata to `toolRegistry` in `tool-registry.ts`, and add a case to the switch statement in `tool-renderer.tsx`.
-- **Customizing composer actions:** Modify `input-bar.tsx` or inject a custom `slots.InputBar` via `AgentChatProps`.
-- **Adjusting auto-scroll mechanics:** Update thresholds and scroll-settle behavior in `hooks/use-chat-auto-scroll.ts`.
-- **Styling chat elements:** Adjust CSS variables in `agent-ui.css` or pass custom classes via `AgentChatProps.classNames`.
+- New tool card: add a component under `packages/hax-design/src/components/agent-elements/tools/`, register metadata in `packages/hax-design/src/components/agent-elements/tools/tool-registry.ts`, and add the case in `packages/hax-design/src/components/agent-elements/tools/tool-renderer.tsx`. Prefer extending the registry over special-casing in Fleet Pi.
+- New composer control: add to `packages/hax-design/src/components/agent-elements/input/` and thread it through `InputBar`'s `leftActions`/`rightActions` rather than growing `InputBarProps` per feature.
+- New markdown element style: extend the `components` map in `packages/hax-design/src/components/agent-elements/markdown.tsx`; keep `--an-*` classes.
+- New token: add it to `packages/hax-design/src/components/agent-elements/agent-ui.css` `:root`/`.dark` and to the `@theme inline` block, then use the generated utility.
 
-## Related links
+## Key source files
 
-- [hax-design](packages--hax-design)
-- [Product shell](packages--hax-design--fleet-pi-shell)
-- [OpenUI renderer](packages--hax-design--openui)
-- [pi-protocol](packages--pi-protocol)
-- [Web frontend](apps--web--frontend)
-- [Architecture](overview--architecture)
-- [OpenUI feature](features--openui)
+| File | Contents |
+| --- | --- |
+| `packages/hax-design/src/components/agent-elements/agent-chat.tsx` | `AgentChat`, slot resolution, question injection, suggestion placement |
+| `packages/hax-design/src/components/agent-elements/types.ts` | `AgentChatProps`, `ChatSlots`, `ModelOption`, `InputSuggestions` |
+| `packages/hax-design/src/components/agent-elements/message-list.tsx` | Turn grouping, auto-scroll mount, planning row |
+| `packages/hax-design/src/components/agent-elements/message-turns.tsx` | `UserTurn`, `AssistantTurn`, `buildAssistantElements` |
+| `packages/hax-design/src/components/agent-elements/input-bar.tsx` | Composer with attachments, slash commands, question bar |
+| `packages/hax-design/src/components/agent-elements/markdown.tsx` | Streamdown wrapper and node overrides |
+| `packages/hax-design/src/components/agent-elements/tools/tool-registry.ts` | Per-tool icon/title/subtitle metadata |
+| `packages/hax-design/src/components/agent-elements/agent-ui.css` | `--an-*` tokens, keyframes, markdown/code CSS, reduced-motion block |
+| `packages/hax-design/src/components/agent-elements/message-factories.ts` | `createAssistantMessage` |
+| `packages/hax-design/src/components/agent-elements/__tests__/message-turns.test.tsx` | Turn-building behavior |
+
+## Related pages
+
+- [hax-design](packages--hax-design) · [Fleet Pi shell](packages--hax-design--fleet-pi-shell) · [OpenUI](packages--hax-design--openui)
+- [Chat feature](features--chat) · [Chat runtime](systems--chat-runtime) · [Session and run](primitives--session-and-run)

@@ -2,138 +2,131 @@
 
 Active contributors: Zachary Bensalem
 
-A transcript is the ordered set of messages in a session. An event is a frame emitted while a run is in progress. Fleet Pi maps Pi's native session and runtime events into two wire contracts, both defined in `packages/pi-protocol`. There are exactly two turn runtimes: the local JSONL path owned by `apps/web/src/lib/pi/handle-chat-turn.ts`, and the hosted path owned by the user's `UserPiDurable` Durable Object.
+The transcript is an array of `ChatMessage`, each carrying `ChatMessagePart` values. It is not streamed as a whole: a turn emits `ChatStreamEvent` frames, and a pure reducer folds them into the message array. This page fixes both shapes and the path between them.
 
-## The two contracts
+## Purpose
 
-| Contract | File | Purpose |
+- Name the message and part types the UI renders.
+- List the event union and what each frame does to state.
+- Explain server translation and client folding.
+- Document the terminal-frame guarantee and the retry and compaction phases.
+
+## Message shape
+
+| Type | Fields | Notes |
 | --- | --- | --- |
-| `ChatMessage` and parts | `packages/pi-protocol/src/chat-types.ts` | Persisted conversation content, hydrated on refresh |
-| `ChatStreamEvent` | `packages/pi-protocol/src/chat-protocol.ts` | Live NDJSON frames during a run |
+| `ChatMessage` | `id`, `role`, `parts`, `createdAt?`, `experimental_attachments?` | `role` is only `"user"` or `"assistant"`; tool results are parts, never messages |
+| `ChatTextPart` | `{ type: "text", text }` | The model's prose |
+| `ChatErrorPart` | `{ type: "error", title?, message }` | An assistant message part, not a banner |
+| `ChatToolPart` | `{ type, toolCallId?, state?, input?, output?, result?, ... }` | `type` is `tool-<toolName>`; the open index signature allows per-tool fields |
+| `ChatStatus` | `"ready" \| "submitted" \| "streaming" \| "error"` | Drives the composer and the send-versus-queue decision |
 
-These are the only definitions. `packages/hax-design` has no local `chat-types.ts`; agent-elements components import `ChatMessage`, `ChatStatus`, and `ChatToolPart` from `@workspace/pi-protocol/chat-types` directly.
-
-`ChatMessage` is intentionally loose to accommodate tool-specific fields:
-
-```ts
-type ChatMessage = {
-  id: string
-  role: "user" | "assistant"
-  parts: Array<ChatMessagePart>
-  createdAt?: Date | string | number
-  experimental_attachments?: Array<{ contentType?: string; url?: string }>
-  [key: string]: unknown
-}
-```
-
-`ChatMessagePart` is either `ChatTextPart`, `ChatErrorPart`, or `ChatToolPart`. A tool part has a `type`, optional `toolCallId`, `state`, `input`, `output`, and `result`, plus tool-specific fields. The UI dispatches by `type`; see [Agent elements](packages--hax-design--agent-elements).
+`ChatToolPart` deliberately has no closed shape. `toToolPart` in `apps/web/src/lib/pi/server-utils.ts` produces `type: tool-${toolName}` and one of `input-available`, `output-available`, or `output-error`. The plan card uses the same mechanism with a fixed name, `tool-PlanWrite`, built by `createPlanToolPart` in `apps/web/src/lib/pi/plan-state.ts`.
 
 ## Event union
 
-`ChatStreamEvent` is discriminated by `type`:
+`ChatStreamEvent` in `packages/pi-protocol/src/chat-protocol.ts` is a discriminated union. `ChatStreamEventSchema` in `packages/pi-protocol/src/schemas/chat.ts` mirrors it as a `z.union` for validation and OpenAPI generation.
 
-| Type | Payload highlights |
-| --- | --- |
-| `start` | `id`, `runId`, `sessionId`, optional `sessionFile`, `sessionReset`, `diagnostics`, `workspace`, `thinkingLevel` |
-| `delta` | `text`, optional `messageId` |
-| `thinking` | `text`, optional `messageId` |
-| `tool` | `part: ChatToolPart`, optional `messageId` |
-| `plan` | `mode`, `executing`, `completed`, `total`, `message`, `state: ChatPlanState` |
-| `state` | `state.name` among agent/turn/message lifecycle names |
-| `queue` | `steering[]`, `followUp[]` |
-| `compaction` | `start` with `reason`; `end` with `aborted`, `willRetry`, optional error |
-| `retry` | `start` with attempt/delay; `end` with success and optional final error |
-| `done` | `runId`, final `message`, `sessionId`, optional `sessionFile`, `sessionReset`, `stopReason` |
-| `error` | `message`, optional `runId` |
+| Frame | Payload | Effect |
+| --- | --- | --- |
+| `start` | `id`, `runId`, `sessionId`, plus optional `sessionFile`, `sessionReset`, `diagnostics`, `workspace`, `thinkingLevel` | Creates the assistant message and sets the activity label |
+| `delta` | `text`, `messageId?` | Appends text to the trailing text part |
+| `thinking` | `text`, `messageId?` | Upserts a thinking part |
+| `tool` | `part`, `messageId?` | Upserts a tool part by `toolCallId` |
+| `plan` | `mode`, `executing`, `completed`, `total`, `message?`, `state` | Sets only `planLabel` from `message`; the client does not store `ChatPlanState` |
+| `state` | `name` (`agent_start`, `agent_end`, `agent_settled`, `turn_start`, `turn_end`, `message_start`, `message_end`), `message?` | Sets the activity label via `labelForState` |
+| `queue` | `steering`, `followUp` | Replaces the queue state |
+| `compaction` | `phase: "start"` with `reason`, or `phase: "end"` with `reason`, `aborted`, `willRetry`, `errorMessage?` | Sets the compaction label |
+| `retry` | `phase: "start"` with `attempt`, `maxAttempts`, `delayMs`, `errorMessage`, or `phase: "end"` with `success`, `attempt`, `finalError?` | Sets the retry label |
+| `done` | `runId`, `message`, `sessionId`, `sessionFile?`, `sessionReset?`, `stopReason?` | Finalizes the transcript and ends the turn |
+| `error` | `message`, `runId?` | Adds an error part; a `done` follows |
 
-A turn starts with `start`, streams content, and ends with `done` or `error`. `handleChatTurn` in `apps/web/src/lib/pi/handle-chat-turn.ts` guarantees a terminal frame best effort, even when the client disconnects.
+`stopReason` is absent on a normal finish, `"aborted"` when the user stopped, and `"error"` when the run failed. Absent is the backward-compatible default because older servers never set it.
 
-## Mapping Pi events
+## How it works
 
-`apps/web/src/lib/pi/server-chat-stream.ts` subscribes to the Pi session and maps raw events. This mapping serves the local JSONL runtime only; the hosted runtime maps its own frames in `apps/web/src/lib/pi/durable/durable-events.ts`.
+### Server translation
 
-- `message_update` text deltas become `delta`.
-- Thinking deltas become `thinking`.
-- `tool_execution_start`, `_update`, and `_end` become `tool` frames. Inputs are cached by `toolCallId` so updates carry the full input.
+`handleSessionEvent` in `apps/web/src/lib/pi/server-chat-stream.ts` maps Pi's event bus one-to-one:
+
+- `text_delta` becomes `delta`; `thinking_delta` becomes `thinking`.
+- `tool_execution_start`, `tool_execution_update`, and `tool_execution_end` all become `tool`, carrying the full cached input from `toolInputs`.
 - `queue_update` becomes `queue`.
-- Compaction and retry lifecycle events map to their frames.
-- `turn_end` finalizes the assistant message and emits `done`.
-- Errors become `error`.
 
-`AssistantTurnState` holds the assistant id (used as message id), parts, thinking text, tool inputs, run id, and an error flag. Queue, compaction, and retry frames that arrive before the first assistant turn are buffered so they never precede `start`.
+Three behaviors are deliberate and easy to break. **Deferred `start`**: `beginAssistantTurn` sends `start` on the first content-bearing event rather than on subscription, then flushes buffered events. **Buffered lifecycle events**: while no assistant turn exists, `emitBufferedTurnEvent` appends `state`, `queue`, `compaction`, and `retry` to `TurnStartContext.pendingEvents` to preserve order. **Held errors**: a `message_end` with `stopReason: "error"` sets `pendingError` and `hadError` without emitting; `auto_retry_start` and a `compaction_end` with `willRetry` clear it, so a recovered run shows only `retry` or `compaction`, and `agent_settled` flushes any survivor.
 
-For hosted sessions, `apps/web/src/lib/pi/durable/durable-events.ts` converts Durable conversation views into the same message and event shapes. The Durable Object emits NDJSON frames directly and the Worker forwards them, so `handleChatTurn` in `apps/web/src/lib/pi/handle-chat-turn.ts` is never in the hosted path.
+`encodeEvent` in `apps/web/src/lib/pi/server-shared.ts` writes one JSON line per frame. The route sets `Content-Type: application/x-ndjson`, no-cache, and `X-Content-Type-Options: nosniff`.
 
-## Event ordering
+### Client folding
+
+`readChatStream` in `apps/web/src/lib/pi/chat-fetch.ts` reads the body and splits on newlines. For `start`, `done`, `error`, `plan`, `state`, `tool`, `queue`, `compaction`, and `retry` it validates against `ChatStreamEventSchema`; for `delta` and `thinking` it skips Zod and casts, because those are the high-frequency frames and a pure JSON parse is several times cheaper. The reader also tracks an optional `sequenceNumber` per session and event type and logs a gap warning. That field is not in the protocol type today, so a future server can add it without a client change.
+
+`applyChatStreamEvent(transition, event)` in `apps/web/src/lib/pi/chat-stream-state.ts` is the only place messages change. It takes `{ assistantId, snapshot }` and returns the same shape, where `snapshot` holds `messages`, `queue`, `planLabel`, `activityLabel`, and `sessionMetadata`. Returning a new snapshot keeps the reducer testable.
+
+Part manipulation lives in `apps/web/src/lib/pi/chat-message-helpers.ts`: `createTextMessage`, `appendTextPart`, `upsertToolPart`, `createThinkingToolPart`, `upsertThinkingPart`, `finalizeThinkingToolParts`, plus assistant-specific wrappers. The `upsert` naming is intentional: a tool may emit several updates with the same `toolCallId`, and each replaces the previous part.
+
+### Terminal frames
+
+Every request ends with `done`. `completeAssistantTurn` picks a `stopReason` from `startContext.aborted`, `hadError`, or neither, and calls `sendTerminalFrame` when the turn produced no content or ended abnormally. `sendTerminalFrame` starts a turn if none exists and calls `finalizeAssistantTurn` with `force: true`, which persists the message-id mapping, runs `finalizePlanTurn`, and emits `done`. The error path matches: `runChatTurn` catches, emits `error` with `runId` only when a turn had started, then attempts `sendTerminalFrame` with `stopReason: signal.aborted ? "aborted" : "error"`. An `error` frame without a following `done` therefore means a dropped connection, not a server bug.
+
+### Durable path
+
+On hosted turns the transcript is the Durable Object, so events are derived rather than emitted live. `apps/web/src/lib/pi/durable/durable-events.ts` compares two `DurableConversationSnapshot` views with `createDurableViewDiff`, then `eventsFromConversationView(view, diff)` produces `delta`, `tool`, and plan frames. `messagesFromEntries` builds a full array for hydration, and `assistantMessageFromDiff` builds one assistant message from changed text keys and tool calls. `compactionEvents` reads `docs["pi.live"]` compactions and emits `compaction` frames with `willRetry` and `errorMessage`, and `normalizeDurableToolName` maps `Read`, `Write`, `Edit`, and `Bash` to their lowercase names so the same renderers apply.
+
+## Event flow
 
 ```mermaid
 sequenceDiagram
     participant Pi as Pi session
-    participant Server as server-chat-stream
-    participant Client as chat-stream-state
-    Pi->>Server: message_update (text)
-    Server->>Client: start
-    Server->>Client: delta
-    Pi->>Server: tool_execution_start
-    Server->>Client: tool (pending)
-    Pi->>Server: tool_execution_end
-    Server->>Client: tool (output-available)
-    Pi->>Server: turn_end
-    Server->>Client: plan (if active)
-    Server->>Client: done (final ChatMessage)
+    participant Srv as server-chat-stream
+    participant Enc as encodeEvent
+    participant Rd as readChatStream
+    participant Red as applyChatStreamEvent
+    participant UI as Transcript
+    Pi->>Srv: text_delta / tool_execution_* / queue_update
+    Srv->>Srv: buffer state, retry, compaction
+    Srv->>Enc: start then content frames
+    Enc-->>Rd: NDJSON lines
+    Rd->>Rd: Zod for structural frames, parse for delta
+    Rd->>Red: one event at a time
+    Red-->>UI: messages, labels, queue
+    Srv->>Enc: done with stopReason
+    Enc-->>Red: final frame
+    Red-->>UI: thinking parts finalized
 ```
 
-`apps/web/src/lib/pi/chat-stream-state.ts` is a pure reducer. It appends deltas, upserts tool parts by `toolCallId`, replaces the optimistic message on `done`, and marks the stream errored on `error`. Keeping it pure makes the entire stream behavior testable without a browser.
+## Integration points
 
-## Plan state in the transcript
-
-Plan state is stored as a custom JSONL entry with `customType: "plan-mode"`. On hydration, `restorePersistedPlanState` in `apps/web/src/lib/pi/server-sessions.ts` reads the last entry and `attachPersistedPlanPart` in the same file synthesizes a `tool-PlanWrite` part for the last assistant message. That is why the plan card survives a refresh even though it was not part of the original assistant text.
-
-`createPlanToolPart` in `apps/web/src/lib/pi/plan-state.ts` produces the card payload:
-
-- `type: "tool-PlanWrite"`.
-- A stable `toolCallId`, either the pending decision id or `plan-mode-decision-<assistantId>`.
-- `input.plan` with title, summary, status, and todos.
-- Status `awaiting_approval`, `approved`, or `completed`.
-
-## Transcript hydration
-
-`sessionEntriesToChatMessages` in `apps/web/src/lib/pi/server-sessions.ts` converts JSONL entries to `ChatMessage[]`. It preserves message ids across reloads with a restored id map, so tool cards and plan decisions can be matched after hydration.
-
-The browser calls `GET /api/chat/session` or `POST /api/chat/resume` with the stored pointer. A valid local session returns metadata and messages; an invalid one returns a fresh session and `sessionReset: true`. Session list labels pass through `normalizeSessionLabel` from `packages/pi-protocol/src/session-label.ts` in the same file.
-
-## Hosted transcript specifics
-
-`UserPiDurable` stores entries in SQLite through `@earendil-works/pi-durable`. `apps/web/src/lib/pi/durable/durable-events.ts` provides:
-
-- `eventsFromConversationView` for run events.
-- `messagesFromEntries` for resting-state transcript reads.
-- `createDurableViewDiff` for incremental views.
-
-The live stream and the persisted transcript therefore share the same wire shapes, even though the storage engine differs. `postChatHandler` in `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` chooses between the two runtimes: `streamHostedAgentTurn` for `durable:` session ids on Cloudflare, and `handleChatTurn` otherwise. There is no third transcript backend.
+| Direction | Interface |
+| --- | --- |
+| Protocol out | `ChatStreamEvent`, `ChatMessage`, `ChatMessagePart` |
+| Validation | `ChatStreamEventSchema` in `packages/pi-protocol/src/schemas/chat.ts` |
+| Server in | `handleSessionEvent` and `finalizeAssistantTurn` in `apps/web/src/lib/pi/server-chat-stream.ts` |
+| Client in | `readChatStream` then `applyChatStreamEvent` |
+| Render out | `GenerativeTextRenderer` for text parts, `PI_TOOL_RENDERERS` for tool parts |
 
 ## Entry points for modification
 
-To add an event, update the union in `packages/pi-protocol/src/chat-protocol.ts` and `packages/pi-protocol/src/chat-protocol.zod.ts`, map it in `apps/web/src/lib/pi/server-chat-stream.ts` (and `apps/web/src/lib/pi/durable/durable-events.ts` for the hosted runtime), add a reducer branch, and update the UI tool or message renderer. To add a message part, update `packages/pi-protocol/src/chat-types.ts`, the normalization helper under `packages/hax-design/src/components/agent-elements/utils/`, and the renderer.
+| Change | File |
+| --- | --- |
+| Add a frame type | `packages/pi-protocol/src/chat-protocol.ts`, `packages/pi-protocol/src/schemas/chat.ts`, then `applyChatStreamEvent` |
+| Change how a frame mutates parts | `apps/web/src/lib/pi/chat-stream-state.ts` |
+| Change part construction | `apps/web/src/lib/pi/chat-message-helpers.ts` |
+| Change Pi-to-frame mapping | `apps/web/src/lib/pi/server-chat-stream.ts` |
+| Change Durable derivation | `apps/web/src/lib/pi/durable/durable-events.ts` |
+| Change validation cost | `readChatStream` in `apps/web/src/lib/pi/chat-fetch.ts` |
 
 ## Key source files
 
-| File | Purpose |
+| File | Role |
 | --- | --- |
-| `packages/pi-protocol/src/chat-types.ts` | Message and part types, including `ChatToolPart` |
-| `packages/pi-protocol/src/chat-protocol.ts` | Event union and plan state |
-| `packages/pi-protocol/src/session-label.ts` | `normalizeSessionLabel` for session labels |
-| `apps/web/src/lib/pi/server-chat-stream.ts` | Local Pi event mapping |
-| `apps/web/src/lib/pi/handle-chat-turn.ts` | Local JSONL turn runtime |
-| `apps/web/src/lib/pi/durable/durable-events.ts` | Hosted event and transcript conversion |
-| `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Hosted turn entry point |
-| `apps/web/src/lib/pi/chat-stream-state.ts` | Browser reducer |
-| `apps/web/src/lib/pi/server-sessions.ts` | JSONL to messages |
-| `apps/web/src/lib/pi/plan-state.ts` | Plan card and state transitions |
+| `packages/pi-protocol/src/chat-types.ts` | Message and part types |
+| `packages/pi-protocol/src/chat-protocol.ts` | Event union |
+| `packages/pi-protocol/src/schemas/chat.ts` | Zod mirror |
+| `apps/web/src/lib/pi/server-chat-stream.ts` | Translation and finalization |
+| `apps/web/src/lib/pi/chat-stream-state.ts` | Client reducer |
+| `apps/web/src/lib/pi/chat-fetch.ts` | Stream reader |
+| `apps/web/src/lib/pi/chat-message-helpers.ts` | Part builders |
+| `apps/web/src/lib/pi/durable/durable-events.ts` | Durable derivation |
 
-## Related pages
-
-- [Session and run](primitives--session-and-run)
-- [Chat API](apps--web--chat-api)
-- [Agent elements](packages--hax-design--agent-elements)
-- [Modes and plan mode](features--modes-and-plan-mode)
+Related: [Primitives](primitives) · [Session and run](primitives--session-and-run) · [Chat](features--chat) · [Chat API](apps--web--chat-api) · [Pi protocol](packages--pi-protocol) · [Chat runtime](systems--chat-runtime)

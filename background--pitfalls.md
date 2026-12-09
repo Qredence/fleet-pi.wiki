@@ -2,183 +2,181 @@
 
 Active contributors: Zachary Bensalem
 
-Traps that have already caused bugs or that the architecture makes easy to fall into. Each entry says what goes wrong, why, and what to do instead.
+Each entry is a hazard here, described as symptom, cause, and guardrail.
 
-## Worker code must not import from `.pi/`
+## Build and repository hygiene
 
-**Symptom:** The Cloudflare build pulls extension code, `node:fs`, or a vendored package into the Worker bundle. The bundle grows, or the build fails on a Node API.
+### Editing a generated file
 
-**Why:** `.pi/extensions` is the Pi compatibility bridge. It runs in the agent process, not necessarily in the Worker. The Worker has a different module surface.
+**Symptom.** The change disappears on the next `pnpm generate:*`, or CI diffs tracked output.
 
-**Do instead:** Put shared helpers under `apps/web/src/lib/pi/`. Re-export from `.pi/extensions/lib/` when the extension needs the same helper. `apps/web/src/lib/pi/__tests__/worker-bundle-guards.test.ts` guards the boundary.
+**Cause.** Four artifact families are generated but committed: `apps/web/src/routeTree.gen.ts`, `packages/pi-protocol/src/openui-signatures.ts`, `apps/web/openapi.json`, and the docs `docs/api.md`, `docs/architecture.md`, `docs/project-structure.md`.
 
-**Exception:** Known exceptions are tracked in `agent-workspace/memory/project/known-issues.md`, not added silently.
+**Guardrail.** Change the generator or its inputs, then rerun the matching `pnpm generate:*`. CI runs `pnpm generate:openapi -- --check`.
 
-## Never block a chat stream on cold sandbox creation
+### Committing model defaults to `.pi/settings.json`
 
-**Symptom:** The first message after idle hangs for tens of seconds, or times out.
+**Symptom.** CI fails on the test running `git ls-files --error-unmatch .pi/settings.json`.
 
-**Why:** Provisioning a Daytona sandbox involves volume mount, snapshot selection, seeding, and credential sync. Doing that inline before the model starts makes the user wait.
+**Cause.** The file holds `defaultProvider`, `defaultModel`, `enabledModels`, and `defaultThinkingLevel`, all user choices. It is gitignored, untracked since `72c17520`.
 
-**Do instead:** Use the cached sandbox or start a background warm-up in `apps/web/src/lib/pi/server-runtime.ts`. Let the turn proceed with host-local tools if the sandbox is not ready. Surface `daytona_sandbox_not_ready` rather than stalling.
+**Guardrail.** `apps/web/src/lib/pi/__tests__/resource-expectations.test.ts` asserts the file is untracked. Base defaults ship from `apps/web/src/lib/pi/runtime/fleet-default-project-settings.ts`, which names no provider and no model.
 
-## Do not fall back to org keys on Workers
+### Reintroducing ESLint or Prettier config
 
-**Symptom:** A user without a Daytona or LLM key silently uses the organization's key.
+**Symptom.** `pnpm guard:no-eslint-prettier` fails with "Retired ESLint/Prettier config reappeared".
 
-**Why:** Local development allows `DAYTONA_API_KEY` and env provider keys. Hosted behavior must not inherit that fallback. `hostedEndUserSandboxRequiresByok()` and env scrubbing exist to prevent it.
+**Cause.** The toolchain moved to Vite+ Oxfmt and Oxlint. A nested `vite.config.ts` with a `fmt` or `lint` block *replaces* the root block rather than merging, so per-package config discards policy.
 
-**Do instead:** Check `isCloudflareDeployment()`. Require the user's key. Use the platform gateway for OCC chat when configured, not an org provider key.
+**Guardrail.** `scripts/guard-no-eslint-prettier.mjs` walks for `eslint.config.*`, `.eslintrc*`, `.eslintignore`, `.prettierrc*`, and `.prettierignore`; `.syncpackrc` bans the packages. Lockfiles work the same way: pnpm expects one root `pnpm-lock.yaml`, so never hand-edit it and never add a nested one.
 
-## Missing `app.current_user_id` returns zero rows
+## Database and tenancy
 
-**Symptom:** A signed-in user sees an empty session list or an empty workspace, with no error.
+### Running as the Postgres owner role
 
-**Why:** RLS policies compare `user_id` to `current_setting('app.current_user_id', true)`. When the setting is missing, the comparison yields null, and the policy filters every row.
+**Symptom.** Requests fail naming the runtime role and saying it "bypasses row-level security".
 
-**Do instead:** Set the value transactionally before queries (`set_config(..., true)`). Check the connection helper, not the query. Integration tests use `asApp` to simulate the runtime role.
+**Cause.** Table owners bypass RLS unless `FORCE ROW LEVEL SECURITY` is set; superusers and `rolbypassrls` roles always bypass it. Pointing `FLEET_PI_CHAT_DATABASE_URL` at `neondb_owner` disables tenant isolation.
 
-## The runtime URL must be the app role
+**Guardrail.** `assertChatRuntimeRole` in `apps/web/src/lib/db/pi-session-ownership-db.ts` runs `CHAT_RUNTIME_ROLE_SQL` once per process, throwing when `rolbypassrls` or `rolsuper` is true.
 
-**Symptom:** RLS appears to do nothing, or a migration-only query works at runtime.
+### Leaving Neon Data API grants on `pi_*`
 
-**Why:** `FLEET_PI_CHAT_DATABASE_URL` can accidentally point at the owner. `assertChatRuntimeRole` aborts when the role is a superuser or bypasses RLS, but a misconfigured local run may not hit the assertion.
+**Symptom.** The readiness probe reports `authenticated` or `anonymous` privileges on a `pi_*` table, or a Data API role can execute an ownership helper.
 
-**Do instead:** Keep `fleet_pi_app` for runtime and the owner URL only for migrations. Run `pnpm verify-deployment-readiness` before promotion.
+**Cause.** Neon's Data API default privileges re-grant `authenticated` on every new table and function. Ledger-gated revoke migrations are skipped once recorded, so a table created later arrives already exposed.
 
-## Do not grant Data API access to `pi_*`
+**Guardrail.** `runChatMigrations` in `apps/web/src/lib/db/chat-migrations.ts` finishes with three non-gated steps: re-assert `FORCE ROW LEVEL SECURITY`, re-assert `fleet_pi_app` grants, and run `CHAT_POSTGRES_DATA_API_REVOKE_RECONCILE_SQL`. The release gate fails if the runner imports `chat-postgres-data-api-auth.ts` or if `neon.ts` sets `dataApi: true`.
 
-**Symptom:** `pi_*` rows become readable through Neon's Data API.
+### Applying schema changes without registering a migration
 
-**Why:** Data API grants bypass the application's ownership checks if the tables are exposed.
+**Symptom.** Queries fail with `42P01` (`relation does not exist`), or a column is missing on one branch.
 
-**Do instead:** Keep `dataApi: false`, never grant `authenticated` or `anonymous` on `pi_*`, and never expose `neon_auth.*`. `apps/web/src/lib/deployment/readiness.ts` asserts the grant posture and `apps/web/src/lib/db/chat-migrations.ts` revokes them.
+**Cause.** The base schema is re-applied on every `chat:migrate`, but numbered migrations are ledger-gated by `fleet_pi_chat_migrations`. A table added only to `chat-postgres-schema.ts` never lands.
 
-## Per-conversation deletion is a tombstone
+**Guardrail.** Add a forward module, import it, and call `applyMigrationIfNeeded` in order; then run `pnpm chat:migrate` against the owner URL. Never recreate an index the comments say was dropped: `pi_sessions_cwd_updated_idx`, `pi_runs_status_idx`, and three `pi_file_mutations` indexes.
 
-**Symptom:** A deleted hosted conversation still occupies Durable Object storage, or a read path resurrects it.
+## Filesystem and path safety
 
-**Why:** Pi Durable 1.2 has no per-conversation delete. Fleet Pi writes a tombstone in `fleet-pi:deleted-conversations` and hides the conversation.
+### Symlink or traversal escape through a workspace tool
 
-**Do instead:** Filter reads and listings by tombstone. Use `DELETE /api/chat/account` for real erasure (`ctx.storage.deleteAll()`). Do not promise physical per-conversation deletion.
+**Symptom.** A write lands outside `agent-workspace/`, or a delete removes a file it should have refused.
 
-## Local JSONL and hosted transcript are different sources
+**Cause.** `resolve()` does not resolve symlinks, so a symlinked parent inside the workspace redirects a write anywhere, and `..` segments survive naive joins.
 
-**Symptom:** A fix works locally but not on Workers, or a resumed hosted session reads the wrong file.
+**Guardrail.** `.pi/extensions/lib/safe-path.ts` implements `assertSafePath` and `ensureSafeDirectory`: both `realpath` the root, `lstat` every segment, reject a symlink component, and reject a relative result starting with `..`. For the Durable Object store, `normalizeStorePath` in `apps/web/src/lib/pi/durable/do-workspace-store.ts` throws `EACCES` on any `..` or absolute path outside the volume.
 
-**Why:** Local and legacy sessions use Pi JSONL files. Hosted sessions use `durable:` ids and the Durable Object transcript. An invalid or missing local file starts a fresh session by design.
+### Mutating `system/` or `evals/` from bash
 
-**Do instead:** Branch on `isCloudflareDeployment()` and the `durable:` prefix. Do not surface a missing-file error. Keep the chat protocol identical across both.
+**Symptom.** A turn modifies policy files that should be protected.
 
-## `enabledModels: []` means deny all
+**Cause.** Token allowlists are easy to evade: `cd` then a relative path, an interpreter one-liner, an `xargs` wrapper, or `sed -i`.
 
-**Symptom:** The model picker is empty and chat fails, even though providers are configured.
+**Guardrail.** `apps/web/src/lib/pi/command-policy.ts` blocks command substitution, backticks, redirection, heredocs, process substitution, `bash -c`, and interpreter `-c`/`-e` in plan mode. It also extracts mutating targets and calls `classifyToolPath`, while `bashEvasionTargetsProtectedWorkspace` catches the residual shape: a command naming `system/` or `evals/` with a mutation verb whose targets were not provably protected.
 
-**Why:** `enabledModels` is a glob allowlist. An empty array is not "no filter"; it denies every model.
+### Assuming `agent-workspace/` is writable everywhere
 
-**Do instead:** Leave `enabledModels` undefined to allow all. Commit neither `defaultProvider`, `defaultModel`, nor `enabledModels` to `.pi/settings.json`. `apps/web/src/lib/pi/__tests__/resource-expectations.test.ts` enforces this.
+**Symptom.** `openWorkspaceProjection` throws `WorkspaceProjectionUnavailableError`, saying writes belong in the Daytona sandbox.
 
-## Paths must be portable
+**Cause.** Workerd has no usable `better-sqlite3`. The projection and provenance store is a `node:fs` SQLite file at `indexes/workspace-projection.sqlite`, which needs a real filesystem.
 
-**Symptom:** Settings work locally and fail on Workers.
+**Guardrail.** `openWorkspaceProjection` throws early on Cloudflare rather than failing halfway. `createRunProvenanceRecorder` in `apps/web/src/lib/pi/run-provenance.ts` catches that and keeps Postgres mirroring.
 
-**Why:** Hosted settings are stored per user and replayed in a different filesystem. A path like `/Users/name/project` does not exist there.
+## Sandbox and hosted runtime
 
-**Do instead:** Use repository-relative or workspace-relative paths. Validate before persistence. The workspace contract rejects paths outside the root.
+### Stock `@daytona/pi` colliding with the Fleet adapter
 
-## Host SQLite on a sandbox filesystem breaks
+**Symptom.** The `pi` CLI exits with `Tool "bash" conflicts with .../.pi/extensions/daytona-sandbox.ts`.
 
-**Symptom:** Workspace health degrades or the app tries to open a SQLite file on a FUSE mount.
+**Cause.** A globally installed `npm:@daytona/pi` registers `bash`, `read`, `write`, `edit`, `ls`, `find`, and `grep`, the same names the Fleet adapter registers. Pi treats extension load failures as fatal.
 
-**Why:** A sandbox filesystem is remote and may not support SQLite locking. Host paths and sandbox paths are not interchangeable.
+**Guardrail.** The web loader strips it with `excludeStockDaytonaPiExtension` in `apps/web/src/lib/pi/exclude-stock-daytona-pi.ts`. The CLI has no filter, so keep the package out of `~/.pi/agent/settings.json`.
 
-**Do instead:** Keep the projection database on the host. Use `WorkspaceFS` for file operations that must run in the sandbox. Do not put `workspace-projection.sqlite` under `agent-workspace/`.
+### Deleting a Daytona volume
 
-## Stock `@daytona/pi` conflicts with the adapter
+**Symptom.** A user's workspace is permanently gone.
 
-**Symptom:** The Pi CLI exits with "Tool bash conflicts with ... daytona-sandbox.ts".
+**Cause.** Deleting a sandbox does not delete its volume; deleting the volume does. `deleteVolume` in `apps/web/src/lib/daytona/client.ts` is intentionally not called from the runtime path.
 
-**Why:** Stock `@daytona/pi` registers the same tool names as the Fleet adapter. Pi treats extension load failures as fatal. The web loader excludes the package; the CLI does not.
+**Guardrail.** Treat `fleet-pi-ws-{userId}` as the only durable copy of that user's `agent-workspace/`. Legacy-mount sandboxes are recreated; the volume is kept.
 
-**Do instead:** Keep `npm:@daytona/pi` out of project `.pi/settings.json` and out of `~/.pi/agent/settings.json` while developing in this repo. Use it only for `pi --daytona` outside Fleet Pi.
+### Handover conflicts between the DO store and the volume
 
-## Legacy sandbox paths require recreation, not deletion
+**Symptom.** A file written in the built-in workspace is missing from the volume, or appears under `.fleet/do-import/`.
 
-**Symptom:** A sandbox mounts an empty or wrong workspace after an upgrade.
+**Cause.** A hosted user without a Daytona key writes into `fleet_workspace_files` inside the Durable Object. On the first sandbox turn, `syncToVolume` copies pending user-origin entries. Where the volume already has that path with different content (an empty file counts), the store copy goes to `.fleet/do-import/<path>` instead of overwriting.
 
-**Why:** Older layouts mounted a full repo at `/home/daytona/fleet-pi` or a workspace at `/home/daytona/fleet-pi/agent-workspace`. The current mount is `/home/daytona/agent-workspace`.
+**Guardrail.** `readVolumeFile` in `do-workspace-store.ts` treats an empty read or an error as missing only when a listing confirms it, so a transient failure cannot lose a file. After any copy or conflict the store sets `volume-canonical` and stops accepting agent writes.
 
-**Do instead:** Detect a mounted legacy path and recreate the sandbox with the same volume. Never `rm -rf` a path that is or contains a volume mount. Ephemeral leftover trees can be removed.
+### Preview Workers inheriting production secrets
 
-## `tslib@1` breaks the Daytona SDK on Workers
+**Symptom.** A pull-request preview signs in as a production user or writes to the production database.
 
-**Symptom:** The Worker build fails at runtime with a missing `__esDecorate`.
+**Cause.** Wrangler previews would otherwise reuse the parent Worker's secret set.
 
-**Why:** `@daytona/sdk` expects `tslib@2`. Neon Auth's passkey dependency can pull `tslib@1`.
+**Guardrail.** CI uploads only `PREVIEW_WORKER_SECRET_ALLOWLIST` from `apps/web/src/lib/deployment/preview-worker-isolation.ts`, and `assertPreviewChatDatabaseUrl` refuses a preview URL matching production on host, database, and role. `readiness.ts` requires `FLEET_PI_DEPLOYMENT_TRUST_ZONE=preview` plus a preview marker, distinct from production, inside the preview URLs.
 
-**Do instead:** Keep the `tslib >=2.8.1` override. Verify the Cloudflare bundle after dependency changes.
+### Reusing an I/O object across Worker requests
 
-## A nested `vite.config.ts` silently replaces the root lint and format policy
+**Symptom.** A request hangs, or throws about an object used from another request.
 
-**Symptom:** A formatting or lint change made in the root `vite.config.ts` has no effect on one workspace, or a rule stops firing only for files under `apps/web`.
+**Cause.** Workers forbid sharing sockets and streams between requests, so a module-scope Neon `Pool` built while serving request A breaks request B.
 
-**Why:** Static analysis is configured in the `fmt` and `lint` blocks of the root `vite.config.ts`. A nested `vite.config.ts` that also declares `fmt` or `lint` replaces that policy for its subtree instead of merging with it. The root file says so in its header comment. `apps/web/vite.config.ts` is the app build config and must not grow static-analysis blocks.
+**Guardrail.** `apps/web/src/lib/runtime/request-scope.ts` wraps every request in `runInRequestScope` from `apps/web/src/server.ts`. Keep module-level timers lazy too: Workers reject timers created at module load, which is why `apps/web/src/lib/pi/circuit-breaker.ts` is built lazily.
 
-**Do instead:** Put every format and lint decision in the root `vite.config.ts`, including `ignorePatterns` and `overrides`. If a subtree needs an exception, add an `overrides` entry scoped by a `files` glob, which is how tests, `packages/hax-design/src/components/agent-elements/`, and `.pi/extensions` are handled.
+## Chat runtime and providers
 
-## `vp check --no-fmt` and `vp fmt --check` are different gates
+### Failing a turn on a mirror or projection error
 
-**Symptom:** `pnpm lint` passes and CI still fails on formatting, or a contributor "fixes lint" and the format check fails on the same commit.
+**Symptom.** Chat streams an error frame because a database write failed.
 
-**Why:** `pnpm lint` is `vp check --no-fmt`, which runs Oxlint only. `pnpm format:check` is `vp fmt --check`, which runs Oxfmt only. CI runs both, plus `pnpm guard:no-eslint-prettier`, as separate steps.
+**Cause.** Treating the mirror as part of the write path. The canonical transcript is JSONL locally and the Durable Object on hosted sessions.
 
-**Do instead:** Run `pnpm lint`, `pnpm format:check`, and `pnpm guard:no-eslint-prettier` before pushing. `pnpm format` writes the Oxfmt result. Import order and Tailwind class order are Oxfmt's job, not the linter's.
+**Guardrail.** Mirror and projection writes are wrapped: `createChatPostgresOperationQueue` logs at debug, `createRunProvenanceRecorder` warns and continues without SQLite provenance, and `syncPiSessionMirrorSafely` warns rather than throwing. The deliberate exception is `shouldFailClosedOnFunctionMirrorWrite()`, true when `FLEET_PI_DEPLOYMENT=cloudflare`: the JSONL file there lives in `/tmp`, so the mirror is the only durable copy.
 
-## Oxlint warnings are advisory, not blocking
+### Reading `enabledModels: []` as allow-all
 
-**Symptom:** A change adds a `suspicious`-category warning or a `react-hooks/exhaustive-deps` warning, and `pnpm lint` still exits 0.
+**Symptom.** The picker is empty and chat cannot start, or every catalog model appears after a user cleared the list.
 
-**Why:** `correctness` is `"error"`, `suspicious` is `"warn"`, and `--deny-warnings` is not used. The React purity rules (`react/set-state-in-effect`, `react/refs`, `react-hooks/exhaustive-deps`) are deliberately `warn` because they have pre-existing hits that need behavioral refactors.
+**Cause.** The semantics are exact: `undefined` is allow-all, `[]` is deny-all, and `["/*"]` is allow-all again.
 
-**Do instead:** Treat a warning as review-blocking anyway. Fix it, or state why it is accepted in review. Do not add `--deny-warnings` to a local script to make warnings visible to everyone; that changes the repo posture and would break CI on the existing backlog.
+**Guardrail.** `isAllowAllEnabledModels` in `apps/web/src/lib/pi/runtime/project-settings-merge.ts` and `modelIdsForRegistration` in `apps/web/src/lib/pi/runtime/explicit-enabled-model-ids.ts` encode all three cases. The provider catalog behaves the same way: it is a credential surface, not a capability list, so `apps/web/src/lib/pi/runtime/provider-catalog.ts` decides `isConfigured` per provider and `apps/web/src/routes/api/chat/models.ts` maps `scope=all` to Settings and anything else to the enabled set.
 
-## Do not bypass the pre-commit hook
+### Logging PII
 
-**Symptom:** Formatting or lint errors land in a commit; a later CI run fails.
+**Symptom.** A user email or phone number appears in a log line.
 
-**Why:** Husky and lint-staged run `vp fmt` and `vp lint --fix` on staged files under `apps`, `packages`, and `.pi/extensions`, through `pnpm exec lint-staged` in `.husky/pre-commit`. `core.hooksPath` must stay pointed at `.husky`; if it points elsewhere the hook never runs and the failure surfaces in CI instead.
+**Cause.** Prompts and tool payloads carry user text; unsanitized structured logging writes it to disk or a Worker log stream.
 
-**Do instead:** Fix the error. Do not use `--no-verify`. If the hook rewrote files, stage them and amend the commit once. Check `git config core.hooksPath` before blaming the tooling.
+**Guardrail.** `sanitizePii` from `apps/web/src/lib/pii/sanitizer.ts` runs on the prompt in `apps/web/src/lib/pi/handle-chat-turn.ts` before logging or forwarding. `apps/web/src/lib/logger.ts` configures pino with `redactPaths` covering `password`, `token`, `apiKey`, `secret`, `authorization`, `api_key`, and `api-key` at three depths. `pino-pretty` is off on Workers because it is not bundled.
 
-## Do not reintroduce ESLint or Prettier config
+### Blocking the stream on a cold sandbox
 
-**Symptom:** CI's `lint` job fails with the guard error even though lint and format pass locally.
+**Symptom.** The first token takes tens of seconds, or the turn fails while a sandbox is created.
 
-**Why:** `pnpm guard:no-eslint-prettier` (`scripts/guard-no-eslint-prettier.mjs`) fails if a `.prettierrc`, `.prettierignore`, or `eslint.config.*` reappears. `.syncpackrc` also marks `eslint`, `prettier`, `prettier-plugin-tailwindcss`, `@tanstack/eslint-config`, and `typescript-eslint` as `isBanned`, so `pnpm syncpack` fails too. The toolchain was deleted on 2026-11-01 (`fe5d5d1d`).
+**Cause.** Sandbox creation and volume preparation are slow; inlining them couples chat latency to Daytona.
 
-**Do instead:** Add the rule to the root `vite.config.ts` `lint` block. Port the policy as an `overrides` entry if it was previously per-package. Naming is no longer a lint rule; it is review policy in `AGENTS.md`.
+**Guardrail.** Use the cached sandbox or a background warm-up. `apps/web/src/lib/pi/server-runtime.ts` warms eagerly.
 
-## Stale generated docs
+## How the guardrails compose
 
-**Symptom:** `docs/api.md`, `docs/architecture.md`, or `docs/project-structure.md` disagree with the code.
+Most hazards reduce to four boundaries, and each boundary has one enforcement point.
 
-**Why:** Those files are generated. Editing them directly is overwritten by the next `pnpm generate:docs`.
-
-**Do instead:** Fix the generator or its sources, then regenerate. The same applies to `routeTree.gen.ts` and OpenUI signatures.
-
-## Deleting a session does not revert files
-
-**Symptom:** A user deletes a conversation and expects the workspace to return to its previous state.
-
-**Why:** Transcript deletion and workspace mutation are separate concerns. Provenance records what changed, but deletion does not undo file writes.
-
-**Do instead:** Use Git or the workspace history to revert files. State the distinction in UI copy. Do not imply that deleting a chat reverts the repo.
+```mermaid
+graph TD
+    REQ["Incoming turn"] --> PATHS["Path safety<br/>safe-path.ts + normalizeStorePath"]
+    REQ --> BASH["Command policy<br/>command-policy.ts"]
+    REQ --> AUTH["Auth + tenancy<br/>withAuthenticatedChatRequest + RLS"]
+    PATHS --> WS["agent-workspace or DO store"]
+    BASH --> WS
+    AUTH --> DB["pi_* under fleet_pi_app"]
+    WS --> VOL["Daytona volume"]
+    DB --> MIRROR["Mirror writes fail open<br/>except on cloudflare"]
+```
 
 ## Related pages
 
-- [Background index](background)
-- [Design decisions](background--design-decisions)
-- [Migration context](background--migration-context)
-- [Security](security)
-- [How to monitor](how-to-monitor)
-- [Debugging](how-to-contribute--debugging)
+- [Design decisions](background--design-decisions) for the rationale behind these guardrails.
+- [Migration context](background--migration-context) for why several hazards are historical residue.
+- [Security](security) for the threat model these controls serve.
+- [Session persistence](systems--session-persistence) and [Sandboxing](systems--sandboxing) for the mechanics.

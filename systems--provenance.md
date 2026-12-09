@@ -2,141 +2,166 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi records what each agent run did: stream events, tool calls, and file mutations. The record answers "which run changed this file?" and "what happened during this turn?". It is an audit trail, not a source of truth for chat transcripts.
+Provenance answers a narrow question: which run, and which tool call inside that run, produced the current contents of a canonical path. It is separate from transcript ownership. The transcript says what the agent said; provenance says what the agent changed on disk while saying it.
 
-Two sinks receive the same events:
+## Purpose
 
-- A local SQLite store in `workspace-projection.sqlite` (`provenance_*` tables).
-- A Postgres mirror in `pi_runs`, `pi_run_events`, `pi_tool_executions`, and `pi_file_mutations`.
+An agent turn can call `edit`, `write`, `bash`, or `resource_install` several times, and a reader may later want to know why a file looks the way it does. Provenance records enough to answer that without replaying the session:
 
-A `CompositeProvenanceSink` fans out to both. A failure in one sink does not abort the other, and neither failure aborts the chat turn.
+- One run row per streamed turn, with mode, plan action, status, and rollup counts.
+- One row per streamed event, with a short summary and the full payload.
+- One row per tool call, with input, output, state, and the canonical paths it claimed.
+- One row per mutated path per run, with mutation kind and, for local runs, SHA-256 digests and byte sizes before and after.
 
-## Recording
+Three properties matter. Writes are best-effort and must never break streaming. Recording happens inside the streaming generator, so ordering matches what the browser saw. Path identity is canonicalised once, at the boundary, so `./agent-workspace/memory/project/x.md` and `/repo/agent-workspace/memory/project/x.md` land in the same row.
 
-`createRunProvenanceRecorder` in `apps/web/src/lib/pi/run-provenance.ts` wraps the chat stream. It opens local SQLite when possible, always opens the Postgres mirror, and then observes `ChatStreamEvent` values.
+## Directory layout
 
-On `start`, it creates a run row keyed by the stream's `runId` and records the session id, session file, mode, plan action, and start time. Every later event increments a sequence and is appended with a summary and the full payload.
+```
+apps/web/src/lib/
+├── pi/
+│   ├── run-provenance.ts        # Recorder: snapshots, attribution, sinks
+│   ├── provenance-query.ts      # HTTP response builders and error mapping
+│   └── ...
+├── db/
+│   ├── provenance-sink.ts       # ProvenanceSink, SQLite + Postgres + composite
+│   ├── workspace-provenance.ts  # SQLite schema, reads, path normalization
+│   └── workspace-projection.ts  # SQLite connection this schema shares
+└── ...
 
-Tool events are tracked as `TrackedToolCall` records. Each one keeps:
+apps/web/src/routes/api/chat/
+├── provenance.ts   # GET /api/chat/provenance?path=
+├── run.ts          # GET /api/chat/run?id=
+└── runs.ts         # GET /api/chat/runs?sessionId=|sessionFile=
+```
 
-- tool call id and tool name
-- last seen state
-- claimed paths
-- first and last sequence number
-- error flag
-- whether the tool can mutate files
+## Key abstractions
 
-Potentially mutating tools are `bash`, `edit`, `resource_install`, `write`, `workspace_edit`, and `workspace_write`.
-
-On `done` or `error`, the recorder finalizes the run, computes the mutation diff, and updates aggregates. A new turn that starts while a run is active finalizes the old run as `aborted` with "Run interrupted by a new turn."
-
-## File mutation detection
-
-Local runs snapshot the filesystem before tools execute and compare it afterward. The snapshot walks:
-
-- `agent-workspace/`
-- `.pi/`
-- any path claimed by a tool call
-
-It ignores VCS, build, cache, and generated directories: `.git`, `.turbo`, `.tanstack`, `.vinxi`, `.vite`, `.factory`, `.fleet`, `node_modules`, `dist`, `build`, `coverage`. It also ignores `agent-workspace/indexes/`, `apps/web/.tanstack/`, and `apps/web/.vinxi/`.
-
-Each entry stores a SHA-256 digest and size. After the run, the recorder compares before and after maps:
-
-| Change | Mutation kind |
-| --- | --- |
-| Path only in after | `created` |
-| Path only in before | `deleted` |
-| Both, different digest | `updated` |
-
-The recorder normalizes paths against the project root, rejects paths outside it, and records the tool call that claimed the path when one exists. Bash mutations can be attributed to the command's `claimedPaths`; unclaimed bash writes may appear as path mutations without a tool name.
-
-Daytona sessions skip local snapshots. The agent writes to the remote volume, which the host process cannot see, so snapshotting would walk the local project and detect nothing while blocking the stream. Hosted Daytona runs still record events and tool calls; file mutation rows come from whatever paths the tools claim, not from a host-side diff.
-
-## Data model
-
-### SQLite
-
-`apps/web/src/lib/db/workspace-provenance.ts` creates six tables in the projection database:
-
-| Table | Purpose |
-| --- | --- |
-| `provenance_sessions` | Session identity and file path |
-| `provenance_runs` | One row per turn with status, mode, counts, preview, error |
-| `provenance_run_events` | Ordered stream events with payload JSON |
-| `provenance_tool_calls` | Tool input, output, claimed paths, sequence range |
-| `provenance_mutations` | Path-level created/updated/deleted rows with digests and sizes |
-| Projection tables | Shared with the workspace indexer in the same database |
-
-Run statuses are `in_progress`, `completed`, `errored`, and `aborted`. Mutation kinds are `created`, `updated`, and `deleted`.
-
-### Postgres
-
-The hosted mirror uses the same shape under different names. All four tables are owner-scoped and protected by `FORCE ROW LEVEL SECURITY`, like every other `pi_*` table. The runtime role `fleet_pi_app` can read and write its own rows but cannot bypass policies.
-
-`pi_file_mutations` is documented as a write-only audit trail. It records each mutation for forensics and aggregate counts; no product query reads mutation detail from Postgres today. Local SQLite is the read path for the API.
-
-## Query API
-
-Three authenticated endpoints read the local store:
-
-| Endpoint | Parameters | Returns |
+| Name | Defined in | Meaning |
 | --- | --- | --- |
-| `GET /api/chat/runs` | `sessionId` or `sessionFile` | Run summaries for a session, newest turn first |
-| `GET /api/chat/run` | `id` | One run with events, tool calls, mutations, and linked plan run |
-| `GET /api/chat/provenance` | `path` | Runs and mutations that touched a canonical path |
+| `RunProvenanceRecorder` | `apps/web/src/lib/pi/run-provenance.ts` | `{ record(event), close() }`; created per `/api/chat` request |
+| `ActiveRunState` | same | `runId`, `sessionId`, `sequence`, `toolCalls`, `beforeSnapshot`, `scopedRoots` |
+| `TrackedToolCall` | same | `toolCallId`, `toolName`, `claimedPaths`, sequence range, error and mutation flags |
+| `BASE_SNAPSHOT_ROOTS` | same | `["agent-workspace", ".pi"]`; snapshot roots for local runs |
+| `mutationsFromToolResults` | same | Mutation derivation for Daytona runs, where no local snapshot exists |
+| `ProvenanceSink` | `apps/web/src/lib/db/provenance-sink.ts` | `insertRunStart`, `appendRunEvent`, `upsertToolExecution`, `replaceFileMutations`, `finalizeRun`, `close` |
+| `SqliteProvenanceSink` | same | Writes the workspace SQLite projection synchronously |
+| `PostgresMirrorSink` | same | Buffers run events per run, enqueues everything else |
+| `CompositeProvenanceSink` | same | Ordered fan-out; one sink's throw stops the rest |
+| `normalizeCanonicalPath` | `apps/web/src/lib/db/workspace-provenance.ts` | Project-root-relative POSIX path, or `undefined` outside the root |
+| `ProvenanceMutationKind` | same | `created`, `updated`, `deleted` |
+| `ProvenanceRunStatus` | same | `in_progress`, `completed`, `errored`, `aborted` |
+| `listSessionRuns`, `getRunDetail`, `listPathProvenance` | same | The three read shapes |
 
-`GET /api/chat/runs` requires a session identifier; without one it returns `session-identifier-required` with status 400. `GET /api/chat/run` requires an id and enforces run ownership. `GET /api/chat/provenance` normalizes the path and enforces session ownership for hosted users by filtering to session ids owned by the caller.
+## How it works
 
-Error responses use `{ ok: false, code, message }`. Codes come from `ProvenanceQueryApiError`; unexpected failures return `provenance-query-failed` with status 500.
+### Capture
 
-The run detail response includes `linkedPlanRunId` when a plan decision points at a prior run, so a UI can connect a plan approval to the run that produced it.
+`createRunProvenanceRecorder` is constructed in `postChatHandler` in `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` before the stream starts. It builds two sinks and wraps them:
 
-## Run summaries
+- `SqliteProvenanceSink(openWorkspaceProvenance(context))`, guarded by try/catch so a missing or unavailable SQLite projection only logs.
+- `PostgresMirrorSink(createChatPostgresOperationQueue(), { cwd: context.projectRoot, userId })`.
 
-A `ProvenanceRunSummary` carries:
+`handleChatTurn` calls `params.recorder.record(event)` inside its `send` callback, so every event passes through before it is yielded to the HTTP response. `close()` is invoked in the stream's `finally`.
 
-- `runId`, `assistantMessageId`, `sessionId`, `sessionFile`
-- `sessionTurnIndex`, `mode`, `planAction`
-- `status`, `assistantPreview`, `errorMessage`
-- `eventCount`, `toolCallCount`, `mutationCount`
-- `startedAt`, `completedAt`
+The recorder is stateful across the stream:
 
-The assistant preview is a short text excerpt for list views. The error message is populated for `errored` runs. Counts are aggregates maintained at finalize time, so list queries do not need to join event tables.
+```mermaid
+graph LR
+    Event["ChatStreamEvent"] --> Rec["recorder.record"]
+    Rec --> Start{"type=start"}
+    Start -->|yes| New["insertRunStart + reset state"]
+    Start -->|no| Seq["sequence += 1"]
+    Seq --> Append["appendRunEvent"]
+    Append --> Tool{"type=tool"}
+    Tool -->|yes| Claim["extractClaimedPaths + snapshot + upsertToolExecution"]
+    Tool -->|no| Done{"type=done or error"}
+    Claim --> Done
+    Done -->|yes| Fin["diff or tool-result mutations, replaceFileMutations, finalizeRun"]
+```
 
-## Path canonicalization
+A `start` event closes any active run as `aborted` with "Run interrupted by a new turn." before opening the new one. A second `start` without a preceding `done` therefore still leaves a consistent ledger.
 
-`normalizeCanonicalPath` resolves a path against the project root and converts it to a repo-relative POSIX path. `normalizeSessionFilePath` does the same for session files, rejecting paths outside the project.
+### Snapshot and attribution
 
-Canonical paths are what the provenance API accepts and returns. This keeps `/Users/...`, relative paths, and sandbox paths from creating duplicate identities for the same file.
+For non-Daytona runs, the first potentially mutating tool call triggers `captureProjectSnapshot` over `BASE_SNAPSHOT_ROOTS` plus every path claimed so far. `isPotentiallyMutatingTool` matches `bash`, `edit`, `resource_install`, `write`, `workspace_edit`, `workspace_write`, and any name containing `write`, `edit`, or `install`.
 
-## Retention and failure behavior
+`captureProjectSnapshot` walks each root with `readdirSync`, skips a fixed set of directories (`.git`, `node_modules`, `dist`, `build`, `.fleet`, and similar), skips the prefixes `agent-workspace/indexes/`, `apps/web/.tanstack/`, `apps/web/.vinxi/`, skips symlinks, and hashes regular files up to 4 MiB with SHA-256.
 
-- Local provenance lives as long as the local projection database. `chat:purge` removes expired mirror rows, not the local SQLite file.
-- Postgres provenance cascades from `pi_sessions`; deleting a session removes its runs, events, tool calls, and mutations.
-- Account erasure removes the user's Postgres rows and the hosted Durable Object. Local SQLite belongs to the machine, not the account.
-- If the local store cannot open, the recorder logs a warning and continues with Postgres only.
-- Postgres writes go through the chat operation queue and fail open for the stream. A mirror failure is logged, not surfaced as a chat error.
+At finalize, a second snapshot is taken and `diffProjectSnapshots` compares digests: `created` when only the after entry exists, `deleted` when only the before entry exists, `updated` when both differ. Attribution goes through `resolveToolCallAttribution`: a reversed search for a tool call that claimed the path or a parent directory, then the only mutating call if exactly one exists, then the last `bash` call.
 
-The design bias is clear: provenance must never break a turn. That makes it useful for investigation, not suitable as a billing or compliance ledger without additional guarantees.
+Daytona runs skip snapshots entirely. `createRunProvenanceRecorder` sets `isDaytona = Boolean(context.workspaceFS)`, because the agent writes to a remote volume this process cannot see, so a local walk would find nothing and block the stream. Mutations come from `mutationsFromToolResults`, which needs `state === "output-available"` and a non-error result, maps `edit` to `updated` and `write` to `created`, and keeps the first kind while letting the last call win attribution. No digests or sizes are recorded then.
 
-## Key files
+### Path identity
 
-| File | Purpose |
+`normalizeProjectRelativePath` in `apps/web/src/lib/db/workspace-provenance.ts` is the whole identity rule. It resolves a candidate against `projectRoot` unless it is already absolute, converts to a `relative` path with forward slashes, and returns `undefined` for empty, `.`, `..`, or anything starting with `../`. Both `normalizeSessionFilePath` and `normalizeCanonicalPath` are thin wrappers over it.
+
+That means a path outside the project root is not a mutation, it is nothing. It cannot be attributed, queried, or silently coerced. `createPathProvenanceResponse` relies on this: an unusable `path` query parameter throws `canonical-path-required` with status 400 rather than matching nothing.
+
+Ownership is a different axis. `enforceRunOwnership` in `apps/web/src/lib/auth/chat-api-auth.ts` calls `verifyRunOwnership`, which joins `pi_runs` to `pi_sessions` and compares `user_id`. `GET /api/chat/provenance` applies a second filter: on hosted deploys it fetches the caller's session ids with `fetchUserSessionIds` and passes them to `createPathProvenanceResponse`, which drops any run whose session is not in the set.
+
+### Sinks and buffering
+
+`SqliteProvenanceSink` writes synchronously to the same SQLite file the workspace projection uses, opened through `openWorkspaceProjection`. It opens and closes a connection per query in `provenance-query.ts`, and the recorder keeps its own for the duration of the stream.
+
+`PostgresMirrorSink` is deliberately different. `appendRunEvent` only buffers into a `Map<runId, Array<ProvenanceRunEventInput>>`. `finalizeRun` drains the buffer, enqueues `appendPiRunEvents` (chunked at 50 rows), then enqueues `finalizePiRun`. The class comment records the reason and the durability tradeoff: one INSERT per event per turn was the last row-by-row writer, so buffering cuts round trips, at the cost of dropping a turn's buffered events if the process dies mid-turn. The local SQLite projection still has them.
+
+`CompositeProvenanceSink` iterates sinks in order and stops on the first throw, preserving the original interleaved call order.
+
+### Tables
+
+| Table | Columns |
 | --- | --- |
-| `apps/web/src/lib/pi/run-provenance.ts` | Stream recorder, snapshots, diffing, finalize |
-| `apps/web/src/lib/db/workspace-provenance.ts` | SQLite schema and queries |
-| `apps/web/src/lib/db/provenance-sink.ts` | SQLite, Postgres, and composite sinks |
+| `provenance_sessions` | `session_id` PK, `session_file_path`, `created_at`, `updated_at` |
+| `provenance_runs` | `id` PK, `assistant_message_id`, `session_id` FK, `session_file_path`, `session_turn_index`, `mode`, `plan_action`, `status`, `assistant_preview`, `error_message`, counts, `started_at`, `completed_at`; `UNIQUE(session_id, session_turn_index)` |
+| `provenance_run_events` | `id` PK, `run_id` FK, `sequence`, `event_type`, `summary`, `payload_json`, `recorded_at`; `UNIQUE(run_id, sequence)` |
+| `provenance_tool_calls` | `id` PK, `run_id` FK, `tool_call_id`, `tool_name`, `state`, `is_error`, `input_json`, `output_json`, `claimed_paths_json`, `first_sequence`, `last_sequence`; `UNIQUE(run_id, tool_call_id)` |
+| `provenance_mutations` | `id` PK, `run_id` FK, `canonical_path`, `kind`, `tool_call_id`, `event_sequence`, `before_digest`, `after_digest`, before/after sizes, `summary`, `recorded_at`; `UNIQUE(run_id, canonical_path)` |
+
+The Postgres mirror uses the parallel `pi_*` tables instead: `pi_runs`, `pi_run_events`, `pi_tool_executions`, `pi_file_mutations`, with matching column names apart from `payload` versus `payload_json`. `pi_file_mutations` is documented in the schema as a write-only audit trail, which is why only its unique key index survives.
+
+`session_turn_index` is assigned by `SELECT MAX(session_turn_index) + 1` inside the insert transaction, so runs are ordered per session without a timestamp tie-break. `getRunDetail` also computes `linkedPlanRunId`: for a run with a `planAction`, it finds the newest earlier run in the same session whose `mode` is `plan`.
+
+### Reads
+
+`listSessionRuns` requires at least one of `sessionId` or `sessionFile` and orders by `session_turn_index`. `getRunDetail` returns events ordered by `sequence`, tool calls by `first_sequence` then id, mutations, and the linked plan run. `listPathProvenance` joins mutations to runs and left-joins tool calls for the tool name, ordered by `started_at` then turn index.
+
+`apps/web/src/lib/pi/provenance-query.ts` turns those into JSON with a uniform error shape. `ProvenanceQueryApiError` extends `RequestContextError` with a `code`, and `respondWithProvenanceError` maps it to `{ ok: false, code, message }` with the error's status; anything else becomes 500 `provenance-query-failed`.
+
+## Integration points
+
+| Direction | Interface |
+| --- | --- |
+| Chat runtime | `recorder.record` per event; `recorder.close()` in the stream `finally` |
+| SQLite | Shares `apps/web/src/lib/db/workspace-projection.ts`'s connection and database file |
+| Postgres | Shares `createChatPostgresOperationQueue` with the session mirror, including its swallow-and-log behavior |
+| Auth | `enforceRunOwnership`, `enforceChatSessionOwnership`, and the hosted `fetchUserSessionIds` filter |
+| API | `GET /api/chat/runs`, `GET /api/chat/run`, `GET /api/chat/provenance` |
+
+## Entry points for modification
+
+| Change | File |
+| --- | --- |
+| Change what counts as a mutation | `POTENTIALLY_MUTATING_TOOLS` and `isPotentiallyMutatingTool` in `apps/web/src/lib/pi/run-provenance.ts` |
+| Change snapshot scope or exclusions | `BASE_SNAPSHOT_ROOTS`, `IGNORED_DIRECTORIES`, `IGNORED_PATH_PREFIXES` in the same file |
+| Change path identity | `normalizeProjectRelativePath` in `apps/web/src/lib/db/workspace-provenance.ts` |
+| Add a provenance column | `ensureWorkspaceProvenanceSchema` in the same file, and the matching `pi_*` migration |
+| Change response shapes | `apps/web/src/lib/pi/provenance-query.ts` |
+| Change what is buffered remotely | `PostgresMirrorSink` in `apps/web/src/lib/db/provenance-sink.ts` |
+
+Any change to `pi_*` columns needs a forward migration registered in `apps/web/src/lib/db/chat-migrations.ts` and a `pnpm chat:migrate` run.
+
+## Key source files
+
+| File | Role |
+| --- | --- |
+| `apps/web/src/lib/pi/run-provenance.ts` | Recorder, snapshotting, attribution, mutation derivation |
 | `apps/web/src/lib/pi/provenance-query.ts` | Response builders and error mapping |
-| `apps/web/src/routes/api/chat/provenance.ts` | Path provenance endpoint |
-| `apps/web/src/lib/pi/chat-runtime/handlers/runs.ts` | Session run list handler |
+| `apps/web/src/lib/db/provenance-sink.ts` | Sink interface and three implementations |
+| `apps/web/src/lib/db/workspace-provenance.ts` | SQLite schema, writes, reads, path normalization |
+| `apps/web/src/lib/db/workspace-projection.ts` | SQLite connection and projection schema |
+| `apps/web/src/routes/api/chat/provenance.ts` | Path provenance route |
 | `apps/web/src/lib/pi/chat-runtime/handlers/run.ts` | Run detail handler |
-| `apps/web/src/lib/db/chat-postgres-schema.ts` | Hosted `pi_*` provenance tables and policies |
+| `apps/web/src/lib/pi/chat-runtime/handlers/runs.ts` | Session runs handler |
 
-## Related pages
-
-- [Systems index](systems)
-- [Session persistence](systems--session-persistence)
-- [Chat runtime](systems--chat-runtime)
-- [Workspace system](systems--workspace-system)
-- [Data models](reference--data-models)
-- [Chat endpoints](api--chat-endpoints)
+Related pages: [Systems](systems) · [Session persistence](systems--session-persistence) · [Chat runtime](systems--chat-runtime) · [Workspace system](systems--workspace-system) · [Transcript and events](primitives--transcript-and-events) · [Data models](reference--data-models)

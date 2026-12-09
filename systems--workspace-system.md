@@ -2,320 +2,137 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi treats `agent-workspace/` as its canonical, durable adaptive state. While transcripts, execution sandboxes, and relational projections may change across runtimes, files inside `agent-workspace/` remain the source of truth for agent memory, instructions, plans, skills, evaluations, artifacts, and installed resources.
-
-This page documents the workspace contract, bootstrap seeding rules, the filesystem abstraction bridging local disks and remote Daytona sandboxes, server-side tree and file preview operations, path safety protections, the semantic indexing pipeline, query endpoints, and provenance tracking.
+The workspace system defines what `agent-workspace/` is allowed to contain, brings a missing workspace into shape, and exposes it to the Workspace panel and the search projection. It is the executable half of the contract described in [Agent workspace contract](primitives--agent-workspace-contract).
 
 ## Purpose
 
-The workspace system provides a disciplined environment for agent autonomy and human oversight:
+`agent-workspace/` is the durable adaptive state for one agent. The workspace system answers four questions in code rather than prose:
 
-- **Canonical durable state**: Agent self-improvement, project memory, and task plans persist as human-readable, version-controlled Markdown and JSON files.
-- **Strict canonical versus projection separation**: Projections such as SQLite indices are derived, disposable caches. Canonical files cannot be overwritten or corrupted by index synchronization.
-- **Runtime-agnostic filesystem operations**: The `WorkspaceFS` abstraction enables identical workspace tree, file, and health operations across local disks and remote Daytona sandboxes.
-- **Multi-layer path safety**: Atomic file descriptors, inode verification, volume re-rooting, and lexical traversal checks protect against symlink escapes, TOCTOU vulnerabilities, and volume pollution.
-- **Structured search and semantic discovery**: Parsers extract headings, JSON keys, and document sections into an index queryable via full-text search and item detail APIs.
+1. Which top-level sections exist, and which of them are canonical, temporary, or projection data.
+2. What a healthy workspace looks like, expressed as a manifest plus diagnostics.
+3. Which filesystem the runtime is reading: the local disk, a Daytona volume, or the hosted text store.
+4. How the panel's tree, file, search, and reindex endpoints read that data.
+
+Nothing here moves durable state into a database. `agent-workspace/indexes/` and the SQLite projection are derived, and canonical files still decide what the product knows.
 
 ## Directory layout
 
-The workspace subsystem spans contracts, filesystem adapters, API routes, database projections, and the on-disk workspace hierarchy:
-
 ```text
 apps/web/src/lib/workspace/
-├── workspace-contract.ts          # Section definitions, manifest schema, and path constants
-├── bootstrap-agent-workspace.ts   # Seeding routines, never-overwrite flag, and health checks
-├── workspace-fs.ts                # WorkspaceFS abstraction: local Node.js and Daytona sandbox drivers
-├── server.ts                      # Tree assembly, file previews, atomic checks, and size guards
-├── workspace-context.ts           # Runtime context resolver for local versus Daytona execution
-├── workspace-query.ts             # Projection item listing, detail queries, search, and reindexing
-├── workspace-semantic-parsers.ts  # Markdown, JSON, JSONL, and text AST/record extractors
-├── workspace-index-types.ts       # Index categories, path types, and parse result contracts
-├── workspace-route-handler.ts     # Request wrapper enforcing auth and structured error mapping
-├── workspace-route-errors.ts      # HTTP error response formatting and diagnostic sanitization
-└── workspace-error-messages.ts    # User-safe error string sanitization
-
-apps/web/src/lib/db/
-├── workspace-projection.ts        # SQLite projection schema (workspace_items, versions, records)
-├── workspace-indexer.ts           # File-hashing scanner, diff plan builder, and SQLite sync
-└── workspace-provenance.ts        # Turn mutations, run summaries, and tool execution history
-
-apps/web/src/routes/api/workspace/
-├── tree.ts                        # GET /api/workspace/tree
-├── file.ts                        # GET /api/workspace/file?path=...
-├── items.ts                       # GET /api/workspace/items
-├── item.ts                        # GET /api/workspace/item?id=...
-├── search.ts                      # GET /api/workspace/search?q=...
-├── reindex.ts                     # POST /api/workspace/reindex (and GET for CSRF token)
-└── health.ts                      # GET /api/workspace/health
-```
-
-The on-disk structure governed by the contract within `agent-workspace/` is organized into ten top-level sections:
-
-```text
-agent-workspace/
-├── manifest.json                  # Machine-readable contract manifest generated by Fleet Pi
-├── instructions/                  # System and agent behavioral instructions (canonical)
-├── system/                        # Operational and tool policies (canonical)
-│   ├── workspace-policy.md
-│   ├── tool-policy.md
-│   ├── self-improvement-policy.md
-│   └── constraints.md
-├── memory/                        # Curated and rolling memory (canonical)
-│   ├── daily/                     # Timestamped daily turn reflections
-│   ├── project/                   # Core architecture, decisions, preferences, issues
-│   └── research/                  # Background investigations and technical notes
-├── plans/                         # Structured plans with todo markers (canonical)
-│   ├── active/
-│   ├── completed/
-│   └── abandoned/
-├── skills/                        # Workspace-defined agent skills (canonical)
-├── evals/                         # Benchmark scenarios and regression evaluations (canonical)
-├── artifacts/                     # Generated deliverables and exports (canonical)
-│   ├── reports/
-│   ├── datasets/
-│   ├── traces/
-│   └── diagrams/
-├── scratch/                       # Ephemeral staging with a 7-day TTL (temporary)
-│   └── tmp/
-│       └── .gitkeep
-├── pi/                            # Installed Pi extensions, prompts, and packages (canonical)
-│   ├── skills/
-│   ├── prompts/
-│   ├── extensions/
-│   │   ├── enabled/
-│   │   └── staged/
-│   └── packages/
-└── indexes/                       # Derived SQLite projections and caches (projection)
-    └── workspace-projection.sqlite
+├── workspace-contract.ts          sections, manifest schema, policy defs, seed version
+├── bootstrap-agent-workspace.ts   seeding, health report, template state
+├── workspace-fs.ts                WorkspaceFS abstraction (local + sandbox)
+├── workspace-context.ts           per-request workspace root and FS resolution
+├── workspace-query.ts             projection-backed items, detail, search, reindex
+├── workspace-index-types.ts       category, path type, parser kind, record types
+├── workspace-semantic-parsers.ts  path classification and text parsing
+├── workspace-route-handler.ts     authenticated workspace route wrapper
+├── workspace-route-errors.ts      error envelope for workspace routes
+├── workspace-error-messages.ts    allowlist of user-safe messages
+├── server.ts                      tree and file reads over WorkspaceFS
+└── client.ts                      browser fetch for a single workspace file
 ```
 
 ## Key abstractions
 
-| Abstraction | Location | Description |
+| Abstraction | Location | Behavior |
 | --- | --- | --- |
-| `WorkspaceSectionDefinition` | `apps/web/src/lib/workspace/workspace-contract.ts` | Typed section declaration binding a name, path, and section kind (`canonical`, `temporary`, or `projection`). |
-| `WorkspaceManifest` | `apps/web/src/lib/workspace/workspace-contract.ts` | Zod-validated configuration in `manifest.json` describing sections, policies, scratch TTL, and projection rules. |
-| `WorkspaceFS` | `apps/web/src/lib/workspace/workspace-fs.ts` | Generic filesystem interface exposing `stat`, `access`, `mkdir`, `writeFile`, `readFile`, and `readdir`. |
-| `WorkspaceHealthResponse` | `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts` | Diagnostic structure detailing availability, directory states, missing policies, manifest validity, and projection status. |
-| `WorkspacePathClassification` | `apps/web/src/lib/workspace/workspace-index-types.ts` | Metadata labeling a workspace file by category, path type, source of truth, and parser kind. |
-| `WorkspaceSemanticParseResult` | `apps/web/src/lib/workspace/workspace-index-types.ts` | Output of AST parsing containing title, summary, searchable text, metadata, and fine-grained semantic records. |
-| `WorkspaceIndexPlan` | `apps/web/src/lib/db/workspace-indexer.ts` | Transactional diff plan categorizing scanned files into insertions, updates, reactivations, unchanged files, and deletions. |
-| `WorkspaceProjectionConnection` | `apps/web/src/lib/db/workspace-projection.ts` | Managed SQLite database handle accessing `projects`, `workspace_roots`, `workspace_items`, and semantic search tables. |
-| `ProvenanceRunDetail` | `apps/web/src/lib/db/workspace-provenance.ts` | Audit record linking chat runs, tool execution events, and filesystem mutation digests. |
+| `WORKSPACE_TOP_LEVEL_SECTIONS` | `apps/web/src/lib/workspace/workspace-contract.ts` | `instructions`, `system`, `memory`, `plans`, `skills`, `evals`, `artifacts`, `scratch`, `pi`, `indexes` |
+| `WorkspaceSectionKind` | same | `canonical`, `temporary`, `projection`. Only `scratch` is temporary; only `indexes` is projection |
+| `WORKSPACE_ROOT_FILE_ALLOWLIST` | same | `manifest.json`, `README.md`, `AGENTS.md`, `ARCHITECTURE.md`, `index.md` are the only non-section names allowed at the volume root |
+| `createDefaultWorkspaceManifest()` | same | Builds the manifest validated by `workspaceManifestSchema` (`version: 1`, `generatedBy: "fleet-pi"`, `workspaceRoot: "agent-workspace"`) |
+| `SEED_TEMPLATE_VERSION` | same | Template version this build seeds; must match `templates/agent-workspace/template.json` |
+| `.fleet` state paths | same | `TEMPLATE_VERSION_RELATIVE_PATH`, `TEMPLATE_PRISTINE_RELATIVE_PATH`, `TEMPLATE_UPDATES_RELATIVE_PATH` |
+| `WorkspaceFS` | `apps/web/src/lib/workspace/workspace-fs.ts` | `stat`, `access`, `mkdir`, `writeFile`, `readFile`, `readdir` |
+| `bootstrapAgentWorkspace(context)` | `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts` | Creates missing paths, returns a `WorkspaceHealthResponse` with `status: "ok" \| "degraded"` |
+| `readWorkspaceTemplateState` | same | Reads `.fleet/template-version` and lists `.fleet/template-updates/<version>/` |
+| `resolveWorkspaceContext` | `apps/web/src/lib/workspace/workspace-context.ts` | Chooses local root, Daytona volume root, or the Durable Object store |
+| `WORKSPACE_PROJECTION_PROPAGATION` | `apps/web/src/lib/workspace/workspace-query.ts` | `mode: "explicit"`, triggered only by `POST /api/workspace/reindex` |
 
 ## How it works
 
-The workspace architecture mediates between browser clients, server-side route adapters, the execution environment (local or Daytona), and relational projections.
+### Contract and root allowlist
+
+The manifest is the typed description of the workspace, not a second source of truth. `workspaceManifestSchema` pins the version to the literal `1`, pins `generatedBy` to `"fleet-pi"`, and requires each section's `kind`. `createDefaultWorkspaceManifest()` derives sections and policy entries from the same constants the bootstrap uses, so a manifest written by bootstrap and a manifest read back agree by construction.
+
+Policy files live under `system/`, not a `policies/` section. `WORKSPACE_POLICY_FILE_DEFINITIONS` names four: `system/workspace-policy.md`, `system/tool-policy.md`, `system/self-improvement-policy.md`, and `system/constraints.md`. Those four are created only when missing.
+
+The root allowlist and `workspaceVolumeShellKeepPattern()` serve different purposes: the allowlist decides what a panel or bootstrap treats as contract-owned at the volume root, and the shell pattern drives volume migration, which keeps contract entries and quarantine directories while flattening a nested `agent-workspace/`.
+
+### Bootstrap and health
+
+`bootstrapAgentWorkspace` runs the same idempotent pass every time:
 
 ```mermaid
 graph TD
-    Client[Browser / UI Components] -->|GET /api/workspace/tree| TreeRoute[workspaceTreeHandler]
-    Client -->|GET /api/workspace/file| FileRoute[workspaceFileHandler]
-    Client -->|POST /api/workspace/reindex| ReindexRoute[workspaceReindexHandler]
-    Client -->|GET /api/workspace/search| SearchRoute[workspaceSearchHandler]
-
-    subgraph RouteLayer[Route Handler & Security Layer]
-        TreeRoute --> HandlerWrapper[withWorkspaceQueryHandler]
-        FileRoute --> HandlerWrapper
-        ReindexRoute --> HandlerWrapper
-        SearchRoute --> HandlerWrapper
-        HandlerWrapper --> AuthGate[withAuthenticatedChatRequest]
-        AuthGate --> ContextResolver[resolveWorkspaceContext]
-    end
-
-    subgraph ContextResolution[Context Resolution]
-        ContextResolver -->|Local Mode| LocalFS[createLocalWorkspaceFS]
-        ContextResolver -->|Hosted / Daytona BYOK| SandboxFS[createSandboxWorkspaceFS]
-    end
-
-    subgraph CoreOperations[Workspace Operations]
-        LocalFS --> ServerOps[workspace/server.ts]
-        SandboxFS --> ServerOps
-        ServerOps --> Bootstrap[bootstrapAgentWorkspace]
-        ServerOps --> PathGuard[Atomic open & Inode Verification]
-        ServerOps --> TreeBuilder[readTreeChildrenViaFS]
-        ServerOps --> PreviewLoader[loadAgentWorkspaceFile]
-    end
-
-    subgraph Storage[Physical Storage]
-        Bootstrap -->|Exclusive Write wx| DiskFiles[(agent-workspace/ Files)]
-        TreeBuilder --> DiskFiles
-        PreviewLoader --> DiskFiles
-    end
-
-    subgraph IndexingPipeline[Semantic Indexing & Search]
-        ReindexRoute --> Indexer[indexWorkspaceProjection]
-        DiskFiles --> Indexer
-        Indexer --> Parsers[workspace-semantic-parsers.ts]
-        Parsers --> DiffPlan[buildWorkspaceIndexPlan]
-        DiffPlan --> SQLiteDB[(workspace-projection.sqlite)]
-        SearchRoute --> SQLiteDB
-    end
+    Root["ensureWorkspaceRoot"] --> Sections["ensure section directories"]
+    Sections --> Dirs["ensure WORKSPACE_REQUIRED_DIRECTORY_PATHS"]
+    Dirs --> Manifest["ensureManifestState (flag wx)"]
+    Manifest --> Policies["ensure policy files"]
+    Policies --> Scratch["ensure scratch/tmp/.gitkeep"]
+    Scratch --> Projection["initializeWorkspaceProjection (local only)"]
+    Projection --> Template["readWorkspaceTemplateState"]
+    Template --> Health["WorkspaceHealthResponse"]
 ```
 
-### The workspace contract and section classification
+Every file write uses `flag: "wx"`, so an existing file is never overwritten and `EEXIST` is treated as success. Directory creation tolerates an existing path. A path that exists with the wrong type produces an error diagnostic instead of deleting anything.
 
-Fleet Pi defines workspace boundaries in `apps/web/src/lib/workspace/workspace-contract.ts`. Every top-level entry belongs to one of three lifecycle kinds:
+Diagnostics carry a `scope` of `filesystem`, `manifest`, `section`, `policy`, `scratch`, or `projection` and a `severity` of `warning` or `error`. `getHealthStatus` returns `degraded` when any diagnostic exists, any warning was collected, or the manifest fails schema validation. Codes worth knowing: `workspace-root-unavailable`, `workspace-root-not-directory`, `workspace-directory-init-failed`, `workspace-file-init-failed`, `workspace-manifest-invalid`, `workspace-manifest-read-failed`, and `workspace-template-state-unreadable`. A missing `.fleet/template-version` is not an error: local workspaces are never seeded, so "never recorded" is the normal local state.
 
-1. **`canonical`**: Durable project history and configuration (`instructions`, `system`, `memory`, `plans`, `skills`, `evals`, `artifacts`, `pi`). Maintained across runs and tracked in version control.
-2. **`temporary`**: Short-lived scratch space (`scratch`). Files under `scratch/tmp/` carry a 7-day time-to-live policy and may be purged during maintenance sweeps.
-3. **`projection`**: Disposable derived caches (`indexes`). The `indexes/` directory stores `workspace-projection.sqlite`. Projections can be regenerated at any time without data loss.
+The projection database initializes only when the context has no injected `workspaceFS` and the deployment is not Cloudflare. Sandbox and Durable Object workspaces skip it.
 
-The contract enforces schema version `WORKSPACE_CONTRACT_VERSION = 1`. `createDefaultWorkspaceManifest()` produces `agent-workspace/manifest.json`, defining canonical root policies (`system/workspace-policy.md`, `system/tool-policy.md`, `system/self-improvement-policy.md`, `system/constraints.md`) and scratch protection paths (`scratch/tmp/.gitkeep`).
+`GET /api/workspace/health` narrows the report to `status`, `workspaceAvailable`, `bootstrapComplete`, `projectionStatus`, and `template`, so seed state (`version`, `pendingUpdateVersions`) is visible without exposing paths.
 
-### Section bootstrapping and the never-overwrite rule
+### Filesystem selection
 
-Workspace initialization is executed by `bootstrapAgentWorkspace` in `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts`. It runs on startup, during health checks, or prior to loading workspace trees and file previews.
+`resolveWorkspaceContext` starts from `resolveAppRuntimeContext()` (project root, workspace root) and then, for a signed-in user, resolves the Daytona runtime key:
 
-Bootstrap enforces the **never-overwrite rule**:
+| Condition | Result |
+| --- | --- |
+| No user | Bundled local context |
+| No Daytona key and `requireDaytona === false` | Bundled local context (chat-only surfaces) |
+| Hosted deployment, no Daytona key | `durableWorkspaceFSForUser(userId)`, root `DURABLE_WORKSPACE_ROOT`; throws `DaytonaCredentialRequiredError` when the binding is absent |
+| No Daytona key or Daytona disabled | Bundled local context |
+| Daytona enabled | `resolveUserSandboxContext({ surface: "workspace" })` root and FS |
 
-```typescript
-await fs.mkdir(dirname(absolutePath), { recursive: true })
-await fs.writeFile(absolutePath, normalizeSeedContents(contents), {
-  flag: "wx",
-})
-```
+`WorkspaceFS` is what makes this a single code path. `createLocalWorkspaceFS()` wraps `node:fs/promises`. `createSandboxWorkspaceFS({ executeCommand })` implements the same six methods over shell calls (`stat -c '%F %s'`, `test -r`), which is why bootstrap, health, and the tree reader never need to know where the bytes live.
 
-By specifying the exclusive creation flag `"wx"`, the underlying filesystem driver aborts with an `EEXIST` error if the target file already exists. The bootstrap routine intercepts `EEXIST` and marks the file status as `{ exists: true, created: false }`. User-authored changes, modified prompt policies, and updated memory entries are never overwritten by factory templates.
+### Query and projection
 
-The bootstrap process ensures that root and section directories exist, required subdirectories (`memory/daily`, `plans/active`, `pi/extensions/enabled`) are created, default policy stubs and `.gitkeep` files exist, `manifest.json` conforms to schema, and local SQLite projections initialize outside Cloudflare Workers.
+`workspace-query.ts` reads the SQLite projection rather than walking files on every request. `createWorkspaceItemsResponse`, `createWorkspaceItemDetailResponse`, and `createWorkspaceSearchResponse` return a common base with `workspaceRoot`, `workspacePath`, and the propagation descriptor; search caps results at `WORKSPACE_QUERY_LIMIT` (25). `createWorkspaceReindexResponse` first asks for health and refuses with 503 when the workspace is unavailable or the projection is already degraded, then calls `indexWorkspaceProjection`. The projection never claims canonical status: every response says `sourceOfTruth: "canonical-files"` or `"temporary-files"` per item.
 
-### Local versus Daytona `WorkspaceFS`
+`workspace-index-types.ts` fixes the vocabulary the projection stores: categories (`manifest`, `memory`, `plan`, `skill`, `eval`, `artifact`, `policy`, `pi-resource`, `scratch`, `unknown`), record types (`document`, `section`, `manifest-section`, `manifest-policy`, `json-entry`), parser kinds, and `WORKSPACE_SEMANTIC_PARSER_VERSION = 1`. `workspace-semantic-parsers.ts` owns `classifyWorkspacePath` and `parseWorkspaceFile`. It skips `indexes/`, `.gitkeep`, `.gitignore`, and `.DS_Store`, recognizes the five canonical project-memory keys and the four canonical system policies, and falls back to `parseWithFallback` rather than failing an index pass on one unreadable file.
 
-To insulate higher-level features from execution environment differences, `apps/web/src/lib/workspace/workspace-fs.ts` introduces the `WorkspaceFS` abstraction:
-
-```typescript
-export interface WorkspaceFS {
-  stat: (absolutePath: string) => Promise<WorkspaceFSStat>
-  access: (absolutePath: string) => Promise<void>
-  mkdir: (absolutePath: string, options?: { recursive?: boolean }) => Promise<void>
-  writeFile: (absolutePath: string, content: string, options?: { flag?: string }) => Promise<void>
-  readFile: (absolutePath: string, encoding: BufferEncoding) => Promise<string>
-  readdir: (absolutePath: string) => Promise<Array<WorkspaceDirEntry>>
-}
-```
-
-Two concrete implementations satisfy this contract:
-
-1. **`createLocalWorkspaceFS()`**: Backed by Node.js `node:fs/promises` (`stat`, `access`, `mkdir`, `writeFile`, `readFile`, `readdir`). Used during local development and testing.
-2. **`createSandboxWorkspaceFS(ops)`**: Backed by a Daytona sandbox execution channel (`ops.executeCommand`).
-   - `stat`: Invokes `stat -c '%F %s' <path>` inside the container.
-   - `access`: Executes `test -r <path>`.
-   - `mkdir`: Runs `mkdir -p <path>`.
-   - `writeFile`: Uses base64 piping to prevent shell metacharacter corruption: `echo '<base64>' | base64 -d > <path>`. When `flag: "wx"` is requested, it tests path existence beforehand with `test -e <path>` and throws `EEXIST` if present.
-   - `readFile`: Executes `cat <path>`.
-   - `readdir`: Executes `find <path> -maxdepth 1 -mindepth 1 -printf '%y %f\n'`.
-
-Context resolution in `apps/web/src/lib/workspace/workspace-context.ts` determines which filesystem is active. On hosted deployments, users must provide their own Daytona API key. The sandbox mounts volume `fleet-pi-ws-{userId}` to `/home/daytona/agent-workspace`. If no Daytona key is present on hosted environments, requests fail closed with `DaytonaCredentialRequiredError`.
-
-To optimize remote latency, `apps/web/src/lib/workspace/server.ts` caches sandbox bootstrap results for 30 seconds (`sandboxBootstrapCache`) using a `WeakMap` keyed on the `WorkspaceFS` instance.
-
-### Tree and file operations with path safety
-
-Operations in `apps/web/src/lib/workspace/server.ts` read directory trees and file previews while guarding against malicious traversal and environment anomalies:
-
-#### Volume pollution recovery
-
-In containerized or mounted volumes, files are occasionally placed in the volume root instead of the sub-path. `resolveWorkspaceListingRoot` inspects the directory entries. If foreign files exist alongside a nested `agent-workspace/manifest.json`, the listing root is automatically shifted to `${workspaceRoot}/agent-workspace`, recovering clean navigation and logging a diagnostic warning.
-
-#### Atomic preview resolution and symlink verification
-
-Loading file contents via `loadAgentWorkspaceFile` requires robust defense-in-depth:
-1. **Lexical guards**: Rejects paths containing `.` or `..` segments and paths outside `agent-workspace/`.
-2. **Atomic descriptor verification**: On local filesystems, `resolveWorkspacePreviewFile` opens the file descriptor with `open(resolvedPath, "r")`. It then runs `realpath(resolvedPath)` to obtain the canonical disk target.
-3. **Boundary validation**: Verifies that the resolved path sits strictly inside `realWorkspaceRoot`.
-4. **TOCTOU mitigation**: Compares the open file descriptor stats against the resolved path stats (`fileStats.ino !== realStats.ino || fileStats.dev !== realStats.dev`). If the inode or device ID differs, the operation throws a 403 error, stopping symlink-swapping attacks.
-5. **Size and binary guards**: File reads are capped at `WORKSPACE_PREVIEW_MAX_BYTES` (256 KB). Files exceeding this threshold return `{ status: "too-large" }`. Files whose first 8 KB contain a null byte (`0`) return `{ status: "unsupported", mediaType: "application/octet-stream" }`.
-
-### Semantic indexing, projection, and parsers
-
-Fleet Pi supports structured querying through derived SQLite tables managed by `apps/web/src/lib/db/workspace-projection.ts`:
-
-- `projects`: Tracks project root, display name, and source-of-truth metadata.
-- `workspace_roots`: Binds the project to its canonical workspace path.
-- `workspace_items`: Master catalog of all indexed files (`canonical_path`, `category`, `parser_kind`, `current_content_hash`, `byte_size`, `title`, `summary`, `last_modified_ms`).
-- `workspace_item_versions`: Immutable history of indexed versions and parsed metadata.
-- `workspace_semantic_records`: Fine-grained search units (`stable_key`, `record_type`, `title`, `content`, `search_text`, `metadata_json`, `sort_order`).
-
-#### Parsing pipeline
-
-The parser subsystem in `apps/web/src/lib/workspace/workspace-semantic-parsers.ts` reads file contents into semantic records:
-- **Markdown (`parseMarkdownWorkspaceFile`)**: Parses headings using regex patterns. Heading 1 becomes document title; subsections (depth 2 and 3) become discrete searchable records with extracted body text. Detects whether memory entries contain actual notes or the default `Seeded stub.` marker.
-- **JSON (`parseJsonWorkspaceFile`)**: Validates syntax, extracts top-level keys into `json-entry` records, and creates summarized text previews.
-- **JSONL (`parseJsonlWorkspaceFile`)**: Breaks files into line records, parsing individual JSON objects while tolerating trailing non-JSON lines.
-- **Manifest (`parseManifestWorkspaceFile`)**: Verifies section definitions, active policy links, and scratch parameters against `workspaceManifestSchema`.
-
-#### Indexer and diff planning
-
-`indexWorkspaceProjection` in `apps/web/src/lib/db/workspace-indexer.ts` executes the indexing pipeline:
-1. Recursively traverses the workspace directory, skipping ignored entries (`.gitkeep`, `.gitignore`, `.DS_Store`).
-2. Computes the SHA-256 hash of each file and checks its modified timestamp.
-3. Compares the disk state against rows in `workspace_items`.
-4. Assembles a `WorkspaceIndexPlan`:
-   - `insertions`: New files requiring parsing and row insertion.
-   - `updates`: Existing files whose content hash has changed.
-   - `reactivations`: Previously deleted files that reappeared.
-   - `unchanged`: Matching hash and size; skipped.
-   - `deletions`: Database rows whose corresponding disk files were removed (`deleted_at` set).
-5. Applies changes atomically in a SQLite transaction.
-
-On Cloudflare Workers, `better-sqlite3` is unsupported. Attempting to open local SQLite indices on Cloudflare raises `WorkspaceProjectionUnavailableError`, directing write workloads to the Daytona sandbox environment.
-
-### Workspace query APIs and reindexing
-
-The HTTP query layer in `apps/web/src/lib/workspace/workspace-query.ts` exposes projection data:
-
-- **`GET /api/workspace/items`**: Lists all active indexed files with category filters and pagination.
-- **`GET /api/workspace/item?id=...`**: Fetches full file details, version history, and parsed semantic records.
-- **`GET /api/workspace/search?q=...`**: Executes ranked full-text queries across `workspace_semantic_records` and `workspace_items`, returning context snippets matching query terms.
-- **`POST /api/workspace/reindex`**: Triggers explicit reindexing. Rate-limited to 5 requests per 60 seconds per client key. Because Workers forbid global `setInterval` timers, rate-limit buckets are lazily pruned on every request. Browser POST requests must provide an `x-fleet-csrf-token` header matching the `fleet_pi_csrf` cookie obtained via `GET /api/workspace/reindex`.
-- **`GET /api/workspace/health`**: Inspects workspace root availability, contract compliance, directory presence, and projection health, returning a `WorkspaceHealthResponse`.
-
-### Provenance tracking integration
-
-When chat sessions run in Agent or Harness mode, tool executions may create, update, or remove workspace files. The provenance engine in `apps/web/src/lib/db/workspace-provenance.ts` records these mutations:
-
-- Each mutation writes a `pi_file_mutations` record containing `canonical_path`, `kind` (`created`, `updated`, `deleted`), `before_digest`, `after_digest`, `before_size`, and `after_size`.
-- Mutations link directly to `pi_tool_executions` and `pi_runs`.
-- This enables deterministic audit trails, allowing users to inspect which chat run and tool call generated or edited any workspace file.
+`workspace/server.ts` caches a successful sandbox bootstrap per `WorkspaceFS` for 30 seconds (`SANDBOX_BOOTSTRAP_TTL_MS`) so a panel tree read does not re-run seeding. Failures are evicted from the cache immediately.
 
 ## Integration points
 
-- **Agent chat runtime**: Tools like `read_file`, `write_file`, and `edit_file` operate inside the resolved workspace root. Prompts in `.pi/extensions/workspace-context.ts` recall relevant memory sections during turn assembly.
-- **Daytona sandboxing**: On Cloudflare Workers, workspace files map to persistent per-user volumes (`fleet-pi-ws-{userId}`), keeping durable state separate from ephemeral Worker compute.
-- **Product UI**: `packages/hax-design/src/components/fleet-pi/pi/workspace-panel.tsx` consumes `/api/workspace/tree` and `/api/workspace/file` to render the interactive file tree and preview pane.
-
-## Key source files
-
-| File | Primary Role | Key Exports |
-| --- | --- | --- |
-| `apps/web/src/lib/workspace/workspace-contract.ts` | Contract definitions | `WORKSPACE_SECTION_DEFINITIONS`, `createDefaultWorkspaceManifest`, `workspaceManifestSchema` |
-| `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts` | Initialization and seeding | `bootstrapAgentWorkspace`, `loadAgentWorkspaceHealth` |
-| `apps/web/src/lib/workspace/workspace-fs.ts` | Filesystem drivers | `createLocalWorkspaceFS`, `createSandboxWorkspaceFS`, `WorkspaceFS` |
-| `apps/web/src/lib/workspace/server.ts` | File and tree APIs | `loadAgentWorkspaceTree`, `loadAgentWorkspaceFile`, `ensureAgentWorkspace` |
-| `apps/web/src/lib/workspace/workspace-context.ts` | Execution context resolution | `resolveWorkspaceContext` |
-| `apps/web/src/lib/workspace/workspace-query.ts` | API query builders | `createWorkspaceItemsResponse`, `createWorkspaceSearchResponse`, `createWorkspaceReindexResponse` |
-| `apps/web/src/lib/workspace/workspace-semantic-parsers.ts` | Content AST parsers | `classifyWorkspacePath`, `parseWorkspaceFile` |
-| `apps/web/src/lib/workspace/workspace-index-types.ts` | Type definitions | `WorkspacePathClassification`, `WorkspaceSemanticRecord`, `WorkspaceIndexCategory` |
-| `apps/web/src/lib/db/workspace-projection.ts` | SQLite schema and queries | `openWorkspaceProjection`, `listWorkspaceProjectionItems`, `searchWorkspaceProjection` |
-| `apps/web/src/lib/db/workspace-indexer.ts` | Diff planner and synchronizer | `indexWorkspaceProjection`, `buildWorkspaceIndexPlan` |
-| `apps/web/src/lib/db/workspace-provenance.ts` | Audit logging | `recordWorkspaceFileMutation`, `listProvenanceRuns` |
-| `apps/web/src/routes/api/workspace/reindex.ts` | Reindex endpoint | `workspaceReindexHandler`, `workspaceReindexCsrfHandler` |
+- Chat runtime: `apps/web/src/lib/pi/server-runtime.ts` applies a cached sandbox FS to the context, then falls back to `resolveUserSandboxContext` in the background.
+- Hosted runtime: `apps/web/src/lib/pi/durable/durable-workspace-fs.ts` implements `WorkspaceFS` over the Durable Object store; see [Workspace store and seeding](systems--workspace-store-and-seeding).
+- Panel APIs: `apps/web/src/routes/api/workspace/{tree,file,item,items,search,reindex,health}.ts` all go through `withWorkspaceQueryHandler`, which authenticates first and maps failures through `createWorkspaceRouteErrorResponse`.
+- Mutation policy: writes are tiered by `apps/web/src/lib/pi/mutation-tier.ts`, whose `WORKSPACE_SECTION_ROOTS` mirrors the section list here. Mismatch is a review defect, not a runtime check.
+- Workspace context rendering: `.pi/extensions/workspace-context.ts` and `apps/web/src/lib/pi/durable/hosted-workspace-context.ts` both read the same `system/` policy files; see [Extensions](systems--extensions).
 
 ## Entry points for modification
 
-- **Adding a workspace section**: Declare the section in `WORKSPACE_TOP_LEVEL_SECTIONS` and `WORKSPACE_SECTION_DEFINITIONS` in `apps/web/src/lib/workspace/workspace-contract.ts`. Add required directories in `WORKSPACE_REQUIRED_DIRECTORY_PATHS`. Update classification rules in `apps/web/src/lib/workspace/workspace-semantic-parsers.ts`.
-- **Adding policy files**: Add definitions to `WORKSPACE_POLICY_FILE_DEFINITIONS` in `apps/web/src/lib/workspace/workspace-contract.ts`.
-- **Extending semantic parsers**: Implement custom record extractors in `apps/web/src/lib/workspace/workspace-semantic-parsers.ts` and register the parser kind in `apps/web/src/lib/workspace/workspace-index-types.ts`.
-- **Adjusting file preview limits**: Modify `WORKSPACE_PREVIEW_MAX_BYTES` or `BINARY_SAMPLE_BYTES` in `apps/web/src/lib/workspace/server.ts`.
+- Adding or renaming a section: change `WORKSPACE_TOP_LEVEL_SECTIONS`, `WORKSPACE_SECTION_DEFINITIONS`, `WORKSPACE_REQUIRED_DIRECTORY_PATHS`, and the template, then bump `SEED_TEMPLATE_VERSION` and `template.json` together.
+- Changing what a healthy workspace reports: extend `WorkspaceHealthResponse` and `buildWorkspaceHealthResponse` in `bootstrap-agent-workspace.ts`; the public shape is narrowed in `apps/web/src/routes/api/workspace/health.ts`.
+- Changing path classification: edit `CLASSIFICATION_RULES` in `workspace-semantic-parsers.ts` and bump `WORKSPACE_SEMANTIC_PARSER_VERSION`.
+- Adding a query surface: add a `create*Response` function in `workspace-query.ts` and a route that calls `withWorkspaceQueryHandler`.
+- Changing the projection trigger: `WORKSPACE_PROJECTION_PROPAGATION` and `apps/web/src/routes/api/workspace/reindex.ts` are the only places that decide reindex cadence.
 
-## Related links
+## Key source files
 
-- [Agent workspace contract](primitives--agent-workspace-contract)
-- [Workspace memory](features--workspace-memory)
-- [Security](security)
-- [Frontend web app](apps--web--frontend)
-- [Deployment](deployment)
-- [Sandboxing](systems--sandboxing)
-- [Provenance](systems--provenance)
-- [Workspace and platform endpoints](api--workspace-and-platform-endpoints)
+| File | Role |
+| --- | --- |
+| `apps/web/src/lib/workspace/workspace-contract.ts` | Sections, kinds, root allowlist, policy definitions, manifest schema, seed version, `.fleet` paths |
+| `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts` | Idempotent seeding, health report, template state read |
+| `apps/web/src/lib/workspace/workspace-fs.ts` | `WorkspaceFS` interface, local and sandbox implementations |
+| `apps/web/src/lib/workspace/workspace-context.ts` | Per-request workspace root and filesystem resolution |
+| `apps/web/src/lib/workspace/workspace-query.ts` | Projection-backed items, detail, search, reindex responses |
+| `apps/web/src/lib/workspace/workspace-index-types.ts` | Index category and parser vocabulary |
+| `apps/web/src/lib/workspace/workspace-semantic-parsers.ts` | Path classification and semantic parsing |
+| `apps/web/src/lib/workspace/server.ts` | Tree and file reads with bootstrap caching |
+| `templates/agent-workspace/manifest.json` | Seed manifest that satisfies the same schema |
+
+Related: [Workspace store and seeding](systems--workspace-store-and-seeding) · [Agent workspace contract](primitives--agent-workspace-contract) · [Durable agent runtime](systems--durable-agent-runtime) · [Sandboxing](systems--sandboxing) · [Workspace memory](features--workspace-memory) · [Workspace and platform endpoints](api--workspace-and-platform-endpoints) · [Pi integration](apps--web--pi-integration)

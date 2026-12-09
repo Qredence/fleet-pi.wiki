@@ -2,234 +2,120 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi governs autonomous coding through explicit operational modes. Rather than granting unrestricted tool execution to every prompt, the workspace segregates agent interactions into three distinct modes: **Agent**, **Plan**, and **Harness**. Each mode enforces a dedicated tool allowlist, injects specific architectural constraints into the model context, and enforces strict boundary policies on filesystem mutations and shell commands.
+A chat session runs in Agent, Plan, or Harness. The mode decides which tools are active, which context message is injected before each turn, and whether a numbered plan gates the work. Plan is read-only exploration; Harness is agent-workspace maintenance.
 
 ## Purpose
 
-Unrestricted coding agents risk introducing unintended file edits, executing destructive shell commands, or modifying their own durable configuration without human review. Fleet Pi solves this by:
+- Narrow the active tool set so Plan mode cannot mutate files or reach the network.
+- Inject a mode-specific message stating constraints and output format.
+- Turn a `Plan:` list into a `tool-PlanWrite` card with Execute, Refine, and Stay.
+- Re-ask through `questionnaire` when intent is unclear.
 
-- Restricting exploratory and architectural analysis to read-only tool sets in **Plan** mode.
-- Formatting proposed architectural changes into a structured **Plan Card** with an explicit user decision gate (**Execute**, **Refine**, or **Stay in plan mode**).
-- Tracking plan execution progress through automatic `[DONE:n]` step extraction as the agent implements code.
-- Providing human-in-the-loop clarification at any point using the asynchronous **Questionnaire** tool.
-- Securing the agent's durable memory and self-improvement layer in **Harness** mode, enforcing mutation tiers and prohibiting general repository file overwrites.
+## Mode tool policy
+
+Agent is the default and carries full tool access; Plan is read-only; Harness is workspace architecture work.
+
+![Fleet Pi mode selector](../images/web-mode-switcher.png)
+
+Derived from `MODE_TOOL_CATALOG` in `apps/web/src/lib/pi/mode-context-prompts.ts`, where each entry lists the modes allowed to call it.
+
+| Tool group | Agent | Plan | Harness |
+| --- | --- | --- | --- |
+| `read`, `bash` | yes, tier-guarded | read-only bash | read-only bash |
+| `edit`, `write` | yes | no | no |
+| `grep`, `find`, `ls` | no (use `bash`) | yes | yes |
+| `workspace_write`, `resource_install` | yes | no | yes |
+| `web_fetch`, `fetch_content` | yes | no | yes |
+| `questionnaire`, `web_search`, `code_search`, `get_search_content`, `project_inventory`, `workspace_index`, `workspace_improver`, `autocontext_status`, `autocontext_scenarios`, `autocontext_runtime_snapshot` | yes | yes | yes |
+| `autocontext_judge`, `autocontext_improve`, `autocontext_queue` | yes | no | no |
+| `init_experiment`, `run_experiment`, `log_experiment` | yes | no | no |
+| `subagent` | yes | no | no |
+| `daytona_get_status`, `preview_url` | yes | no | yes |
+
+`CHAT_TOOL_ALLOWLIST` in `apps/web/src/lib/pi/plan-mode.ts` is the creation-time set: `NORMAL_MODE_TOOLS` plus `grep`, `find`, `ls`, and `questionnaire`. Plan and Harness narrow it per turn and never add a tool the runtime was not built with.
 
 ## Key abstractions
 
-| Abstraction | Wire or domain representation | Primary location | Purpose |
-| --- | --- | --- | --- |
-| **`ChatMode`** | `"agent"` \| `"plan"` \| `"harness"` | `packages/pi-protocol/src/chat-protocol.ts` | The active operational mode governing the turn |
-| **`PlanModeState`** | `{ enabled, executing, todos, pendingDecision, pendingDecisionToolCallId }` | `apps/web/src/lib/pi/plan-state.ts` | Internal state machine tracking active plan steps and decision status |
-| **`ChatPlanTodo`** | `{ step: number, text: string, completed: boolean }` | `packages/pi-protocol/src/chat-protocol.ts` | Individual numbered todo item extracted from the plan |
-| **`ChatPlanAction`** | `"execute"` \| `"refine"` | `packages/pi-protocol/src/chat-protocol.ts` | Action payload dispatched when resolving a pending plan decision |
-| **`CommandPolicyResult`**| `{ allowed: boolean, reason?: string }` | `apps/web/src/lib/pi/command-policy.ts` | Decision record approving or rejecting a bash shell command |
-| **`MutationTier`** | `"free"` \| `"rationale-required"` \| `"protected"` | `apps/web/src/lib/pi/mutation-tier.ts` | Classification of workspace paths controlling write permissions |
-| **`PendingQuestion`** | `{ resolve, reject, toolCallId }` | `apps/web/src/lib/pi/plan-questionnaire.ts` | Server-side promise pausing the agent turn until human feedback arrives |
+| Name | Defined in | Meaning |
+| --- | --- | --- |
+| `PLAN_MODE_TOOLS`, `HARNESS_MODE_TOOLS`, `NORMAL_MODE_TOOLS` | `apps/web/src/lib/pi/mode-context-prompts.ts` | Filtered name lists, not copies of the catalog |
+| `buildModeContextMessage(state, mode)` | same file | `{ customType, content }` for the active mode |
+| `PlanModeState` | `apps/web/src/lib/pi/plan-state.ts` | `{ enabled, executing, todos, pendingDecision?, pendingDecisionToolCallId? }` |
+| `applyPlanMode(runtime, mode, planAction)` | `apps/web/src/lib/pi/plan-mode.ts` | Applies selection, sets active tools, persists state |
+| `createPlanModeExtension()` | same file | Registers `questionnaire`, blocking, filtering, turn hooks |
+| `evaluatePlanCommand(command)` | `apps/web/src/lib/pi/command-policy.ts` | `{ allowed, reason }` for Plan and Harness bash |
 
 ## How it works
 
-### The three operational modes
+### Mode selection and state transitions
 
 ```mermaid
-graph TD
-    subgraph Modes["Operational Modes"]
-        AgentMode["Agent Mode<br/>(Normal Implementation)"]
-        PlanMode["Plan Mode<br/>(Read-Only Exploration)"]
-        HarnessMode["Harness Mode<br/>(Workspace & Pi Adaptation)"]
-    end
-
-    subgraph Boundaries["Tool and System Boundaries"]
-        AgentTools["Full Repository Tools:<br/>edit, write, read, bash,<br/>subagents, experiments"]
-        PlanTools["Read-Only Tools:<br/>read, grep, find, ls,<br/>read-only bash, questionnaire"]
-        HarnessTools["Workspace-Scoped Tools:<br/>workspace_write, resource_install,<br/>read, read-only bash, web fetch"]
-    end
-
-    subgraph State["Plan Lifecycle"]
-        PlanDraft["Agent proposes Plan: steps"]
-        DecisionGate{"Plan Card Review<br/>(Execute / Refine / Stay)"}
-        Execution["Execute: Switch to Agent Mode<br/>Track [DONE:n] progress"]
-    end
-
-    AgentMode --> AgentTools
-    PlanMode --> PlanTools
-    HarnessMode --> HarnessTools
-
-    PlanMode --> PlanDraft
-    PlanDraft --> DecisionGate
-    DecisionGate -->|Execute| Execution
-    Execution --> AgentMode
-    DecisionGate -->|Refine| PlanMode
-    DecisionGate -->|Stay| PlanMode
+stateDiagram-v2
+    [*] --> Agent
+    Agent --> Plan: mode switch
+    Plan --> Plan: assistant emits "Plan:" list
+    Plan --> Agent: execute decision
+    Plan --> Plan: refine or stay decision
+    Agent --> Harness: mode switch
+    Harness --> Agent: mode switch
+    Plan --> Harness: mode switch
+    Agent --> [*]: session disposed
 ```
 
-1. **Agent mode:** The standard development mode. The agent has access to all repository tools (`edit`, `write`, `read`, full `bash`, `subagent`, `init_experiment`, `run_experiment`). Mutations targeting `agent-workspace/` are checked against mutation tiers to prevent accidental corruption of system prompts or benchmark evaluations.
-2. **Plan mode:** A strictly non-mutating mode. The agent cannot use `edit` or `write` tools. Bash execution is filtered through an allowlist of read-only utilities. The agent explores the repository, identifies dependencies, and writes a numbered implementation plan.
-3. **Harness mode:** Dedicated to configuring Fleet Pi's own adaptive layer in `agent-workspace/`. General repository mutation tools (`edit`, `write`) are disabled to prevent accidental code changes. The agent uses `workspace_write` (with mandatory rationales for protected paths) and `resource_install` to install skills, prompt templates, and TypeScript extensions.
+`applyPlanMode` runs on every request that carries a mode: it reads the requested mode or falls back to `getChatMode(runtime)`, computes the next `PlanModeState` with `applyPlanModeSelection`, records the mode in a `BoundedSessionMap` capped at 1000 sessions, sets active tools with `setActiveToolsForState`, then calls `persistPlanState`, which appends a `plan-mode` custom entry through `runtime.session.sessionManager.appendCustomEntry`. `execute` clears `enabled` and sets `executing` when todos remain; `refine` and `plan` restore `enabled: true`; anything else is idle.
 
-### Per-mode tool allowlists
+### What the model is told
 
-The tool set is configured dynamically at runtime using `session.setActiveToolsByName()` in `apps/web/src/lib/pi/plan-mode.ts`. Tool names are filtered from the master catalog defined in `apps/web/src/lib/pi/mode-context-prompts.ts`:
+`buildModeContextMessage` produces one of four custom messages named by `MODE_CONTEXT_CUSTOM_TYPES`: `agent-mode-context`, `plan-mode-context`, `plan-execution-context`, `harness-mode-context`. The extension appends the current one before `before_agent_start` and prunes older ones with `filterModeContextMessages` through `keepLastCustomType`, so a long session does not accumulate stale instructions.
 
-| Tool | Plan Mode | Harness Mode | Agent Mode | Description |
-| --- | :---: | :---: | :---: | --- |
-| `read` | Yes | Yes | Yes | Reads file contents across repository and workspace |
-| `bash` | Filtered | Filtered | Allowed | Executes shell commands (strictly read-only in Plan/Harness) |
-| `edit` / `write` | **Blocked** | **Blocked** | Yes | Mutates repository files (never available in Plan or Harness) |
-| `grep` / `find` / `ls` | Yes | Yes | Yes | File inspection and pattern matching |
-| `questionnaire` | Yes | Yes | Yes | Prompts user for interactive clarification or plan decisions |
-| `workspace_write` | No | Yes | Yes | Writes files into `agent-workspace/` with tier enforcement |
-| `resource_install` | No | Yes | Yes | Installs Pi skills, prompts, extensions, or packages |
-| `web_search` / `code_search` | Yes | Yes | Yes | Queries remote search engines and public code |
-| `fetch_content` | **Blocked** | Yes | Yes | Fetches remote web pages and repositories (can clone to `/tmp`) |
-| `subagent` | No | No | Yes | Spawns background worker agents |
-| `project_inventory` / `workspace_index` | Yes | Yes | Yes | Inspects indexed project metadata and workspace symbols |
+The Plan message states the allowlist, that `edit` and `write` are unavailable, that bash is read-only, that `questionnaire` covers unclear intent, and that `agent-workspace/` architecture changes belong to Harness. It also fixes the format as a numbered list under a `Plan:` header. The plan-execution message lists remaining todos and asks for `[DONE:n]` after each.
 
-`fetch_content` is deliberately blocked in Plan mode because it can clone Git repositories into `/tmp/`, violating Plan mode's zero-side-effect guarantee.
+### Read-only guarantees
 
-### Bash command policy
+Plan mode is enforced at three layers, not just by prompt. `setActiveToolsForState` replaces the active tools with `PLAN_MODE_TOOLS` for Plan and `HARNESS_MODE_TOOLS` for Harness. The `tool_call` hook then returns `{ block: true, reason }` for `edit` and `write` in Harness (`isGeneralMutationTool`, pointing at `workspace_write` and `resource_install`) and evaluates bash with `evaluatePlanCommand` in Plan and Harness. In Agent mode with plan idle, the same hook calls `enforceAgentWorkspaceMutation`, blocking `edit` and `write` through `rawWorkspaceMutationBlock` and bash through `blockProtectedBashMutation`, so raw tools stay out of `system/**` and `evals/**` even with full access.
 
-In Plan and Harness modes, every shell execution is intercepted by the plan mode extension and evaluated by `evaluatePlanCommand` in `apps/web/src/lib/pi/command-policy.ts`:
+`evaluatePlanCommand` in `apps/web/src/lib/pi/command-policy.ts` denies empty or non-string input, control characters other than tab, and commands over 10,000 characters. It rejects separators (`;`, `&&`, `||`), command substitution, redirects, process substitution, `bash -c`, `node -e`, mutating and network commands, mutating `find` actions, in-place `sed`, and `awk` with `system()`. Otherwise only a `READ_ONLY_COMMANDS` entry passes, `git` needs a `GIT_READ_ONLY_SUBCOMMANDS` entry with its extra checks, and a protected workspace path is denied.
 
-- **Blocked syntax:** Command chaining (`;`, `&&`, `||`), shell execution wrappers (`bash -c`, `sh -c`), language runtime eval (`node -e`, `python -c`), process substitution (`<()`, `>()`), command substitution (`$()`, backticks), and redirects (`>`, `>>`) are strictly blocked.
-- **Blocked mutating binaries:** Commands such as `rm`, `mv`, `cp`, `mkdir`, `touch`, `chmod`, `chown`, `kill`, `sudo`, `dd`, `systemctl`, and editor launchers (`vim`, `nano`, `code`) are rejected.
-- **Blocked network utilities:** `curl`, `wget`, `nc`, `ssh`, `rsync`, and `scp` are blocked to prevent external exfiltration or unverified asset downloading.
-- **Restricted Git commands:** Git is permitted only with read-only subcommands: `status`, `log`, `diff`, `show`, `branch`, `remote`, `ls-files`, `ls-tree`, and `config --get`. Any write operation (`commit`, `checkout`, `push`, `clean`) is blocked.
-- **Restricted package managers:** `pnpm`, `npm`, `yarn`, and `cargo` are permitted only for inspect actions (`list`, `ls`, `why`). Install and run subcommands are blocked.
-- **Allowed inspection binaries:** Standard POSIX read tools pass: `cat`, `head`, `tail`, `grep`, `find`, `ls`, `pwd`, `echo`, `wc`, `sort`, `uniq`, `diff`, `stat`, `du`, `df`, `tree`, `which`, `env`, `ps`, `jq`, `rg`, `fd`, `bat`, `eza`.
+### Plan events and the decision card
 
-When a command is blocked, the extension returns a detailed diagnostic reason directly to the model as a tool error rather than throwing an unhandled exception, allowing the model to correct its approach gracefully.
+`finalizePlanTurn` branches on `planAction`. With `execute` it calls `updateExecutionProgress`, which marks `[DONE:n]` steps and clears `executing` once every todo is done. In `plan` mode it calls `updatePlanFromAssistantText`, extracting the `Plan:` items and setting `pendingDecision: true`, then `bindPlanDecisionToolCall` records the owning tool call id. Both branches return `{ state, planPart }` from `createPlanToolPart`. The `turn_end` hook also re-derives execution progress, so a plan that never reaches finalization still persists.
 
-### Mode context injection
+`createPlanEvent` turns state into a `plan` frame carrying `mode`, `executing`, `completed`, `total`, and the full `state`. `createPlanToolPart` builds the matching `tool-PlanWrite` part with `state: "output-available"` and a nested `plan.status`, rendered by `packages/hax-design/src/components/agent-elements/tools/tool-registry.ts`.
 
-To ensure models understand their operational boundaries across multi-turn sessions, the plan mode extension listens to the `before_agent_start` hook and injects an invisible system message:
+`bindPendingPlanDecisionToolCallId` derives the tool call id that owns the decision; the client shows Execute, Refine, and Stay. Those buttons post to `/api/chat/question`, and `answerChatQuestion` in `apps/web/src/lib/pi/server-runtime.ts` branches on `isPlanDecisionToolCall(request.toolCallId)`. A plan decision finds the live runtime, verifies it with `matchesPendingPlanDecisionToolCall`, and calls `answerPlanDecision`; otherwise it falls through to `resolveQuestionnaireAnswer`. A dead session returns `ok: false` with "Plan session is no longer active."
 
-1. **`plan-mode-context`:** Injected when `enabled === true`. Explains the read-only sandbox, lists allowed tools, and instructs the agent to structure its response with a `Plan:` header followed by numbered steps.
-2. **`plan-execution-context`:** Injected when `executing === true`. Injects the remaining uncompleted todo items and instructs the model to include `[DONE:n]` tags upon completing each step.
-3. **`harness-mode-context`:** Injected when `mode === "harness"`. Provides guidelines for aligning durable state with `@earendil-works/pi-coding-agent`, emphasizes using `workspace_write` with rationales, and forbids general repository file mutations.
-4. **`agent-mode-context`:** Injected for standard implementation turns, reminding the model to consult `agent-workspace/system/constraints.md` before making architectural workspace changes.
-
-To prevent token exhaustion from stacked context frames, the extension's `context` hook uses `filterModeContextMessages` (`apps/web/src/lib/pi/context-filter.ts`) to retain only the single most recent mode context message in the conversation history.
-
-### Plan extraction and parsing
-
-When the agent responds in Plan mode, `apps/web/src/lib/pi/plan-parser.ts` scans the output text:
-
-- `extractTodoItems` looks for a case-insensitive `Plan:` header (supporting markdown formatting like `**Plan:**`) followed by numbered steps (`1. First step`, `2. Second step`).
-- `cleanStepText` formats each step by stripping bold asterisks and backticks, trimming leading imperative verbs (`Run`, `Use`, `Execute`), capitalizing the initial letter, and capping length to 50 characters for clean UI rendering.
-- The parsed steps are converted into `ChatPlanTodo` items (`{ step, text, completed: false }`) and saved into `PlanModeState`.
-
-### The Plan Card UI and decision flow
-
-At the conclusion of a Plan mode turn, `finalizePlanTurn` in `apps/web/src/lib/pi/plan-mode.ts` assigns a stable decision ID (`plan-mode-decision-<assistantId>`), marks `pendingDecision: true`, and emits a `tool-PlanWrite` tool part alongside a `plan` event.
-
-The browser renders `PlanTool` (`packages/hax-design/src/components/agent-elements/tools/plan-tool.tsx`):
-
-- **Header & summary:** Displays the plan title, file name (`plan-working.md`), completion badge (`0/N complete`), and an expandable markdown summary.
-- **Todo checklist:** Renders each numbered step with interactive status checkboxes.
-- **Decision actions:** When awaiting review, the card presents three action buttons:
-  - **Execute:** Dispatches `POST /api/chat/question` with `selectedIds: ["execute"]`. The server updates `PlanModeState` to `executing: true`, switches the mode to `agent`, re-enables `NORMAL_MODE_TOOLS`, and prompts the session to begin implementation.
-  - **Refine:** Opens an inline text area where the user provides feedback. The server keeps `enabled: true`, updates the prompt with the user's instructions, and re-invokes the agent in Plan mode.
-  - **Stay in plan mode:** Sets `approved: true` on the card without switching modes or dispatching implementation turns, leaving the developer in Plan mode for further exploration.
-
-### Execution progress tracking with `[DONE:n]`
-
-When a plan is approved for execution:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User
-    participant Browser
-    participant QuestionRoute as /api/chat/question
-    participant PlanExt as Plan Mode Extension
-    participant ChatRoute as /api/chat
-    participant Model as Pi LLM
-
-    User->>Browser: Clicks "Execute" on Plan Card
-    Browser->>QuestionRoute: POST {toolCallId, answer: {selectedIds:["execute"]}}
-    QuestionRoute->>PlanExt: answerPlanDecision()
-    Note over PlanExt: sets executing=true, mode="agent"<br/>applies NORMAL_MODE_TOOLS
-    QuestionRoute-->>Browser: {ok:true, mode:"agent", planAction:"execute"}
-
-    Browser->>ChatRoute: POST /api/chat {message: "Execute the plan", mode:"agent", planAction:"execute"}
-    ChatRoute->>Model: Injects [EXECUTING PLAN] context with todo items
-    Model-->>ChatRoute: Generates edits & outputs "...completed step 1 [DONE:1]"
-    PlanExt->>PlanExt: turn_end hook calls derivePlanExecutionProgress()
-    Note over PlanExt: Marks step 1 complete<br/>Appends "plan-mode" custom entry
-    ChatRoute-->>Browser: Emits "plan" event {completed: 1, total: 3}
-    Browser->>Browser: Checkbox for step 1 updates to checked
-```
-
-- During plan execution, the agent emits `[DONE:n]` tags in its responses after finishing corresponding steps.
-- The `turn_end` extension hook runs `derivePlanExecutionProgress`, matching tags with regular expressions (`/\[DONE:(\d+)\]/gi`).
-- Matching todos are marked `completed: true`. The server emits a `plan` stream event, dynamically checking off items in the browser's Plan Card.
-- When all steps are marked complete, `executing` transitions to `false`, and the plan card reflects a 100% completion state.
-
-### Questionnaire flow
-
-The `questionnaire` tool in `apps/web/src/lib/pi/plan-questionnaire.ts` provides a structured channel for agent-initiated queries:
-
-1. When the agent calls `questionnaire`, execution halts and creates a deferred Promise stored in `pendingQuestions: Map<string, PendingQuestion>`.
-2. The turn stream emits a `tool-Question` part containing questions, predefined option chips, and free-text inputs.
-3. The browser's `usePendingQuestionBar` detects the pending question and presents an interactive bar above the composer.
-4. When the user responds, `POST /api/chat/question` routes the answer to `resolveQuestionnaireAnswer`.
-5. The promise resolves with the answer data, and the agent continues its execution stream.
-
-### Plan persistence and session recovery
-
-Plan state is durable across browser restarts:
-
-- Whenever `PlanModeState` changes (plan extraction, decision resolution, or step completion), `persistPlanState` appends a custom entry to the Pi JSONL session log (`customType: "plan-mode"`).
-- When a user refreshes the page or reopens a session, `restorePersistedPlanState` reads the last `plan-mode` custom entry from the session manager.
-- The restored state hydrates the transcript, reconstructing the Plan Card with all previously completed checkboxes and approval states intact.
-
-### Harness mode and workspace constraints
-
-Harness mode is specialized for modifying Fleet Pi's internal `agent-workspace/` architecture. To maintain workspace integrity:
-
-- General repository mutations via `edit` or `write` are blocked.
-- Workspace writes must use `workspace_write`, which validates against `classifyTier` in `apps/web/src/lib/pi/mutation-tier.ts`:
-  - **`free` tier:** `scratch/`, `artifacts/traces/`, `artifacts/reports/`, and `memory/daily/` can be written freely.
-  - **`rationale-required` tier:** `memory/project/`, `plans/`, `skills/`, and `pi/` require an explicit `rationale` parameter explaining the modification.
-  - **`protected` tier:** `system/` and `evals/` require both a rationale and an explicit `override: true` flag.
-- Bash commands attempting to bypass tools (e.g. `rm -rf agent-workspace/system/`) are caught and blocked by `blockProtectedBashMutation` in `apps/web/src/lib/pi/command-policy.ts`.
+Generic questions use the same endpoint. `registerPlanQuestionnaireTool` defines `questionnaire` with a TypeBox schema; a model call defers an entry in `pendingQuestions` keyed by tool call id and awaits `waitForQuestionAnswer`. `apps/web/src/lib/pi/use-pending-question-bar.ts` builds the bar, `answerQuestion` posts `{ toolCallId, answer }`, `resolveQuestionnaireAnswer` settles the promise, and the stream continues. Aborting rejects the waiter.
 
 ## Integration points
 
-- **Mode switching UI:** `ModeSelector` in `packages/hax-design/src/components/agent-elements/input/mode-selector.tsx` embedded in `FleetPiInputBar`.
-- **Plan card rendering:** `PlanTool` in `packages/hax-design/src/components/agent-elements/tools/plan-tool.tsx`.
-- **Questionnaire bar:** `InputQuestionBar` in `packages/hax-design/src/components/agent-elements/input/question-bar.tsx` powered by `usePendingQuestionBar`.
-- **Plan mode extension:** Registered with Pi runtime via `createPlanModeExtension` in `apps/web/src/lib/pi/plan-mode.ts`.
-- **Turn finalization:** `finalizePlanTurn` in `apps/web/src/lib/pi/server-chat-stream.ts`.
-- **API routes:** `POST /api/chat` and `POST /api/chat/question`.
-
-## Key source files
-
-| File | Purpose |
+| Direction | Interface |
 | --- | --- |
-| `apps/web/src/lib/pi/plan-mode.ts` | Plan mode extension, tool filtering, state persistence, and turn finalizers |
-| `apps/web/src/lib/pi/plan-state.ts` | State machine definitions, transitions, and decision resolution handlers |
-| `apps/web/src/lib/pi/plan-parser.ts` | String parsing for `Plan:` headers, numbered todos, and `[DONE:n]` tags |
-| `apps/web/src/lib/pi/plan-questionnaire.ts` | Asynchronous questionnaire tool and pending question promise map |
-| `apps/web/src/lib/pi/command-policy.ts` | Strict allowlist and regex safety policy for bash commands |
-| `apps/web/src/lib/pi/mode-context-prompts.ts` | System prompts and tool catalogs injected per operational mode |
-| `apps/web/src/lib/pi/mutation-tier.ts` | Path classification for `agent-workspace/` write governance |
-| `apps/web/src/lib/pi/context-filter.ts` | Context deduplication keeping only the latest mode context message |
-| `packages/hax-design/src/components/agent-elements/tools/plan-tool.tsx` | Interactive Plan Card rendering todos, summaries, and action buttons |
-| `apps/web/src/lib/pi/use-pi-chat-plan-decisions.ts` | Client message transformer binding action handlers to plan parts |
+| Per-turn application | `applyPlanMode` from runtime creation in `apps/web/src/lib/pi/server-runtime.ts`; hosted turns pass `mode` and `planAction` in the `/agent` body |
+| Protocol in | `ChatMode`, `ChatPlanState`, `ChatPlanAction`, `ChatPlanTodo` in `packages/pi-protocol/src/chat-protocol.ts` |
+| Stream out | `plan` frames from `apps/web/src/lib/pi/server-chat-stream.ts` |
+| Client in | Mode selector in `packages/hax-design/src/components/fleet-pi/chat-command-palette.tsx`; plan buttons from `apps/web/src/lib/pi/use-pi-chat-plan-decisions.ts` |
 
 ## Entry points for modification
 
-- **Adding a new read-only bash command:** Add the binary name to `READ_ONLY_COMMANDS` in `apps/web/src/lib/pi/command-policy.ts`.
-- **Adding tools to a mode:** Update the tool's `modes` list in `MODE_TOOL_CATALOG` (`apps/web/src/lib/pi/mode-context-prompts.ts`).
-- **Modifying the plan prompt format:** Adjust `buildModeContextMessage` in `apps/web/src/lib/pi/mode-context-prompts.ts` and update parsing expressions in `apps/web/src/lib/pi/plan-parser.ts`.
-- **Customizing mutation tiers:** Add path patterns to `FREELY_MUTABLE`, `RATIONALE_REQUIRED`, or `PROTECTED` in `apps/web/src/lib/pi/mutation-tier.ts`.
+| Change | File |
+| --- | --- |
+| Tool membership in a mode | `MODE_TOOL_CATALOG` in `apps/web/src/lib/pi/mode-context-prompts.ts` |
+| Creation-time allowlist | `CHAT_TOOL_ALLOWLIST` in `apps/web/src/lib/pi/plan-mode.ts` |
+| A blocked command or flag | `apps/web/src/lib/pi/command-policy.ts` |
+| Decision semantics or parsing | `apps/web/src/lib/pi/plan-state.ts`, `apps/web/src/lib/pi/plan-parser.ts` |
+| Plan card UI | `packages/hax-design/src/components/agent-elements/tools/tool-renderer.tsx` and `packages/hax-design/src/components/agent-elements/tools/tool-registry.ts` |
 
-## Related links
+## Key source files
 
-- [Chat API](apps--web--chat-api) for `/api/chat` and `/api/chat/question` endpoint parameters.
-- [Chat runtime](systems--chat-runtime) for runtime session lifecycle and turn orchestration.
-- [Agent elements](packages--hax-design--agent-elements) for plan card and question bar presentation primitives.
-- [Transcript and events](primitives--transcript-and-events) for custom entry session storage and plan event schemas.
-- [Settings and providers](features--settings-and-providers) for configuring models and tool settings.
-- [Chat](features--chat) for the end-to-end conversation flow and streaming UI.
+| File | Role |
+| --- | --- |
+| `apps/web/src/lib/pi/mode-context-prompts.ts` | Catalog and mode messages |
+| `apps/web/src/lib/pi/plan-mode.ts` | Extension, allowlist, enforcement |
+| `apps/web/src/lib/pi/plan-state.ts` | Plan state and decisions |
+| `apps/web/src/lib/pi/plan-parser.ts` | Todo extraction and `[DONE:n]` |
+| `apps/web/src/lib/pi/plan-questionnaire.ts` | Questionnaire tool |
+| `apps/web/src/lib/pi/command-policy.ts` | Bash policy |
+| `apps/web/src/lib/pi/mutation-tier.ts` | Mutation tiers and blocking |
+| `apps/web/src/routes/api/chat/question.ts` | Answer endpoint |
+
+Related: [Features](features) · [Chat](features--chat) · [Web access and subagents](features--web-and-subagents) · [Agent workspace contract](primitives--agent-workspace-contract) · [Pi protocol](packages--pi-protocol) · [Chat runtime](systems--chat-runtime)

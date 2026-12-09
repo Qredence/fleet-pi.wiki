@@ -2,193 +2,171 @@
 
 Active contributors: Zachary Bensalem
 
-The frontend of Fleet Pi is built on React 19, TanStack Router, and TanStack Query within `apps/web`. It coordinates client-side chat streaming, session storage, panel layouts, and model configuration. A foundational architectural invariant governs the application: all visual UI components live inside `@workspace/hax-design`, while `apps/web` focuses entirely on state management, hooks, and routing composition.
+The browser side of Fleet Pi is one route that wires data hooks to a layout. `apps/web/src/routes/index.tsx` owns fetching, session state, model and mode selection, theme, and panel state; `@workspace/hax-design` owns the markup and calls back through props. Two `.tsx` files sit under `lib/`, and neither defines product markup: `apps/web/src/lib/pi/chat-panel.tsx` is a prop adapter around a hax-design export, and `apps/web/src/lib/pi/use-chat-workspace-header.tsx` builds the header slot elements.
 
-## Purpose
+## Directory layout
 
-The frontend delivers a streamlined developer workspace for interacting with Pi coding agents. It provides smooth, low-latency streaming of model responses, reasoning traces, tool outputs, and plan progress cards. It also manages conversational forks, slash command auto-completions, responsive panel resizing, and theme synchronization.
-
-## Directory and Layout
-
-Frontend state logic, hooks, and route views are located in `apps/web/src/`:
-
-```text
+```
 apps/web/src/
-├── router.tsx                # TanStack Router instance & configuration
-├── routeTree.gen.ts          # Auto-generated route tree
 ├── routes/
-│   ├── __root.tsx            # HTML document shell, head metadata, TanStack Query provider
-│   ├── index.tsx             # Main chat workspace view & component wiring
-│   └── login.tsx             # Authentication interface
+│   ├── __root.tsx                 QueryClientProvider, initAnalytics, Toaster
+│   ├── index.tsx                  ChatWorkspaceShell: the composition seam
+│   └── login.tsx                  LoginPage wiring (email, Google, anonymous)
 └── lib/
-    ├── query-client.ts       # TanStack QueryClient singleton configuration
-    ├── analytics/
-    │   └── posthog.ts        # PostHog tracking, user identification, and reset
+    ├── query-client.ts            Query client factory and browser singleton
+    ├── analytics/posthog.ts       initAnalytics, identify, funnel captures
     └── pi/
-        ├── use-pi-chat.ts    # Central chat lifecycle and streaming hook
-        ├── use-chat-shell-state.ts     # Workspace UI state (model, panels, theme)
-        ├── use-chat-storage.ts         # LocalStorage persistence for sessions & mode
-        ├── use-chat-workspace-header.tsx # Header slot composition (Account, Sessions, Panels)
-        ├── use-send-when-model-ready.ts # Submission gating during model loading
-        ├── chat-stream-state.ts        # Pure reducer for NDJSON stream events
-        ├── chat-queries.ts   # TanStack Query hooks for models, providers, resources
-        ├── chat-client.ts    # HTTP client for REST & streaming chat endpoints
-        └── slash-commands.ts # Slash command parsing and UI action resolution
+        ├── use-pi-chat.ts         Session, messages, status, queue, plan labels
+        ├── use-pi-chat-messaging.ts       sendMessage, queueFollowUp, stream dispatch
+        ├── use-pi-chat-forbidden-session.ts  403 recovery and failure handling
+        ├── use-chat-shell-state.ts        Mode, model key, theme, panel, width
+        ├── use-chat-storage.ts    localStorage session and mode per scope
+        ├── use-chat-view.ts       Active session label, context suggestions
+        ├── use-chat-workspace-header.tsx  Header props
+        ├── use-pending-question-bar.ts    Detects an unanswered tool-Question
+        ├── use-local-slash-actions.ts     Local slash commands as UI actions
+        ├── use-resource-install-refresh.ts  Refetch after resource_install
+        ├── use-right-panel-context-value.ts  Right panel context value
+        ├── use-send-when-model-ready.ts   Holds the first send until models load
+        ├── chat-queries.ts        TanStack Query hooks
+        ├── chat-client.ts         Typed API client
+        ├── chat-fetch.ts          fetchJson, readChatStream, error types
+        ├── chat-stream-state.ts   ChatStreamEvent reducer
+        ├── slash-commands.ts      Builtins, local actions, suggestions
+        └── chat-panel.tsx         Props adapter to FleetPiAgentChat
 ```
 
-## UI Architectural Invariant: `@workspace/hax-design`
+## Key abstractions
 
-The web application strictly adheres to the **Adapter Rule**:
+| Abstraction | File | Responsibility |
+| --- | --- | --- |
+| `ChatWorkspaceShell` | `apps/web/src/routes/index.tsx` | Calls every hook and composes header, layout, panel, settings dialog |
+| `usePiChat` | `apps/web/src/lib/pi/use-pi-chat.ts` | Messages, status, queue, plan and activity labels, session metadata, session list |
+| `usePiChatMessaging` | `apps/web/src/lib/pi/use-pi-chat-messaging.ts` | `sendMessage`, `queueFollowUp`, stream dispatch, analytics captures |
+| `useChatShellState` | `apps/web/src/lib/pi/use-chat-shell-state.ts` | Mode, model key, right panel, canvas width, theme |
+| `useChatStorage` | `apps/web/src/lib/pi/use-chat-storage.ts` | Per-scope session metadata and mode in `localStorage` |
+| `chatClient` | `apps/web/src/lib/pi/chat-client.ts` | One method per endpoint, Zod-validated responses |
+| `chat-queries.ts` | `apps/web/src/lib/pi/chat-queries.ts` | Query keys, queries, mutations for models, providers, resources, commands, settings, workspace |
+| `applyChatStreamEvent` | `apps/web/src/lib/pi/chat-stream-state.ts` | Pure reducer from stream event to message snapshot |
+| `readChatStream` | `apps/web/src/lib/pi/chat-fetch.ts` | Splits the NDJSON body on newlines and parses each frame |
+| `buildSlashCommands` | `apps/web/src/lib/pi/slash-commands.ts` | Command catalog or builtins plus skill and prompt commands |
+| `useLocalSlashActions` | `apps/web/src/lib/pi/use-local-slash-actions.ts` | Maps local commands to model picker, Settings, new session |
+| `useSendWhenModelReady` | `apps/web/src/lib/pi/use-send-when-model-ready.ts` | Holds the first submit until the model picker settles |
 
-- There is no `apps/web/src/components/` directory.
-- All presentation layers, layout primitives, dialogs, buttons, discrete tabs, and agent tool cards live in the shared UI package `packages/hax-design`.
-- `apps/web/src/routes/index.tsx` acts as an orchestrator: it invokes hooks from `apps/web/src/lib/pi/`, queries data via TanStack Query, and binds the resulting state to components imported from `@workspace/hax-design/components/fleet-pi/*`.
+## How it works
 
-## Core Composition: React 19, Router, and Query
+Typing `/` opens the command listbox fed by `/api/chat/commands`; arrow keys move the active option and Enter runs it.
 
-### Root Document and Shell
+![Fleet Pi slash command suggestions](../../images/web-slash-commands.png)
 
-`apps/web/src/routes/__root.tsx` defines the document root. It mounts the HTML `<head>`, injects global stylesheets (`@workspace/hax-design/globals.css`), initializes PostHog analytics, and provides the `QueryClientProvider` containing the shared query client from `apps/web/src/lib/query-client.ts`.
-
-### Main Workspace Shell
-
-The primary workspace view in `apps/web/src/routes/index.tsx` renders `ChatWorkspaceLayout`, which structures the desktop and mobile views:
-
-1. **Floating Pill Header**: Rendered via `useChatWorkspaceHeader`, placing the account menu on the left, session navigation and fork controls in the center, and panel launchers on the right.
-2. **Chat Column**: Renders `FleetPiAgentChat` containing the message transcript, tool executions, plan decision cards, and the `InputBar` composer.
-3. **Right Canvas Panel**: Hosts a resizable container for Workspace files, Pi Resources, or Artifacts, controlled by `RightPanelProvider` and `RightPanelShell`.
-4. **Settings Dialog**: Houses settings tabs for appearance, providers, models, skills, sandbox, and the agent loop.
-
-## Key Frontend Hooks
-
-### 1. `usePiChat` (`apps/web/src/lib/pi/use-pi-chat.ts`)
-
-The primary hook managing conversational state:
-- **State**: Tracks `messages` (`ChatMessage[]`), execution `status` (`"ready"`, `"submitted"`, `"streaming"`, `"error"`), active `sessionMetadata`, session lists, activity labels, and steering/follow-up queues.
-- **Turn Execution**: Dispatches turns via `sendMessage`, reading streamed NDJSON chunks through `chatClient.streamChat`.
-- **Event Reduction**: Accumulates incremental chunks into messages using the pure reducer `applyChatStreamEvent`.
-- **Abortion**: Exposes `abort()`, which cancels the client `AbortController` and signals the backend via `POST /api/chat/abort`.
-- **Branch Forking**: Calls `forkSession()`, copying transcript state on the server and transitioning the browser to the new branched session ID.
-
-### 2. `useChatShellState` (`apps/web/src/lib/pi/use-chat-shell-state.ts`)
-
-Coordinates workspace-level UI interactions:
-- **Model Resolution**: Resolves the user's preferred model via `resolvePreferredModelKey`, ensuring fallback to available models if a saved choice becomes unavailable.
-- **Operating Modes**: Synchronizes agent operating modes (`"agent"`, `"plan"`, `"harness"`).
-- **Panel Visibility**: Manages right panel selection (`"resources"`, `"workspace"`, `"artifacts"`, or `null`).
-- **Canvas Sizing**: Tracks resizable canvas widths with `startHorizontalResize`, enforcing limits (default 50% viewport, clamped to 70% maximum).
-- **Theme**: Manages dark, light, and system themes via `applyThemePreference` and CSS class toggling.
-
-### 3. `useChatStorage` (`apps/web/src/lib/pi/use-chat-storage.ts`)
-
-Handles client-side persistence in `localStorage`:
-- **Scoped Session Pointers**: Preserves active session IDs separately by scope using `fleet-pi-chat-sessions`. Normal mode (`agent` and `plan`) shares one session pointer, while `harness` mode maintains an independent session pointer (`getChatSessionScope`).
-- **SSR Hydration Safety**: Prevents React hydration mismatches by initializing state to deterministic defaults during SSR and reading `localStorage` values inside `useEffect` after mount.
-
-### 4. `useSendWhenModelReady` (`apps/web/src/lib/pi/use-send-when-model-ready.ts`)
-
-Eliminates race conditions when a user sends a prompt before the model catalog has loaded:
-- Evaluates `isModelPickerReady` based on React Query status.
-- If a message is submitted while models are loading, the hook intercepts and holds the promise.
-- As soon as models settle, it dispatches the queued message with the selected model, preventing messages from inadvertently executing against hard-coded server defaults.
-
-### 5. `useChatWorkspaceHeader` (`apps/web/src/lib/pi/use-chat-workspace-header.tsx`)
-
-Constructs the floating pill header components:
-- `left`: `AccountMenu` displaying authentication state, sign-in/out triggers, and settings shortcut.
-- `center`: `SessionControls` rendering the active session name, fork button, new session button, and session history switcher.
-- `right`: `RightPanelLauncherFromContext` providing discrete tab triggers to toggle side panels.
-
-## Stream Reducer: `applyChatStreamEvent`
-
-The stream reducer (`apps/web/src/lib/pi/chat-stream-state.ts`) is a pure function that applies incoming `ChatStreamEvent` frames to the active `ChatStreamSnapshot`:
-
-```typescript
-export function applyChatStreamEvent(
-  transition: ChatStreamTransition,
-  event: ChatStreamEvent
-): ChatStreamTransition
+```mermaid
+graph TD
+    Root["__root.tsx: QueryClientProvider + initAnalytics"] --> Shell["routes/index.tsx: ChatWorkspaceShell"]
+    Shell --> Queries["chat-queries.ts"]
+    Queries --> Client["chat-client.ts"]
+    Client --> Fetch["chat-fetch.ts"]
+    Shell --> Storage["use-chat-storage.ts"]
+    Shell --> ShellState["use-chat-shell-state.ts"]
+    Shell --> Chat["use-pi-chat.ts"]
+    Chat --> Messaging["use-pi-chat-messaging.ts"]
+    Messaging --> Reducer["chat-stream-state.ts"]
+    Shell --> Ready["use-send-when-model-ready.ts"]
+    Shell --> Panels["use-right-panel-context-value.ts"]
+    Panels --> Hax["hax-design: layout, panels, settings"]
+    Shell --> Hax
 ```
 
-Event handling rules:
-- `start`: Initializes a new assistant `ChatMessage` and updates session metadata and activity labels.
-- `delta`: Appends incremental text chunks to the current assistant message.
-- `thinking`: Updates cumulative reasoning text in the message's thinking block.
-- `tool`: Upserts tool execution parts, updating inputs, running states, and execution output.
-- `plan`: Updates plan step counters, execution flags, and plan mode state.
-- `queue`: Updates pending steering and follow-up message arrays.
-- `compaction` / `retry`: Displays non-blocking activity indicators for context compaction or automatic API retries.
-- `done`: Finalizes the message with canonical server-verified content and stop reasons.
-- `error`: Attaches error notifications and marks turn completion.
+### Route orchestration
 
-## Slash Commands and Local UI Actions
+`apps/web/src/routes/index.tsx` exports a loader reporting `hostedAgentOnly: isCloudflareDeployment()` and a `Chat` component rendering `ChatWorkspaceShell`. Inside the shell, in order:
 
-The InputBar supports interactive slash commands (`apps/web/src/lib/pi/slash-commands.ts`). Commands are divided into two categories:
+1. `useOptionalUser()`, plus `identifyAnalyticsUser` in an effect.
+2. `useChatProviders`, `useChatModels`, `useChatModelCatalog` (only while Settings is open), `useDiscoverChatModels`.
+3. `useChatShellState(modelsData)` for mode, model key, theme, right panel, canvas width, and the persisted session.
+4. `useChatResources`, `useChatCommands`, `useChatSettings`, and `useWorkspaceTree` (enabled only when the right panel is resources, workspace, or artifacts).
+5. `usePiChat(modelSelection, mode, { initialSessionMetadata, onModeChange, persistSession, hostedAgentOnly, steeringMode })`.
+6. `useSendWhenModelReady(sendMessage, isModelPickerReady(...))`, which is what the composer calls.
+7. `useResourceInstallRefresh`, `usePendingQuestionBar`, `useActiveSessionLabel`, `useChatSuggestions`, `useLocalSlashActions`, `useRightPanelContextValue`, and `useChatWorkspaceHeader`.
 
-### Local UI Builtins
+It renders `ChatCommandPalette`, then `RightPanelProvider` wrapping `ChatWorkspaceLayout` (three header slots plus `RightPanelShell`), `ChatPanel` inside the layout, and `SettingsDialog` outside.
 
-Commands starting with standard keywords are resolved by `resolveLocalSlashAction` directly in the browser and do not generate agent prompts:
+### Session and message state
 
-| Command | Action Type | Result |
-| --- | --- | --- |
-| `/model [key]` | `open-model-picker` | Opens the model picker dropdown, optionally filtering by key. |
-| `/models`, `/scoped-models` | `open-settings` (`tab: llm-models`) | Opens the Settings dialog directly to the LLM Models tab. |
-| `/settings` | `open-settings` (`tab: appearance`) | Opens the Settings dialog to the Appearance tab. |
-| `/config` | `open-settings` (`tab: pi-harness`) | Opens Settings to the Pi Harness configuration tab. |
-| `/new` | `new-session` | Resets current session and initializes a clean conversation. |
-| `/session` | `show-session` | Displays session identifier and storage metadata toast. |
+`usePiChat` holds `messages`, `status` (`ready` | `submitted` | `streaming` | `error`), `error`, `sessionMetadata`, `sessions`, `activityLabel`, `planLabel`, and `queue`. Each setter is mirrored in a ref so stream callbacks and memoized children read current values instead of a stale closure.
 
-### Discovered Skill Commands
+`usePiChatMessaging` owns both send paths:
 
-Skill and resource commands (e.g. `/commit`, `/review`) are fetched dynamically from `GET /api/chat/commands` via `useChatCommands`. When selected, these commands pass through to the agent prompt with their required arguments.
+- **Idle:** abort any prior controller, set `submitted`, append the user message, call `client.streamMessage`, route each frame through `handleStreamEvent`. That handler throws on an `error` frame; otherwise it passes the frame to `applyChatStreamEvent` and writes the returned snapshot into state. `start` flips status to `streaming`, `done` flips it to `ready` and refreshes the session list.
+- **Busy:** when `status === "streaming"`, the message is appended optimistically and sent with `streamingBehavior` from `hostedWhenBusy` (`apps/web/src/lib/pi/hosted-busy-delivery.ts`): `steer` for hosted unless the saved steering mode is `one-at-a-time`, `followUp` otherwise and always locally. Only the `queue` frame's lists are used from that response.
 
-## Right-Panel Wiring and Resizing
+`usePiChatForbiddenSession` recovers from a 403 on another user's session by starting a fresh one; `failChatRequest` sets error state and toasts otherwise.
 
-The right-hand side of the workspace provides contextual tooling:
-- **Panels**: Includes `WorkspacePanel` (file tree and markdown preview), `ResourcesPanel` (installed skills, prompts, and extensions), and `ArtifactsPanel`.
-- **Context Value**: `useRightPanelContextValue` (`apps/web/src/lib/pi/use-right-panel-context-value.ts`) aggregates file selection, directory navigation, and resource installation refreshes.
-- **Resize Mechanics**: Uses `startHorizontalResize` from `@workspace/hax-design/lib/horizontal-resize`. Dragging the split handle smoothly adjusts panel widths while preserving user preference in `localStorage`.
+### Query client and transport
 
-## Analytics: PostHog Integration
+`apps/web/src/lib/query-client.ts` sets `staleTime: 60_000`, `retry: 1`, and `refetchOnWindowFocus: false`. On the server it returns a new client per call; in the browser it memoizes one instance.
 
-Fleet Pi integrates PostHog for telemetry via `apps/web/src/lib/analytics/posthog.ts`:
-- **Initialization**: Triggered on mount in `apps/web/src/routes/__root.tsx`.
-- **Identity Tracking**: When an authenticated user signs in, `identifyAnalyticsUser` binds their user ID and email.
-- **Privacy & Reset**: When signing out, `resetAnalytics` immediately clears stored person profiles and session recordings.
+`chat-queries.ts` owns the key namespace (`["chat", "models"]`, `["chat", "providers"]`, `["workspace", "tree"]`, and so on) and the invalidation graph: a settings save invalidates models, the catalog, resources, and commands; a provider mutation invalidates models, the catalog, and settings.
 
-## Key Abstractions
+`chat-client.ts` is the only place that knows URLs. It validates every JSON response against the matching schema from `@workspace/pi-protocol/chat-protocol.zod` through `fetchValidatedJson`, attaches the auth bearer from `apps/web/src/lib/auth/use-auth.ts`, and retries once on 401 after clearing the cached token. `chat-fetch.ts` supplies `fetchJson`, `readChatStream`, `metadataUrl`, and `ChatRequestError`.
 
-| Abstraction | Path | Purpose |
-| --- | --- | --- |
-| `usePiChat` | `apps/web/src/lib/pi/use-pi-chat.ts` | Complete chat turn lifecycle, message history, and streaming state hook. |
-| `useChatShellState` | `apps/web/src/lib/pi/use-chat-shell-state.ts` | Controls model selections, panel visibility, themes, and canvas dimensions. |
-| `useChatStorage` | `apps/web/src/lib/pi/use-chat-storage.ts` | Manages scoped session pointers and mode preferences in `localStorage`. |
-| `applyChatStreamEvent` | `apps/web/src/lib/pi/chat-stream-state.ts` | Pure event reducer translating NDJSON stream frames into immutable message state. |
-| `resolveLocalSlashAction` | `apps/web/src/lib/pi/slash-commands.ts` | Maps slash commands to client-side UI actions. |
+### Login and analytics
 
-## Key Source Files
+`apps/web/src/routes/login.tsx` renders `LoginPage` from hax-design with email sign-in, email sign-up, Google social sign-in, and a "continue without auth" path that appears only when `isLocalAnonymousAuthAllowed()` is true. An existing session redirects to `/`.
 
-| File | Purpose |
+Analytics is opt-in by configuration. `apps/web/src/routes/__root.tsx` calls `initAnalytics()` once; `apps/web/src/lib/analytics/posthog.ts` no-ops without `VITE_PUBLIC_POSTHOG_KEY`, identifies the user after sign-in, and resets on sign-out from `use-chat-workspace-header.tsx`. The funnel captures in this app are `chat_session_started` on a session's first message and `conversation_saved` when a stream completes.
+
+### Slash commands
+
+`buildSlashCommands(resources, enableSkillCommands, commandsData)` prefers the `/api/chat/commands` catalog when non-empty, and otherwise falls back to `WEB_BUILTIN_SLASH_COMMANDS` plus active skills and prompts when the setting allows.
+
+Builtins are local UI actions, not prompts: `/model` opens the picker (or sets a known key), `/models` and `/scoped-models` open Settings on LLM Models, `/settings` opens Appearance, `/config` opens Pi Harness, `/new` starts a session, `/session` toasts the current ids. `resolveLocalSlashAction` returns `null` for anything else, and `useLocalSlashActions` returns `false` so the caller sends the input to the agent.
+
+### Theme and panel state
+
+`useChatShellState` reads and writes the stored theme through `@workspace/hax-design/lib/canvas-utils`, applies it on change, and listens to `prefers-color-scheme` while the preference is `system`. The right panel is one value (`null` | resources | workspace | artifacts) plus a selected workspace path and a canvas width clamped on viewport resize. Width is persisted and re-read when the panel opens from closed.
+
+`useRightPanelContextValue` packages resources, workspace tree, providers, settings, and the save and refresh callbacks into the `RightPanelProvider` value, which keeps the panels presentational.
+
+## Integration points
+
+| Direction | Interface |
 | --- | --- |
-| `apps/web/src/routes/index.tsx` | Main application route wiring shell hooks to hax-design components. |
-| `apps/web/src/routes/__root.tsx` | Application HTML root, global CSS import, and QueryClient provider. |
-| `apps/web/src/lib/pi/use-pi-chat.ts` | Primary hook managing streaming NDJSON chat turns. |
-| `apps/web/src/lib/pi/chat-stream-state.ts` | Pure reducer for incremental message and tool state updates. |
-| `apps/web/src/lib/pi/slash-commands.ts` | Slash command definitions and local action resolution. |
-| `apps/web/src/lib/pi/chat-queries.ts` | TanStack Query definitions for chat models, providers, and settings. |
+| To the API | `apps/web/src/lib/pi/chat-client.ts` and `apps/web/src/lib/pi/chat-fetch.ts` |
+| To protocol types | `@workspace/pi-protocol/chat-protocol` and `chat-types` |
+| To UI | `@workspace/hax-design/components/fleet-pi/*` and `lib/pi/chat-helpers` |
+| To analytics | `apps/web/src/lib/analytics/posthog.ts` |
+| To auth | `apps/web/src/lib/auth/use-auth.ts` |
+| To the workspace panel | `apps/web/src/lib/workspace/client.ts` |
 
-## Entry Points for Modification
+## Entry points for modification
 
-- **Adding a Local Slash Command**: Declare the command in `WEB_BUILTIN_SLASH_COMMANDS` and handle its action in `resolveLocalSlashAction` in `apps/web/src/lib/pi/slash-commands.ts`.
-- **Modifying Stream Event Handling**: Update `applyChatStreamEvent` in `apps/web/src/lib/pi/chat-stream-state.ts` to support new event types or alter how tools/thinking render.
-- **Customizing Header Controls**: Modify `useChatWorkspaceHeader` in `apps/web/src/lib/pi/use-chat-workspace-header.tsx`.
+| Change | File |
+| --- | --- |
+| Wire a new endpoint into the UI | `apps/web/src/lib/pi/chat-queries.ts`, then `apps/web/src/routes/index.tsx` |
+| Change how a stream frame updates state | `apps/web/src/lib/pi/chat-stream-state.ts` |
+| Change send or queue behavior | `apps/web/src/lib/pi/use-pi-chat-messaging.ts` |
+| Change session persistence keys | `apps/web/src/lib/pi/use-chat-storage.ts` |
+| Change composer readiness | `apps/web/src/lib/pi/use-send-when-model-ready.ts` |
+| Add a slash command | `apps/web/src/lib/pi/slash-commands.ts` |
+| Change panel props | `apps/web/src/lib/pi/use-right-panel-context-value.ts` |
+| Change markup | `packages/hax-design/src/components/fleet-pi/`, never under `apps/web` |
 
-## Related Links
+## Key source files
 
-- [Web app](apps--web)
-- [Chat API](apps--web--chat-api)
-- [Pi integration](apps--web--pi-integration)
-- [Durable hosting](apps--web--durable-hosting)
-- [hax-design UI package](packages--hax-design)
-- [Agent elements](packages--hax-design--agent-elements)
-- [Fleet Pi shell](packages--hax-design--fleet-pi-shell)
+| File | Role |
+| --- | --- |
+| `apps/web/src/routes/index.tsx` | Composition seam: hooks, header, layout, panels, settings |
+| `apps/web/src/routes/__root.tsx` | Query provider, analytics init, toaster, document shell |
+| `apps/web/src/routes/login.tsx` | Login page wiring |
+| `apps/web/src/lib/query-client.ts` | Query client defaults and browser singleton |
+| `apps/web/src/lib/pi/use-pi-chat.ts` | Chat state owner |
+| `apps/web/src/lib/pi/use-pi-chat-messaging.ts` | Send, queue, stream dispatch, funnel events |
+| `apps/web/src/lib/pi/use-chat-shell-state.ts` | Mode, model, theme, panel, width |
+| `apps/web/src/lib/pi/use-chat-storage.ts` | `localStorage` persistence per mode scope |
+| `apps/web/src/lib/pi/chat-queries.ts` | Query keys, queries, mutations |
+| `apps/web/src/lib/pi/chat-client.ts` | Typed HTTP client |
+| `apps/web/src/lib/pi/chat-fetch.ts` | Fetch helpers, NDJSON reader, error mapping |
+| `apps/web/src/lib/pi/chat-stream-state.ts` | Stream reducer |
+| `apps/web/src/lib/pi/slash-commands.ts` | Builtins, local actions, suggestions |
+
+Related: [Web app](apps--web) · [Chat API](apps--web--chat-api) · [Web app shell](packages--hax-design--fleet-pi-shell) · [Chat feature](features--chat) · [Transcript and events](primitives--transcript-and-events)

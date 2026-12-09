@@ -2,140 +2,134 @@
 
 Active contributors: Zachary Bensalem
 
-`agent-workspace/` is Fleet Pi's canonical durable adaptive state. The contract is executable: `apps/web/src/lib/workspace/workspace-contract.ts` defines the version, sections, required directories, manifest schema, and policy files. Bootstrap materializes it without overwriting user content.
+`agent-workspace/` is not a free-form directory. `apps/web/src/lib/workspace/workspace-contract.ts` declares its ten sections, five allowed root files, the kinds separating canonical state from scratch and derived projections, a manifest schema, and the `.fleet` paths that track seeding. This page is the contract; mechanics live in the system pages.
 
-## Top-level sections
+## Purpose
 
-| Section | Kind | Holds |
+- Fix the directories and root files so seeding, indexing, and panel navigation agree.
+- Separate canonical, temporary, and projection content so a derived file is never treated as truth.
+- Define the manifest that describes the workspace to tooling.
+- Record which paths need a rationale or an override before a write, and keep seed bookkeeping in one place.
+
+## Section table
+
+From `WORKSPACE_SECTION_DEFINITIONS`. Every section path equals its name, and `toWorkspaceProjectPath` prefixes `agent-workspace/`.
+
+| Section | Kind | What belongs there |
 | --- | --- | --- |
-| `instructions/` | canonical | Durable orientation and operational guidance |
-| `system/` | canonical | Identity, behavior, tool policy, workspace policy, constraints, self-improvement policy |
-| `memory/` | canonical | Project memory, daily notes, research, summaries |
-| `plans/` | canonical | Active, completed, and abandoned plan artifacts |
-| `skills/` | canonical | Repo-local agent skills |
-| `evals/` | canonical | Checklists, scorecards, regression material |
-| `artifacts/` | canonical | Reports, datasets, traces, diagrams |
-| `scratch/` | temporary | Disposable working files |
-| `pi/` | canonical | Workspace-installed Pi skills, prompts, extensions, packages |
-| `indexes/` | projection | Derived query/index data, never canonical |
+| `instructions` | canonical | Task-shaped guidance and prompt fragments |
+| `system` | canonical | Policies: identity, behavior, constraints, tool and workspace policy |
+| `memory` | canonical | `project/`, `research/`, `summaries/`, `daily/` |
+| `plans` | canonical | `active/`, `completed/`, `abandoned/` |
+| `skills` | canonical | Workspace-level skills |
+| `evals` | canonical | Evaluation definitions and results |
+| `artifacts` | canonical | `reports/`, `datasets/`, `traces/`, `diagrams/` |
+| `scratch` | temporary | `tmp/`; 7-day TTL |
+| `pi` | canonical | `skills/`, `prompts/`, `extensions/`, `packages/` |
+| `indexes` | projection | Derived, non-canonical |
 
-Root-level documents are limited by `WORKSPACE_ROOT_FILE_ALLOWLIST`: `manifest.json`, `README.md`, `AGENTS.md`, `ARCHITECTURE.md`, and `index.md`.
+Root files are allowlisted by `WORKSPACE_ROOT_FILE_ALLOWLIST` in `apps/web/src/lib/workspace/workspace-contract.ts`: `agent-workspace/manifest.json`, `agent-workspace/README.md`, `agent-workspace/AGENTS.md`, `agent-workspace/ARCHITECTURE.md`, and `agent-workspace/index.md`. `isWorkspaceContractTopLevelName` accepts a section name or one of those files, and `workspaceVolumeShellKeepPattern()` builds the shell `case` pattern used during volume migration to keep contract entries and quarantine everything else.
 
-## Manifest
+## Key abstractions
 
-`agent-workspace/manifest.json` is validated by `workspaceManifestSchema`:
+| Name | Defined in | Meaning |
+| --- | --- | --- |
+| `AGENT_WORKSPACE_DIRECTORY` | `apps/web/src/lib/workspace/workspace-contract.ts` | `"agent-workspace"` |
+| `WORKSPACE_CONTRACT_VERSION`, `SEED_TEMPLATE_VERSION` | same file | Both `1`; bump the seed version with `templates/agent-workspace/template.json` |
+| `WORKSPACE_TOP_LEVEL_SECTIONS`, `WORKSPACE_SECTION_KINDS` | same file | The ten section names and the three kinds |
+| `WORKSPACE_REQUIRED_DIRECTORY_PATHS` | same file | Every directory seeding must create |
+| `WORKSPACE_POLICY_FILE_DEFINITIONS`, `WORKSPACE_SCRATCH_PROTECTION_PATHS` | same file | Four policy stubs, plus `scratch/tmp/.gitkeep` |
+| `workspaceManifestSchema`, `createDefaultWorkspaceManifest()` | same file | Zod schema for `agent-workspace/manifest.json` and its builder |
+| `classifyTier(relativePath)` | `apps/web/src/lib/pi/mutation-tier.ts` | `free`, `rationale-required`, `protected` |
+| `evaluateWorkspaceWrite(input)` | same file | Gate for `workspace_write` |
+| `rawWorkspaceMutationBlock(path)` | same file | Gate for raw `write` and `edit` |
+| `USER_VOLUME_ROOT` | same file | `/home/daytona/agent-workspace` |
 
-```json
-{
-  "version": 1,
-  "generatedBy": "fleet-pi",
-  "workspaceRoot": "agent-workspace",
-  "sections": [{ "name": "memory", "path": "agent-workspace/memory", "kind": "canonical" }],
-  "policies": [{ "key": "workspace-policy", "path": "agent-workspace/system/workspace-policy.md" }],
-  "scratch": {
-    "path": "agent-workspace/scratch",
-    "temporary": true,
-    "ttlDays": 7,
-    "protectionPaths": ["agent-workspace/scratch/tmp/.gitkeep"]
-  },
-  "projection": { "path": "agent-workspace/indexes", "canonical": false }
-}
-```
+## How it works
 
-The manifest is descriptive. The files remain the source of truth. `WORKSPACE_CONTRACT_VERSION` is currently `1`; changing the shape requires a version bump and a migration path.
+### Canonical, temporary, projection
 
-## Required directories
+The kinds are not decoration. Canonical sections hold state a human or agent authored and expects to persist; temporary sections can be reclaimed; projection sections are derived and must be rebuildable. `agent-workspace/system/constraints.md` states the same rule the agent reads. `workspaceVolumeShellKeepPattern()` includes `indexes` because the directory must exist, not because its contents are precious.
 
-`WORKSPACE_REQUIRED_DIRECTORY_PATHS` enumerates every directory bootstrap should create:
+### Manifest
 
-- All ten top-level sections.
-- `memory/daily`, `memory/project`, `memory/research`.
-- `plans/active`, `plans/completed`, `plans/abandoned`.
-- `artifacts/reports`, `artifacts/datasets`, `artifacts/traces`, `artifacts/diagrams`.
-- `scratch/tmp`.
-- `pi/skills`, `pi/prompts`, `pi/extensions`, `pi/extensions/enabled`, `pi/extensions/staged`, `pi/packages`.
+`workspaceManifestSchema` validates `agent-workspace/manifest.json`, and its literals make it a contract check rather than documentation:
 
-Bootstrap creates missing directories and Markdown stubs. It never overwrites an existing file. That rule is the reason the workspace survives upgrades and user edits.
-
-## Policy files
-
-Bootstrap seeds four policy files under `system/`:
-
-| File | Intent |
+| Field | Value |
 | --- | --- |
-| `system/workspace-policy.md` | `agent-workspace/` is canonical; preserve user-authored files |
-| `system/tool-policy.md` | Use repo-scoped tools; keep durable changes reviewable |
-| `system/self-improvement-policy.md` | Record improvements in canonical files, not hidden state |
-| `system/constraints.md` | Projection data is non-canonical; Plan mode stays read-only |
+| `version` | literal `1` (`WORKSPACE_CONTRACT_VERSION`) |
+| `generatedBy` | literal `"fleet-pi"` |
+| `workspaceRoot` | literal `"agent-workspace"` |
+| `sections` | `{ name, path, kind }[]` from `WORKSPACE_SECTION_DEFINITIONS` |
+| `policies` | `{ key, path }[]` from `WORKSPACE_POLICY_FILE_DEFINITIONS` |
+| `scratch` | `{ path, temporary: true, ttlDays: 7, protectionPaths }` |
+| `projection` | `{ path: "agent-workspace/indexes", canonical: false }` |
 
-These are stubs with guidance, not generated policy engines. The agent reads them as context.
+A manifest claiming a different root or TTL fails validation instead of diverging silently.
 
-## Seeding flow
+### Seed version and `.fleet` state
 
-```mermaid
-flowchart TD
-    Start[bootstrapAgentWorkspace] --> Exists{workspace exists?}
-    Exists -- no --> Create[create sections and stubs]
-    Exists -- yes --> Check[check each required path]
-    Check --> Missing{missing?}
-    Missing -- yes --> Create
-    Missing -- no --> Keep[leave user files untouched]
-    Create --> Manifest[write manifest if missing]
-    Keep --> Manifest
-    Manifest --> Done[return health and diagnostics]
-```
+| Constant | Path | Purpose |
+| --- | --- | --- |
+| `WORKSPACE_FLEET_STATE_DIRECTORY` | `.fleet` | Fleet bookkeeping on the volume |
+| `TEMPLATE_VERSION_RELATIVE_PATH` | `.fleet/template-version` | Template version last applied |
+| `TEMPLATE_PRISTINE_RELATIVE_PATH` | `.fleet/template` | Pristine copy of the last applied template, for 3-way checks |
+| `TEMPLATE_UPDATES_RELATIVE_PATH` | `.fleet/template-updates` | Newer template files the user has not adopted, one folder per version |
 
-The implementation is `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts`. It is called in the background by `createSessionServices` and by workspace bootstrap routes. It returns a health object with diagnostics rather than throwing for a missing optional file.
+`SEED_TEMPLATE_VERSION` is bumped with `templates/agent-workspace/template.json` whenever template content changes, so existing volumes receive new files and review copies of changed ones. The pristine copy makes a three-way comparison possible (current file, pristine baseline, incoming template); without it a seeder can only ask "does the file differ", which would overwrite user edits. `WORKSPACE_VOLUME_QUARANTINE_DIRECTORY` is `.fleet-pi-quarantine`, where migration moves anything outside the keep pattern instead of deleting it.
 
-## Path rules
+### Required directories
 
-- Workspace APIs accept paths relative to the workspace root. `loadAgentWorkspaceFile` and the tree query reject paths outside it.
-- Provenance records a `canonicalPath`, meaning a normalized path identity, not canonical ownership.
-- Settings paths must be portable. Do not write `/Users/...` into project settings.
-- The Daytona volume mounts only at `/home/daytona/agent-workspace`. Seeding never overwrites user files on the volume.
-- Volume migration keeps contract entries and quarantines unknown top-level entries under `.fleet-pi-quarantine`.
+`WORKSPACE_REQUIRED_DIRECTORY_PATHS` is the full list seeding creates: the ten sections plus `memory/{daily,project,research}`, `plans/{active,completed,abandoned}`, `artifacts/{reports,datasets,traces,diagrams}`, `scratch/tmp`, `pi/{skills,prompts,packages}`, and `pi/extensions/{enabled,staged}`. The `pi/extensions` split matters: `staged` holds proposed executable resources and `enabled` holds approved ones, so the distinction exists before the first install. Skills and prompts under `pi/` apply after reload; extensions and packages stay staged unless the user activates them.
 
-## Installed Pi resources
+### Mutation tiers
 
-`agent-workspace/pi/` is the canonical home for chat-installed resources:
+`apps/web/src/lib/pi/mutation-tier.ts` classifies a workspace-relative path into one of three tiers:
 
-- `skills/`
-- `prompts/`
-- `extensions/` with `enabled/` and `staged/`
-- `packages/`
+| Tier | Paths | Requirement |
+| --- | --- | --- |
+| `free` | `scratch/**`, `artifacts/traces/**`, `artifacts/reports/**`, `memory/daily/**` | Write directly |
+| `rationale-required` | `memory/project/**`, `memory/research/**`, `memory/summaries/**`, `plans/**`, `skills/**`, `pi/skills/**`, `pi/prompts/**` | `workspace_write` with a rationale |
+| `protected` | `system/**`, `evals/**` | `workspace_write` with `override: true` |
 
-`.pi/settings.json` is the compatibility bridge that points Pi at these directories. It is not the resource store. A resource may be staged, active, or reload-required; the UI shows that state and does not claim a staged extension is running.
+`evaluateWorkspaceWrite` enforces this for the `workspace_write` tool and returns the message the model sees. `rawWorkspaceMutationBlock` enforces it for raw `write` and `edit`, which have no rationale or override parameter: a free path is allowed, a protected or rationale-required path is blocked with a message pointing at `workspace_write`.
 
-## Projection rules
+`classifyToolPath` normalizes separators, handles the volume root `/home/daytona/agent-workspace`, accepts prefixed and relative paths, and collapses `.` and `..`. A path escaping above the workspace returns `{ scoped: false }` rather than a tier, so an escape never reads as free.
 
-`indexes/` may hold projection data, but it must never become the source of truth. The local projection uses SQLite through `apps/web/src/lib/db/workspace-projection.ts`; the indexer in `apps/web/src/lib/db/workspace-indexer.ts` scans canonical files, classifies them, parses semantic records, and upserts rows. Deleting `indexes/` and rebuilding must not lose knowledge.
+`isProtectedWorkspacePath` and `decideHeadlessProjectTrust` use the same segments: the user volume is trusted, `system` and `evals` are not, and anything else headless is untrusted, which is why the trust handler prompts once per untrusted project.
 
-The same rule applies on hosted: the Neon mirror is a projection, and a failed projection write does not fail a hosted turn.
+### Adding a section
+
+Adding a section is mechanical: add the name to `WORKSPACE_TOP_LEVEL_SECTIONS` with a `WORKSPACE_SECTION_DEFINITIONS` kind, add its directories to `WORKSPACE_REQUIRED_DIRECTORY_PATHS`, add the root to `WORKSPACE_SECTION_ROOTS` and a regex to the matching tier in `apps/web/src/lib/pi/mutation-tier.ts`, then extend `apps/web/src/lib/workspace/workspace-semantic-parsers.ts` for index categories and bump `SEED_TEMPLATE_VERSION` if the template ships something new. Run `workspace-docs-contract.test.ts` and `workspace-seeds.test.ts` under `apps/web/src/lib/workspace/__tests__/`. Skipping the tier step is the common mistake: the section exists on disk and in the manifest, but its writes classify as unscoped and bypass the rationale gate.
+
+## Integration points
+
+| Direction | Interface |
+| --- | --- |
+| Seeding in | `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts`, `apps/web/src/lib/workspace/server.ts` |
+| Policy text out | `WORKSPACE_POLICY_FILE_DEFINITIONS` writes `agent-workspace/system/workspace-policy.md`, `agent-workspace/system/tool-policy.md`, `agent-workspace/system/self-improvement-policy.md`, and `agent-workspace/system/constraints.md` |
+| Index in | `apps/web/src/lib/workspace/workspace-semantic-parsers.ts` reads the manifest schema and canonical key sets |
+| Tools in | `workspace_write` and `resource_install` under `agent-workspace/pi/extensions/` |
+| Runtime in | `USER_VOLUME_ROOT` in `apps/web/src/lib/pi/mutation-tier.ts` matches the Daytona mount |
 
 ## Entry points for modification
 
-- Change the section list or kinds: `apps/web/src/lib/workspace/workspace-contract.ts`.
-- Change seeding behavior: `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts`.
-- Change path validation or file reads: `apps/web/src/lib/workspace/server.ts`, `workspace-fs.ts`, `workspace-query.ts`.
-- Change indexing: `apps/web/src/lib/db/workspace-indexer.ts`, `workspace-semantic-parsers.ts`, `workspace-projection.ts`.
-
-Any change that moves durable state into a database or hidden runtime object contradicts [ADR 0001](background--design-decisions) and needs an explicit decision.
+| Change | File |
+| --- | --- |
+| Add, remove, or re-kind a section | `apps/web/src/lib/workspace/workspace-contract.ts` |
+| Add a required subdirectory | `WORKSPACE_REQUIRED_DIRECTORY_PATHS` |
+| Change the manifest shape | `workspaceManifestSchema` and `createDefaultWorkspaceManifest` |
+| Change the seed baseline | `.fleet/template` handling and `SEED_TEMPLATE_VERSION` |
+| Change write gates | `apps/web/src/lib/pi/mutation-tier.ts` |
 
 ## Key source files
 
-| File | Purpose |
+| File | Role |
 | --- | --- |
-| `apps/web/src/lib/workspace/workspace-contract.ts` | Sections, kinds, manifest schema, required paths, policies |
-| `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts` | Seeding and never-overwrite behavior |
-| `apps/web/src/lib/workspace/workspace-fs.ts` | Local and sandbox filesystem adapter |
-| `apps/web/src/lib/workspace/server.ts` | Tree, file, and item operations |
-| `apps/web/src/lib/db/workspace-indexer.ts` | Projection indexing |
-| `agent-workspace/manifest.json` | Materialized contract in the repository |
-| `docs/adaptive-workspace.md` | Narrative contract guide |
-| `docs/adr/0001-agent-workspace-as-canonical-adaptive-state.md` | Accepted decision |
+| `apps/web/src/lib/workspace/workspace-contract.ts` | Sections, kinds, manifest, seed paths |
+| `apps/web/src/lib/pi/mutation-tier.ts` | Tiers and write gates |
+| `apps/web/src/lib/workspace/workspace-semantic-parsers.ts` | Path classification for the index |
+| `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts` | Directory creation |
+| `apps/web/src/lib/workspace/server.ts` | Workspace reads, previews, seeding |
 
-## Related pages
-
-- [Workspace system](systems--workspace-system)
-- [Workspace memory](features--workspace-memory)
-- [Design decisions](background--design-decisions)
+Related: [Primitives](primitives) · [Workspace memory](features--workspace-memory) · [Resource browser](features--resource-browser) · [Workspace system](systems--workspace-system) · [Workspace store and seeding](systems--workspace-store-and-seeding) · [Sandboxing](systems--sandboxing)

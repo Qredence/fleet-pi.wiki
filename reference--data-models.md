@@ -2,213 +2,226 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi stores data in four places: Pi session JSONL files, hosted Durable Object SQLite, Neon Postgres, and the local workspace projection SQLite database. The workspace files themselves are canonical for agent content. This page describes the persisted shapes and their identities.
+Fleet Pi persists data in five stores with different guarantees. Only two are authoritative: Pi JSONL files (local and legacy transcripts) and the per-user Durable Object (hosted transcripts). The rest is configuration, a derived projection, or an audit trail.
 
-## Identity keys
+## Store inventory
 
-| Entity | Key | Notes |
+| Store | Medium | Authority | Activated when |
+| --- | --- | --- | --- |
+| `pi_*` Postgres tables | Neon Postgres | Derived projection plus the settings and provider store | `FLEET_PI_CHAT_DATABASE_URL` is set |
+| `workspace-projection.sqlite` | SQLite file under `agent-workspace/indexes/` | Derived | Local or any host with a real filesystem |
+| Durable Object SQLite (pi-durable) | Cloudflare DO SQLite | Canonical for `durable:` sessions | Hosted new conversations |
+| Durable Object SQLite (workspace store) | Same object, `fleet_workspace_*` tables | Canonical until a Daytona volume takes over | Hosted user with no Daytona key |
+| `.fleet/auth.sqlite` | Local SQLite | Canonical for local Better Auth | No Neon Auth and no Postgres |
+
+## Postgres `pi_*` tables
+
+Defined in `apps/web/src/lib/db/chat-postgres-schema.ts` (`CHAT_POSTGRES_SCHEMA_SQL`) and extended by 24 modules registered in `apps/web/src/lib/db/chat-migrations.ts`. Every table carries `FORCE ROW LEVEL SECURITY` and a policy keyed to the transaction setting `app.current_user_id`.
+
+| Table | Key columns | Purpose |
 | --- | --- | --- |
-| User | Auth subject id | Neon Managed Auth `sub` or local Better Auth user id |
-| Session | `sessionId` | `durable:` prefix for hosted Durable Object sessions |
-| Session file | Repository-relative path | Local JSONL under `.fleet/sessions/<userId>/` |
-| Run | `runId` | One agent turn; also used as assistant message id |
-| Tool call | `toolCallId` | Unique within a run |
-| Conversation | Durable Object conversation id | Owned by the per-user object |
-| Workspace item | Canonical repo-relative path | Normalized by `normalizeCanonicalPath` |
-| Provider row | `(user_id, provider_id)` | Provider id includes custom slugs |
+| `fleet_pi_chat_migrations` | `id`, `applied_at` | Ledger that makes numbered migrations idempotent |
+| `pi_sessions` | `id`, `user_id`, `session_file_path` (unique), `cwd`, `version`, `leaf_entry_id`, counters, `last_synced_entry_*` | One row per mirrored Pi session plus the incremental-sync watermark |
+| `pi_session_entries` | `(session_id, entry_id)`, `parent_entry_id`, `entry_type`, `role`, `raw_entry` (JSONB), `entry_timestamp` | Append-only transcript entries; the recovery source for a lost JSONL file |
+| `pi_runs` | `id`, `session_id`, `session_turn_index`, `mode`, `plan_action`, `status` | One row per streamed user turn |
+| `pi_run_events` | `(run_id, sequence)`, `event_type`, `payload` (JSONB) | Every `ChatStreamEvent` in order |
+| `pi_tool_executions` | `id`, `(run_id, tool_call_id)`, `tool_name`, `state`, `input`/`output` (JSONB), `claimed_paths` | One row per tool call, with the paths it claimed |
+| `pi_file_mutations` | `id`, `(run_id, canonical_path)`, `kind`, `before_digest`/`after_digest`, sizes | Write-only audit of workspace file changes |
+| `pi_user_providers` | `(user_id, provider_id)`, `encrypted_key`, `auth_type`, `encrypted_payload` | BYOK credentials; `auth_type` is `apiKey` or `oauth` |
+| `pi_user_settings` | `user_id`, `settings` (JSONB) | Per-user `ChatPiSettings` overlay |
+| `pi_session_tombstones` | `session_id`, `user_id`, `deleted_at` | Hides a deleted hosted session without erasing entries |
+| `pi_orphan_quarantine` | `id`, `source_table`, `source_column`, `reason`, `row_data` (JSONB) | Owner-only holding area for rows the UUID conversion could not keep |
 
-User ids are stored as `TEXT` in `pi_*` tables. The schema tests enforce that id columns remain text-compatible so legacy ids can be remapped without a type change.
+`pi_runs.status` is constrained to `in_progress`, `completed`, `errored`, `aborted`; `pi_file_mutations.kind` to `created`, `updated`, `deleted`.
 
-## Pi session JSONL
+### Relationships
 
-Local sessions are Pi JSONL files. Each line is a session entry. Entries form a tree through parent ids, which is what allows branches and plan decisions without rewriting earlier history.
+```mermaid
+erDiagram
+    pi_sessions ||--o{ pi_session_entries : "has entries"
+    pi_sessions ||--o{ pi_runs : "has runs"
+    pi_sessions ||--o{ pi_tool_executions : "has tool calls"
+    pi_runs ||--o{ pi_run_events : "has events"
+    pi_runs ||--o{ pi_tool_executions : "spawned"
+    pi_runs ||--o{ pi_file_mutations : "mutated"
+    pi_sessions ||--o| pi_session_tombstones : "hidden by"
+    pi_user_providers }o--|| pi_sessions : "owner (user_id)"
+    pi_user_settings }o--|| pi_sessions : "owner (user_id)"
 
-Session preview labels are normalized by `normalizeSessionLabel` in `packages/pi-protocol/src/session-label.ts` before display or persistence. It trims whitespace and collapses exact half-string duplication, so `"abcabc"` becomes `"abc"`. Callers are `apps/web/src/lib/pi/server-sessions.ts` (when building `firstMessage`) and `apps/web/src/lib/pi/use-chat-view.ts` (with an empty result falling back to `"Session"`). `packages/hax-design/src/lib/pi/chat-helpers.ts` re-exports it for UI code.
-
-Fields observed in the mirror schema and session code:
-
-| Field | Meaning |
-| --- | --- |
-| `id` | Entry id, unique within the session |
-| `parentId` | Previous entry id; null for the root |
-| `timestamp` | Entry time |
-| `type` | Entry type such as message, custom, or compaction |
-| `role` | `user` or `assistant` for message entries |
-| `content` | Message content or tool payload |
-| `customType` | Namespaced custom entry, for example `plan-mode` |
-| `provider` / `modelId` | Model used for an assistant message |
-| `thinkingLevel` | Thinking level for the turn |
-| `usage` | Token and cost totals when present |
-| `isError` | Error marker for failed tool results |
-
-Plan state is a custom entry with `customType: "plan-mode"`. A plan decision uses the prefix `plan-mode-decision` on its id. The tree shape means a plan approval can branch without deleting earlier messages.
-
-An invalid, outside, or missing session file starts a fresh project-scoped session rather than surfacing an error. That is a deliberate fail-open behavior for chat continuity.
-
-## Hosted Durable Object
-
-Hosted sessions use `UserPiDurable`, one SQLite-backed Durable Object addressed as `user:{userId}`. The object owns:
-
-- Conversations and their transcript entries
-- Turn gate state (active claim, queued follow-ups)
-- Conversation metadata such as title and timestamps
-- Tombstones for deleted conversations
-
-The transcript is the source of truth for hosted chat. Neon receives a projection that must never fail a turn. Deleting one hosted conversation writes a tombstone in the KV key `fleet-pi:deleted-conversations`; Pi Durable has no per-conversation delete. Deleting the account calls `ctx.storage.deleteAll()`.
-
-A turn claim is either `TurnClaim` or `{ kind: "fork" }`. A busy object returns 409 with a prompt to steer or follow up. `whenBusy` accepts `"steer"` or `"followUp"`.
-
-## Postgres tables
-
-The schema lives in `apps/web/src/lib/db/chat-postgres-schema.ts`. Every `pi_*` table uses `FORCE ROW LEVEL SECURITY` with an owner policy keyed on `app.current_user_id`.
-
-### `pi_sessions`
-
-One row per mirrored session.
-
-| Column | Type | Notes |
-| --- | --- | --- |
-| `id` | text | Primary key |
-| `user_id` | text, nullable | Owner; legacy rows can be null |
-| `session_file_path` | text, unique | Repository-relative path |
-| `cwd` | text | Project root used by the session |
-| `version` | integer | Session format version, at least 3 |
-| `parent_session_file_path` | text | Fork parent |
-| `name` | text | Display name |
-| `first_message_preview` | text | List-view excerpt |
-| `leaf_entry_id` | text | Current leaf of the entry tree |
-| `entry_count`, `message_count` | integer | Denormalized counts |
-| `created_at`, `updated_at` | timestamptz | Session times |
-| `last_synced_at`, `last_synced_entry_id`, `last_synced_entry_timestamp` | mixed | Incremental sync cursor |
-
-### `pi_session_entries`
-
-One row per JSONL entry, keyed by `(session_id, entry_id)`.
-
-The table keeps the normalized fields needed for listing and search, plus the full `raw_entry` JSONB. Cascades from `pi_sessions`. This is the only table that stores raw transcript payloads in Postgres.
-
-### `pi_runs`
-
-One row per agent turn. Columns match the provenance summary: run id, assistant message id, session turn index, mode, plan action, status, preview, error, counts, start and completion times. Cascades from `pi_sessions`.
-
-### `pi_run_events`
-
-Ordered stream events keyed by `(run_id, sequence)`. Stores event type, summary, full payload JSONB, and time. Cascades from `pi_runs`.
-
-### `pi_tool_executions`
-
-Tool calls keyed by id, linked to both session and run. Stores tool name, state, error flag, input and output JSONB, claimed paths, and first/last sequence. Cascades from session and run.
-
-### `pi_file_mutations`
-
-Path-level audit rows linked to a run. Stores canonical path, kind (`created`, `updated`, `deleted`), optional tool call and event sequence, before/after digests and sizes, summary, and time. The table is documented as write-only: aggregate counts are read, detail is not.
-
-### `pi_user_providers`
-
-Per-user provider credentials keyed by `(user_id, provider_id)`.
-
-| Column | Purpose |
-| --- | --- |
-| `encrypted_key` | AES-256-GCM ciphertext for the primary key |
-| `auth_type` | `apiKey` by default; OAuth and other types use payload |
-| `encrypted_payload` | Additional encrypted material such as OAuth tokens |
-| `updated_at` | Last write |
-
-Custom providers reuse this table. There is no separate custom-provider table.
-
-### `pi_user_settings`
-
-One row per user: `user_id`, `settings` JSONB, `updated_at`. Settings hold model selection, thinking level, enabled models, and other Pi preferences. They are not a copy of `.pi/settings.json`.
-
-### Supporting tables
-
-| Table | Purpose |
-| --- | --- |
-| `fleet_pi_chat_migrations` | Applied migration ids |
-| `pi_session_tombstones` | Deleted hosted conversations |
-| `pi_orphan_quarantine` | Ownerless legacy rows awaiting repair; owner-only access |
-
-## Local projection database
-
-`workspace-projection.sqlite` (opened by `openWorkspaceProjection`) holds two families:
-
-### Workspace index
-
-| Table | Purpose |
-| --- | --- |
-| `projects` | Workspace roots |
-| `workspace_roots` | Root metadata |
-| `workspace_items` | One row per file, with kind and digest |
-| `workspace_item_versions` | Version history per item |
-| `workspace_semantic_records` | Parsed headings, JSON keys, JSONL records |
-
-### Provenance
-
-| Table | Purpose |
-| --- | --- |
-| `provenance_sessions` | Session identity |
-| `provenance_runs` | Turn summaries |
-| `provenance_run_events` | Ordered stream events |
-| `provenance_tool_calls` | Tool inputs, outputs, claimed paths |
-| `provenance_mutations` | File mutation rows |
-
-The projection is disposable. Deleting it loses search and local provenance, not workspace content. Reindexing rebuilds the workspace tables.
-
-## Workspace manifest
-
-`agent-workspace/manifest.json` is validated by `workspaceManifestSchema`. It is not a free-form file.
-
-```json
-{
-  "version": 1,
-  "generatedBy": "fleet-pi",
-  "workspaceRoot": "agent-workspace",
-  "sections": [{ "name": "memory", "kind": "canonical", "path": "memory" }],
-  "policies": [{ "key": "AGENTS", "path": "AGENTS.md" }],
-  "scratch": {
-    "path": "scratch",
-    "temporary": true,
-    "ttlDays": 7,
-    "protectionPaths": []
-  },
-  "projection": { "path": "indexes", "canonical": false }
-}
+    pi_sessions {
+        text id PK
+        text user_id FK
+        text session_file_path UK
+        text cwd
+        text leaf_entry_id
+        text last_synced_entry_id
+    }
+    pi_session_entries {
+        text session_id PK
+        text entry_id PK
+        text parent_entry_id
+        jsonb raw_entry
+    }
+    pi_runs {
+        text id PK
+        text session_id FK
+        int session_turn_index
+        text status
+    }
+    pi_run_events {
+        text run_id PK
+        int sequence PK
+        text event_type
+        jsonb payload
+    }
+    pi_tool_executions {
+        text id PK
+        text run_id FK
+        text tool_call_id
+        text_array claimed_paths
+    }
+    pi_file_mutations {
+        text id PK
+        text run_id FK
+        text canonical_path
+        text kind
+    }
+    pi_session_tombstones {
+        text session_id PK
+        text user_id
+    }
+    pi_user_providers {
+        text user_id PK
+        text provider_id PK
+        text encrypted_key
+    }
+    pi_user_settings {
+        text user_id PK
+        jsonb settings
+    }
 ```
 
-The `sections` array is generated from `WORKSPACE_SECTION_DEFINITIONS`. Section kinds are `canonical`, `temporary`, and `projection`. The schema pins `version` to 1, `generatedBy` to `fleet-pi`, and `workspaceRoot` to `agent-workspace`. Bumping the contract requires a migration and a schema change, not an ad hoc manifest edit.
+The `user_id` foreign key is added by `apps/web/src/lib/db/chat-postgres-user-id-uuid.ts`, which converts every `pi_*` user column to `UUID` with an `ON DELETE CASCADE` reference to `neon_auth."user"(id)`. It runs on every `chat:migrate`, skips itself when nothing is pending, and quarantines rows it cannot convert.
 
-The root allowlist is `manifest.json`, `README.md`, `AGENTS.md`, `ARCHITECTURE.md`, and `index.md`. Any other root file is outside the contract.
+### Access model
 
-## Chat protocol types
+| Actor | Role | Reaches |
+| --- | --- | --- |
+| Runtime | `fleet_pi_app` (or `FLEET_PI_APP_ROLE`) | DML on every `pi_*` table except the migration ledger; `SELECT`/`INSERT` only on tombstones; `EXECUTE` on three helper functions |
+| Migrations | Owner (`neondb_owner`) | DDL, grants, policies |
+| Neon Data API | `authenticated`, `anonymous` | Nothing; grants are revoked on every migrate |
+| Quarantine | Owner only | `pi_orphan_quarantine` has RLS on, no policies, and no grants |
 
-`packages/pi-protocol/src/chat-types.ts` defines the browser-facing shapes:
+Three helper functions carry the ownership checks: `fleet_pi_check_session_owner(session_id, user_id)` returns `deleted`, `missing`, `orphan`, `owned`, or `foreign`; `fleet_pi_lookup_session_id_by_file(path)`; and `fleet_pi_current_user_uuid()`, a UUID-typed wrapper that returns NULL for a non-UUID subject so policies fail closed rather than error.
 
-- `ChatStatus`: `ready`, `submitted`, `streaming`, `error`
-- `ChatMessageRole`: `user`, `assistant`
-- `ChatMessage`: id, role, parts, timestamp, metadata
-- `ChatMessagePart`: text, error, or tool part
-- `ChatToolPart`: tool call id, name, state, input, output, error text
+```mermaid
+graph LR
+    App["fleet_pi_app"] -->|"BEGIN + set_config(app.current_user_id)"| SQL["withUserContext"]
+    SQL --> S["pi_sessions"]
+    SQL --> E["pi_session_entries"]
+    SQL --> R["pi_runs"]
+    Owner["Migration owner"] -->|DDL + GRANT| S
+    Owner --> GRANTS["fleet_pi_app grants"]
+    DataAPI["authenticated / anonymous"] -.->|revoked every migrate| S
+    FN["fleet_pi_check_session_owner"] --> T["pi_session_tombstones"]
+    FN --> S
+```
 
-`packages/pi-protocol/src/chat-protocol.ts` defines the request and stream event schemas. The stream event union is the contract the reducer consumes: `start`, `delta`, `thinking`, `tool`, `plan`, `state`, `queue`, `compaction`, `retry`, `done`, `error`.
+## SQLite projection and provenance
 
-Zod versions of the same shapes live in `packages/pi-protocol/src/chat-protocol.zod.ts` and `schemas/chat.ts`. The Zod schema is the boundary validator; the TypeScript types are the compile-time view.
+Both live in one file: `openWorkspaceProvenance` calls `openWorkspaceProjection`, so provenance tables share `agent-workspace/indexes/workspace-projection.sqlite`. `WORKSPACE_PROJECTION_SCHEMA_VERSION` is `2`. `openWorkspaceProjection` throws `WorkspaceProjectionUnavailableError` on Cloudflare, where `better-sqlite3` cannot load.
 
-## Retention
+### Projection tables
 
-| Store | Retention |
-| --- | --- |
-| Local JSONL | Until the user or operator deletes the file |
-| Local projection | Until the SQLite file is deleted |
-| Durable Object transcript | Until conversation tombstone or account deletion |
-| `pi_sessions` and children | Cascades from session deletion; `chat:purge` removes expired rows |
-| `pi_user_providers` and settings | Until account erasure |
-| Daytona volume | Until explicit volume deletion; not removed with the sandbox |
+Defined by `WORKSPACE_PROJECTION_MIGRATIONS` in `apps/web/src/lib/db/workspace-projection.ts`. Every table declares `source_of_truth = 'canonical-files'`, which is the schema's way of stating ADR-0001.
+
+| Table | Key columns | Purpose |
+| --- | --- | --- |
+| `projects` | `id`, `project_root` (unique), `workspace_root`, `display_name` | One row per project root seen |
+| `workspace_roots` | `id`, `project_id`, `workspace_root` (unique) | One row per `agent-workspace/` directory |
+| `workspace_items` | `(workspace_root_id, canonical_path)`, `category`, `parser_kind`, `current_content_hash`, `current_version_id`, `deleted_at` | Indexed file identity with soft delete |
+| `workspace_item_versions` | `(item_id, version_number)`, `content_hash`, `parser_version`, `content_text`, `metadata_json` | Immutable content snapshots |
+| `workspace_semantic_records` | `(item_version_id, stable_key)`, `record_type`, `search_text`, `sort_order` | Section- and entry-level records for search |
+| `projection_migrations` | `version`, `name`, `applied_at` | Local ledger for the two projection migrations |
+
+`category` is one of `manifest`, `memory`, `plan`, `skill`, `eval`, `artifact`, `policy`, `pi-resource`, `scratch`, `unknown`. `record_type` is one of `document`, `section`, `manifest-section`, `manifest-policy`, `json-entry`. Both are declared in `apps/web/src/lib/workspace/workspace-index-types.ts`.
+
+### Provenance tables
+
+Defined in `apps/web/src/lib/db/workspace-provenance.ts`, created lazily by `ensureWorkspaceProvenanceSchema`.
+
+| Table | Key columns | Purpose |
+| --- | --- | --- |
+| `provenance_sessions` | `session_id`, `session_file_path` | Local session registry |
+| `provenance_runs` | `id`, `(session_id, session_turn_index)`, `mode`, `plan_action`, `status`, counters | One row per turn |
+| `provenance_run_events` | `(run_id, sequence)`, `event_type`, `payload_json` | Stream events |
+| `provenance_tool_calls` | `(run_id, tool_call_id)`, `tool_name`, `is_error`, `input_json`, `output_json`, `claimed_paths_json` | Tool audit |
+| `provenance_mutations` | `(run_id, canonical_path)`, `kind`, `before_digest`, `after_digest` | File changes with content digests |
+
+`apps/web/src/lib/db/provenance-sink.ts` writes to both the SQLite store and the Postgres mirror from the same input shapes, so the schemas stay deliberately parallel even though column names differ (`payload_json` versus `payload`).
+
+## Durable Object transcript storage
+
+`apps/web/src/lib/pi/durable/user-pi-durable.ts` opens `@earendil-works/pi-durable` storage with `openDurableObjectSqliteStorage`. The schema belongs to the package, not to this repository; version 1.2.0 creates these tables.
+
+| Table | Key columns | Purpose |
+| --- | --- | --- |
+| `durable_metadata` | `singleton`, `next_id`, `next_seq` | Id and sequence allocator |
+| `record_ids` | `id`, `record_type` (`conversation`, `entry`, `task`, `submission`, `document`) | Shared id space |
+| `conversations` | `id`, `owner_conversation_id`, `owner_task_id`, `record` (JSON) | Conversation headers |
+| `entries` | `id`, `conversation_id`, `head`, `commit_seq`, `record` (JSON) | Transcript entries; `head` marks the branch tip |
+| `tasks` | `id`, `conversation_id`, `kind`, `status`, `abort_requested`, `background` | In-flight and background tasks |
+| `submissions` | `id`, `conversation_id`, `request_id`, `status` | Queued prompts |
+| `documents` | `id`, `kind`, `family`, `key_value`, `scope_kind`, `owner_id`, `retired_at` | Conversation-scoped documents |
+| `document_revisions` | `(document_id, seq)`, `kind` (`base`/`delta`), `content` | Document history |
+| `durable_schema` | `singleton`, `version` | Package-local migration version |
+
+Deletion is handled here, on top of the package. `DELETE /data` calls `ctx.storage.deleteAll()`. A single session delete writes the id into a KV entry under `fleet-pi:deleted-conversations`, which reads and listings consult; that key is the tombstone.
+
+## DO workspace store
+
+`apps/web/src/lib/pi/durable/do-workspace-store.ts` keeps a text-only workspace in the object's own SQLite for users without a Daytona key. Four tables, prefixed `fleet_workspace_`.
+
+| Table | Key columns | Purpose |
+| --- | --- | --- |
+| `fleet_workspace_files` | `path`, `content`, `origin`, `synced`, `synced_content`, `updated_at` | The workspace files. `origin` is `template`, `user`, or `fleet`; `synced_content` records what was last copied to a volume |
+| `fleet_workspace_dirs` | `path` | Explicit directories, since SQLite has no filesystem |
+| `fleet_workspace_template` | `path`, `content` | Pristine copy of the applied seed template, the basis for 3-way update checks |
+| `fleet_workspace_meta` | `key`, `value` | `template-version`, `volume-canonical`, and other state |
+
+Limits are constants: 64 KiB per file, 2 MiB total, 500 files, 500 directories, 1024 bytes per path. `DO_WORKSPACE_WRITABLE_*` defines the agent's allowlist; `DO_WORKSPACE_INTERNAL_PREFIXES` (`.fleet/`, `indexes/`) is denied to the panel. Files are text only: `.md`, `.txt`, `.json`, `.yaml`, `.yml`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> StoreOnly: hosted user without Daytona key
+    StoreOnly --> HandingOver: first sandbox turn
+    HandingOver --> VolumeCanonical: files copied or conflicts moved to .fleet/do-import
+    HandingOver --> StoreOnly: read unconfirmed, entry stays pending
+    VolumeCanonical --> StoreReadOnly: sandbox unavailable
+    VolumeCanonical --> [*]: account deletion erases the object
+```
+
+## Local auth database
+
+`apps/web/src/lib/auth/legacy-better-auth-server.ts` creates `.fleet/auth.sqlite` when neither Neon Managed Auth nor Postgres auth is configured. Path override: `AUTH_DATABASE_PATH`; default is `<repo>/.fleet/auth.sqlite`. `.fleet/` is gitignored.
+
+| Table | Key columns | Purpose |
+| --- | --- | --- |
+| `user` | `id`, `email` (unique), `emailVerified`, `name`, `image` | Local accounts |
+| `session` | `id`, `token` (unique), `expiresAt`, `userId`, `ipAddress`, `userAgent` | Browser sessions |
+| `account` | `id`, `accountId`, `providerId`, `userId`, `accessToken`, `refreshToken`, `password` | OAuth and password credentials |
+| `verification` | `id`, `identifier`, `value`, `expiresAt` | Verification and reset tokens |
+
+The four tables use camelCase column names quoted in SQL, which is Better Auth's convention. When `neon_auth."user"` exists, `AUTH_POSTGRES_POST_MIGRATE_SQL` drops the public `user`, `session`, `account`, and `verification` tables rather than leaving them beside the managed identity store.
+
+## Pi JSONL sessions
+
+Local and legacy sessions are Pi session files. Each line is one entry with a `timestamp`, an `id`, and a `raw_entry` payload. The mirror reads them through `extractPiSessionMirrorInput` and replays them through `recoverOwnedSessionFile`, which writes a user-scoped file under `/tmp/.fleet/sessions/<userId>/` on a hosted deploy. Pi owns the format; there is no schema of ours.
 
 ## Related pages
 
-- [Reference index](reference)
-- [Primitives: session and run](primitives--session-and-run)
-- [Primitives: transcript and events](primitives--transcript-and-events)
-- [Systems: session persistence](systems--session-persistence)
-- [Systems: provenance](systems--provenance)
-- [Systems: workspace system](systems--workspace-system)
+- [Configuration](reference--configuration) for the environment variables that select each store.
+- [Session persistence](systems--session-persistence) and [Durable agent runtime](systems--durable-agent-runtime) for the runtime behavior around these tables.
+- [Provenance](systems--provenance) for what the audit tables are for.
+- [Workspace store and seeding](systems--workspace-store-and-seeding) for the handover in detail.
+- [Security](security) for the RLS and grant model.

@@ -1,131 +1,95 @@
 # Getting started
 
-Fleet Pi runs as a normal pnpm workspace. You need Node.js 24.22 or newer, pnpm 11.1.3, and an LLM provider before the agent can answer.
+This page covers prerequisites, local setup, provider configuration, and the checks that prove the app works. For the fuller walkthrough see `docs/quickstart.md`.
 
 ## Prerequisites
 
-- Node.js 24.22+ (`.nvmrc` pins `24.22.2`, the version used in CI).
-- pnpm 11.1.3 via Corepack. The version is pinned in `package.json#packageManager`.
-- An LLM provider key: set one in Settings after launch, or place provider env vars in `.env`.
-- Optional: a Daytona API key if you want file and shell tools on hosted Fleet Pi, or an isolated sandbox locally.
+- Node.js 24.22.2 is pinned in `.nvmrc`; `package.json` accepts `^22.18.0 || ^24.11.0 || >=26.0.0`.
+- pnpm 11.1.3 via Corepack (`packageManager` in `package.json`).
+- An LLM provider: either a key in `.env` or a BYOK credential added in Settings after first launch.
+
+## Install and run
 
 ```zsh
-corepack enable
 git clone https://github.com/Qredence/fleet-pi.git
 cd fleet-pi
+corepack enable
 pnpm install
 cp .env.example .env
 pnpm dev
 ```
 
-Open `http://localhost:3000`.
+`pnpm dev` runs `turbo dev --filter=web`, which starts `vite dev --port 3000` in `apps/web`. Open http://localhost:3000.
 
-`apps/web/vite.config.ts` loads `.env` and then `.env.local` from the repository root, with `.env.local` taking precedence. The Vite dev server runs on port 3000.
+The Vite config loads `.env`, then `.env.local` from the repo root (`.env.local` wins). A devcontainer is available in `.devcontainer/devcontainer.json` and forwards port 3000.
 
-## Choose a model path
+## Provider options for local chat
 
-Fleet Pi does not ship a model. Pick one of these:
+| Path | Configuration | Notes |
+| --- | --- | --- |
+| Settings UI | Settings → Providers | Stored in `pi_user_providers` when a chat database is configured; encrypted with `BETTER_AUTH_SECRET` |
+| OpenAI-compatible | `OPENAI_CHAT_COMPLETIONS_API_KEY`, `_BASE_URL`, `_MODEL` | All three required. Base URL must be HTTPS except `localhost` during local dev |
+| OpenAI | `OPENAI_API_KEY` | Always sent to `https://api.openai.com/v1`; `OPENAI_BASE_URL` is ignored |
+| Google | `GEMINI_API_KEY` | Pi `google` provider |
+| Bedrock | `AWS_REGION` + static credentials or `AWS_PROFILE` | `AWS_BEARER_TOKEN_BEDROCK` for bearer-token setups |
 
-1. **Settings UI, recommended.** Start the app, open Settings › Providers, add a provider and key, then choose a model under Settings › LLM Models. Locally, provider settings persist through Pi's settings bridge.
-2. **OpenAI Chat Completions BYOK.** Set all three variables in `.env`:
+On a hosted deploy, org LLM env keys are scrubbed from the Worker process. Chat then uses the signed-in user's BYOK rows or Neon AI Gateway.
 
-   ```zsh
-   OPENAI_CHAT_COMPLETIONS_API_KEY=...
-   OPENAI_CHAT_COMPLETIONS_BASE_URL=https://your-endpoint.example/v1
-   OPENAI_CHAT_COMPLETIONS_MODEL=your-model-id
-   ```
+## First screen
 
-   The base URL must be HTTPS; `http://localhost` is allowed only in local development. A trailing `/chat/completions` is normalized away. Only the configured model id is registered, under provider `openai-chat-completions`.
-3. **A native Pi provider.** For Google Gemini, set `GEMINI_API_KEY` and use provider id `google`. Other providers such as OpenAI, Anthropic, Bedrock, Groq, Mistral, OpenRouter, and Ollama are listed in `packages/pi-protocol/src/provider-catalog.ts`.
+After `pnpm dev`, the shell loads with a floating header, an empty transcript, and the InputBar. The mode selector defaults to Agent and the model selector shows the default model once one is configured.
 
-`OPENAI_API_KEY` is not the same as the Chat Completions variables. It backs Pi's built-in `openai` provider and always points at `https://api.openai.com/v1`; `OPENAI_BASE_URL` and `OPENAI_MODEL` are ignored for that provider.
+![Fleet Pi first load](../images/web-chat.png)
 
-On a deployed instance with Neon Managed Auth, signed-in users without their own OpenAI-compatible key use the platform Neon AI Gateway models (`qwen35-122b-a10b` and `gpt-oss-120b`). Those credentials are injected from `NEON_AI_GATEWAY_*` and are not editable in Settings.
+## Verify the app works
 
-## Smoke check
+1. Open http://localhost:3000 and send `read package.json`. The agent should stream a tool card and a summary.
+2. Reload the page. The transcript should rehydrate from the session.
+3. Open Settings and confirm the model picker lists the models you configured.
+4. Optionally open the right panel and browse files under `agent-workspace/`.
+
+## Database and auth variants
+
+Local defaults need no database:
+
+- Auth falls back to Better Auth with SQLite at `.fleet/auth.sqlite` when `NEON_AUTH_BASE_URL`/`NEON_AUTH_URL` are unset.
+- Chat works anonymously.
+- The Neon mirror is skipped when `FLEET_PI_CHAT_DATABASE_URL` is unset.
+
+To approximate production locally, set `NEON_AUTH_BASE_URL`, `VITE_NEON_AUTH_URL`, and `FLEET_PI_CHAT_DATABASE_URL` (the non-owner `fleet_pi_app` role). Run migrations separately:
 
 ```zsh
-curl http://localhost:3000/api/health
+pnpm auth:migrate   # Better Auth tables; needs FLEET_PI_AUTH_MIGRATION_DATABASE_URL
+pnpm chat:migrate   # pi_* tables; needs FLEET_PI_CHAT_MIGRATION_DATABASE_URL
 ```
 
-The health route returns a small JSON payload. Then send `read package.json` in the chat UI. A Read tool card should appear and the agent should quote the file.
-
-If the composer says tools are unavailable, the workspace status emitted on the first `start` event will say either `daytona_credential_required` or `daytona_sandbox_not_ready`. See [Sandboxing](systems--sandboxing).
-
 ## Common commands
-
-Run from the repository root:
 
 | Command | What it does |
 | --- | --- |
 | `pnpm dev` | Start the web app on port 3000 |
-| `pnpm build` | Turbo build for all packages |
-| `pnpm typecheck` | TypeScript across the workspace |
-| `pnpm lint` | Oxlint for apps, packages, scripts, and `.pi/extensions` |
-| `pnpm format` | Oxfmt write pass; `pnpm format:check` is the CI gate |
-| `pnpm test` | Vitest unit tests |
+| `pnpm typecheck` | `turbo typecheck` across workspaces |
+| `pnpm lint` | `vp check --no-fmt` (Oxlint) |
+| `pnpm test` | `turbo test` (Vitest, including the Workers config) |
+| `pnpm build` | `turbo build` |
 | `pnpm e2e` | Playwright suite |
-| `pnpm syncpack` | Check dependency version consistency |
-| `pnpm knip` | Find unused files and exports |
-| `pnpm jscpd` | Duplicate-code scan |
-| `pnpm tech-debt` | Repository debt scan |
-| `pnpm guard:no-eslint-prettier` | Fail if a retired ESLint or Prettier config reappears |
+| `pnpm format` / `pnpm format:check` | Oxfmt write / CI check |
+| `pnpm syncpack` | Dependency version consistency |
+| `pnpm knip` | Unused exports and files |
 | `pnpm generate:docs` | Regenerate `docs/api.md`, `docs/architecture.md`, `docs/project-structure.md` |
-| `pnpm validate-agents-md` | Verify commands documented in `AGENTS.md` still run |
+| `pnpm generate:openapi` | Regenerate `apps/web/openapi.json` |
 
-For a single workspace package, use `pnpm --filter <workspace> <script>`, for example `pnpm --filter web test`.
+## Optional: Daytona sandbox
 
-## Project layout after install
-
-- `.pi/settings.json` points Pi at workspace-native resources. It ships no provider or model choice.
-- `agent-workspace/` is created or completed on first use. Existing files are never overwritten.
-- Pi JSONL sessions are stored under `.fleet/sessions` locally. The directory is resolved by `apps/web/src/lib/pi/server-sessions.ts`.
-- `agent-workspace/indexes/` holds projection data and can be regenerated.
-
-## Local auth modes
-
-| Condition | Behavior |
-| --- | --- |
-| No Neon Auth URL, not a hosted deployment | Anonymous local chat and workspace access |
-| `NEON_AUTH_BASE_URL` or `NEON_AUTH_URL` set | Neon Managed Auth through the same-origin `/api/auth` proxy |
-| Database-backed local setup | Better Auth with SQLite under `.fleet/auth.sqlite` |
-| `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH=1` | Force auth even in local mode |
-
-`BETTER_AUTH_SECRET` is still required on hosted deployments for BYOK encryption, even when Neon Managed Auth handles sign-in. See [Authentication and tenancy](systems--auth-and-tenancy).
-
-## Running the hosted stack
-
-The full path needs a Neon project and Cloudflare account:
-
-```zsh
-neon link
-neon checkout main
-pnpm neon:deploy
-pnpm auth:migrate
-pnpm chat:migrate
-pnpm neon:env-pull
-pnpm --filter web build:cloudflare
-pnpm verify-deployment-readiness
-pnpm --filter web deploy:cloudflare
-```
-
-`pnpm neon:deploy` provisions services; it does not run the two migrations. `pnpm chat:migrate` needs `FLEET_PI_CHAT_MIGRATION_DATABASE_URL` for owner-level schema changes. Details are in [Deployment](deployment) and the release gate runbook referenced there.
+Add a Daytona API key in Settings → Providers → Daytona. Chat tools then run inside a per-user sandbox with a volume named `fleet-pi-ws-{userId}` mounted at `/home/daytona/agent-workspace`. Without a key, tools run against the local project and `agent-workspace/`. See [Sandboxing](systems--sandboxing).
 
 ## Troubleshooting first run
 
-**Chat returns 401.** Auth is required because a Neon Auth URL or hosted deployment is configured. Sign in, or unset the Neon Auth variables for local anonymous use.
+| Symptom | Likely cause |
+| --- | --- |
+| Chat returns 400 "Choose a model in Settings" | Hosted mode with no default model resolved for the user |
+| Chat returns 401 on hosted | Signed out, or session id not owned by the user |
+| `pi` CLI reports tool conflicts | Global `@daytona/pi` package collides with `.pi/extensions/daytona-sandbox.ts`; remove it while working in this repo |
+| Wrong project root | Set `FLEET_PI_REPO_ROOT`; otherwise `findRepoRoot` walks up for `pnpm-workspace.yaml` |
 
-**No models in the picker.** Settings has no configured provider, or `enabledModels` is an empty array. An empty array means deny-all by design.
-
-**Model responds but file tools are missing.** On hosted, add a Daytona key in Settings › Providers. Locally, tools use the repository filesystem directly.
-
-**Port 3000 is busy.** Stop the other process or run `pnpm --filter web dev -- --port <port>`.
-
-**A session looks empty after a cold start.** Hosted sessions live in the Durable Object; local JSONL sessions may be recovered from the Neon mirror. See [Session persistence](systems--session-persistence).
-
-## Related pages
-
-- [Architecture](overview--architecture)
-- [Glossary](overview--glossary)
-- [Testing](how-to-contribute--testing)
-- [Configuration reference](reference--configuration)
+Next: [Architecture](overview--architecture) · [Glossary](overview--glossary) · [Development workflow](how-to-contribute--development-workflow)

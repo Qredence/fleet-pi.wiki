@@ -2,275 +2,116 @@
 
 Active contributors: Zachary Bensalem
 
+Fleet Pi reaches the network through a small, auditable set of tools: a `web_fetch` extension, the `pi-web-access` skill bundle for search and content extraction, a vendored `subagent` extension that spawns isolated agents, and hosted HTTPS MCP servers. Every outbound URL is validated against private-network ranges before a socket opens.
+
 ## Purpose
 
-Fleet Pi gives the coding agent two kinds of reach beyond the repository:
-external web tools for search and page extraction, and a `subagent` tool for
-delegating bounded reasoning or code changes to isolated Pi processes. Both are
-Pi extensions, not web-app routes. The browser only renders the tool call and
-its output; the extension executes it inside the Pi session.
-
-Web access is split into several tools so the agent can prefer research search
-over raw fetching. Subagents are split into three fixed roles so delegation has
-predictable tools, models, and output shapes.
+- Give the agent a single-URL read tool that cannot reach `localhost`, a private range, or a cloud metadata endpoint.
+- Delegate recon, research, and code changes to subagents with their own tool lists and models.
+- Expose HTTPS MCP servers to hosted turns without a shell-based extension pack.
+- Keep tool policy in one place so mode allowlists are easy to reason about.
 
 ## Key abstractions
 
-| Abstraction | Role |
-| --- | --- |
-| `web_search` | Synthesized web answer with citations; provider-selected |
-| `fetch_content` | Readable extraction for URLs, GitHub repos, YouTube, PDFs, and videos |
-| `code_search` | Code and API-reference search through Exa MCP |
-| `get_search_content` | Retrieve full stored content from an earlier search or fetch |
-| `web_fetch` | Built-in single-URL text fetch with strict URL validation |
-| `subagent` | Delegate a task to `scout`, `researcher`, or `worker` in an isolated process |
-| Safe bash | Worker-only shell wrapper that blocks dangerous command patterns |
-| Tool part | The `ChatMessagePart` that carries tool input and output into the UI |
-
-## Tool and mode table
-
-The authoritative local allowlist is
-`MODE_TOOL_CATALOG` in `apps/web/src/lib/pi/mode-context-prompts.ts`.
-
-| Tool | Plan | Agent | Harness | Implementation |
-| --- | --- | --- | --- | --- |
-| `web_search` | Yes | Yes | Yes | `npm:pi-web-access` package |
-| `code_search` | Yes | Yes | Yes | `npm:pi-web-access` package |
-| `get_search_content` | Yes | Yes | Yes | `npm:pi-web-access` package |
-| `fetch_content` | No | Yes | Yes | `npm:pi-web-access` package |
-| `web_fetch` | No | Yes | Yes | `.pi/extensions/web-fetch.ts` |
-| `subagent` | No | Yes | No | `.pi/extensions/vendor/subagents/index.ts` |
-
-`fetch_content` is excluded from Plan mode because it can clone GitHub
-repositories into `/tmp/pi-github-repos`, which is a side effect inconsistent
-with Plan mode's read-only contract. `subagent` is Agent-only because it can
-spawn workers with write and edit tools. Mode boundaries and plan execution are
-described in [modes-and-plan-mode](features--modes-and-plan-mode).
+| Name | Defined in | Meaning |
+| --- | --- | --- |
+| `web_fetch` | `.pi/extensions/web-fetch.ts` | Tool: fetch one public HTTPS URL as text, default 100,000 bytes, 15 s timeout |
+| `validatePublicHttpsUrl(url, label)` | `.pi/extensions/lib/url-security.ts` | Rejects non-HTTPS, blocked hostnames, and private resolutions; returns parsed URL plus addresses |
+| `fetchPublicHttpsUrl(url, label, init)` | same file | Fetches through a dispatcher pinned to the validated address |
+| `isPrivateNetworkAddress(address)` | same file | IPv4 and IPv6 private-range check, including IPv4-mapped IPv6 |
+| `subagent` | `.pi/extensions/vendor/subagents/index.ts` | Tool: run one agent or several in parallel |
+| `DEFAULT_MAX_CONCURRENCY` | same file | 4; overridable through a `config.json` beside `.pi/extensions/vendor/subagents/index.ts`, key `maxConcurrency` |
+| `safe_bash` | `.pi/extensions/vendor/subagents/tools/safe-bash.ts` | Worker bash wrapper with a dangerous-pattern list |
+| `assertHttpsMcpServer(server)` | `apps/web/src/lib/pi/durable/durable-mcp.ts` | HTTPS-only, public-host-only, non-empty name |
+| `hostedMcpToolName(server, tool)` | same file | `server_tool` with non-alphanumerics replaced by `_` |
 
 ## How it works
 
-### Web search
+### web_fetch
 
-`web_search` is registered by the `pi-web-access` package listed in
-`.pi/settings.json`. It returns an AI-synthesized answer with source citations.
-The package supports several providers (OpenAI, Brave, Parallel, Tavily, Exa,
-Perplexity, and Gemini) and auto-selects based on available credentials. Its
-documented selection order starts with OpenAI when suitable, then Exa, Brave,
-Parallel, Tavily, Perplexity, Gemini API, and Gemini Web. The workspace tool
-policy describes the common zero-config fallback as Exa, then Perplexity, then
-Gemini.
+The tool description is the contract: public HTTPS URLs only, GitHub blob URLs rewritten to raw content, text responses only, private and internal addresses blocked. `rewriteUrl` matches `https?://github.com/<owner>/<repo>/blob/<branch>/<path>` and rewrites it to `raw.githubusercontent.com`, which is why `http://` is accepted for that one host.
 
-Queries may be passed as a list of angles so each angle gets its own synthesized
-answer. With `includeContent`, full page content is fetched in the background.
-Results are stored for the session and can be opened with `get_search_content`.
-Search can also open the interactive browser curator unless `workflow` is set to
-`none` or `auto-summary`.
+The request carries `User-Agent: fleet-pi-agent/1.0` and a `FETCH_TIMEOUT_MS` of 15,000 ms combined with the tool's abort signal through `AbortSignal.any`. Failures return `isError: true` with a `Fetch error: <message>` line rather than throwing. Content gating happens in three stages: `isTextContentType` accepts only `text/*` and `application/json`; a `content-length` header more than ten times the limit is rejected before the body is read; and the body streams through a reader that stops at `limit` bytes and appends `[Truncated: showed N of M+ bytes]`. The `details` object records `url`, `finalUrl`, `contentType`, `bytes`, and `truncated`. `maxBytes` is optional, so a caller can raise the ceiling but not remove the streaming guard.
 
-### Content fetching
+### SSRF defenses
 
-`fetch_content` accepts one or more URLs and extracts readable Markdown. It
-handles:
+`validatePublicHttpsUrl` is a two-stage check. First it requires `https:` and tests the hostname against `BLOCKED_HOSTNAME_RE`, covering `localhost`, `*.localhost`, `127.`, `0.`, `10.`, `172.16`–`172.31`, `192.168.`, `169.254.` (link-local and cloud metadata), `::1`, and `fc`/`fd` prefixes. Second it resolves every address with `dns.lookup({ all: true, order: "verbatim" })` and rejects the URL if any address is private under `isPrivateNetworkAddress`.
 
-- general web pages, with fallback extraction for pages that block bots or fail
-  Readability parsing
-- GitHub repository contents, cloned locally
-- YouTube transcripts and video understanding
-- PDFs
-- local video files, with frame extraction by timestamp, range, or sampling
+That second stage exists because a hostname can pass a string check and still resolve into a private range. `isPrivateNetworkAddress` unwraps IPv4-mapped IPv6 (`::ffff:a.b.c.d`), checks IPv4 `0/8`, `10/8`, `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, carrier-grade NAT `100.64/10`, and benchmarking `198.18/15`, and checks IPv6 `::`, `::1`, `fc`/`fd`, and `fe8`–`feb`.
 
-For YouTube and video input, passing the user's specific question as `prompt`
-focuses the analysis. Extracted content is stored and can be retrieved with
-`get_search_content`. The tool is wider than `web_fetch` and has local
-side effects, which is why the mode allowlists differ.
-
-### Code search
-
-`code_search` uses Exa MCP and needs no API key. It targets code examples, API
-references, and library documentation rather than general research prose. The
-workspace tool policy recommends it when the task is "show me how this API is
-used" rather than "summarize this topic."
-
-### Built-in `web_fetch`
-
-`.pi/extensions/web-fetch.ts` registers a narrow single-URL tool:
-
-- Accepts HTTPS, plus HTTP for rewritten GitHub raw URLs.
-- Rewrites `https://github.com/<owner>/<repo>/blob/<branch>/<path>` to
-  `raw.githubusercontent.com`.
-- Rejects non-text content; only `text/*` and `application/json` are returned.
-- Defaults to 100,000 bytes, checks `content-length` early, and truncates the
-  streamed body at the limit with a marker.
-- Uses a 15-second timeout combined with the caller's abort signal.
-- Sends a `fleet-pi-agent/1.0` user agent.
-- Returns structured details: original URL, final URL, content type, byte count,
-  and truncation flag.
-
-The vendored `web-fetch` entry at
-`.pi/extensions/vendor/web-fetch/index.ts` is only a re-export of this built-in
-extension, so there is one implementation to maintain.
-
-### URL security and private-host blocking
-
-Both web layers validate destinations before network access.
-
-The built-in fetcher in `.pi/extensions/lib/url-security.ts`:
-
-1. Requires `https://`.
-2. Rejects blocked hostnames with a regular expression covering `localhost`,
-   `*.localhost`, `127.*`, `0.*`, `10.*`, `172.16/12`, `192.168.*`, `169.254.*`,
-   `::1`, and IPv6 `fc`/`fd` prefixes.
-3. Resolves every address for the hostname with DNS `all: true`.
-4. Rejects private IPv4 ranges including `10/8`, `127/8`, `169.254/16`,
-   `172.16/12`, `192.168/16`, `100.64/10` carrier-grade NAT, and the
-   `198.18/15` benchmark range, plus private and link-local IPv6.
-5. Fetches through an `undici` dispatcher pinned to the validated address. TLS
-   SNI and certificate validation still use the original hostname, but a second
-   DNS lookup cannot rebind the connection to a private address.
-6. Sets `redirect: "error"` so a redirect cannot bypass validation.
-7. Caches up to 100 dispatchers and closes the oldest when the cache is full.
-
-The `pi-web-access` package has its own `ssrf-protection.ts` with the same
-public-address intent. It accepts HTTP and HTTPS, blocks `localhost`, resolves
-all addresses, checks private and reserved ranges, follows at most five
-redirects while revalidating each hop, and supports an explicit `ssrf.allowRanges`
-CIDR exemption for TUN or fake-IP proxy setups. The exemption is opt-in and
-invalid CIDR entries throw rather than fail open.
+`fetchPublicHttpsUrl` closes the rebinding gap: it pins an `undici` `Agent` whose `lookup` always returns the address already validated, so a second resolution cannot swap in a private address between check and connect. The hostname stays in the URL so TLS SNI and certificate validation still apply, `redirect: "error"` blocks a redirect into a blocked host, and the dispatcher cache is capped at `MAX_DISPATCHERS = 100` with oldest-first eviction. The same helpers back custom provider base URLs through `assertSafeCustomProviderBaseUrl` and `assertSafeOpenAiCompatibleBaseUrl` in `apps/web/src/lib/pi/runtime/openai-chat-completions-url.ts`, covered by `apps/web/src/lib/pi/__tests__/url-security.test.ts`.
 
 ### Subagents
 
-The vendored `subagents` extension registers one `subagent` tool with three
-agents. It is upstream code refreshed from the source recorded in
-`.pi/extensions/vendor/subagents/UPSTREAM.md`.
+`subagent` loads definitions from the frontmatter of `.pi/extensions/vendor/subagents/agents/*.md`, each declaring `name`, `description`, `tools`, and `model`:
 
-| Agent | Tools | Default model | Purpose |
+| Agent | Tools | Model | Purpose |
 | --- | --- | --- | --- |
-| `scout` | `read`, `grep`, `find`, `ls` | `anthropic/claude-haiku-4-5` | Fast codebase reconnaissance and structured findings |
-| `researcher` | `web_search`, `web_fetch` | `anthropic/claude-sonnet-4-6` | Web research and a sourced brief |
-| `worker` | `read`, `write`, `edit`, `safe_bash` | `anthropic/claude-sonnet-4-6` | Isolated code changes and verification |
+| `scout` | `read`, `grep`, `find`, `ls` | `anthropic/claude-haiku-4-5` | Fast codebase recon |
+| `researcher` | `web_search`, `web_fetch` | `anthropic/claude-sonnet-4-6` | Web research and synthesis |
+| `worker` | `read`, `write`, `edit`, `safe_bash` | `anthropic/claude-sonnet-4-6` | Code changes |
 
-Call shapes:
+The tool runs single mode (`{ agent, task }`) or parallel mode capped by `maxConcurrency` (default 4). Each run spawns a child process, streams progress events (current tool, recent tools, tool count, tokens, duration), and returns text only: there is no file handoff, and subagents carry no conversation context, so the task must include everything.
 
-- Single: `{ "agent": "scout", "task": "Map the auth layer" }`
-- Parallel: `{ "tasks": [{ "agent": "scout", "task": "..." }, { "agent": "researcher", "task": "..." }] }`
+`safe_bash` wraps `createBashTool` and rejects commands matching `DANGEROUS_PATTERNS`: recursive `rm` against `/` or `~`, `sudo`, `mkfs`, `dd if=`, fork bombs, writes to `/dev/sd*`, `chmod 777 /`, `chown root`, `curl | sh`, `wget | sh`, `shutdown`, `reboot`, `init 0`, `kill -9 1`, and `killall`. Both vendored extensions carry an `UPSTREAM.md` naming source repo and commit.
 
-The default concurrency cap is four and can be changed with `config.json` next
-to the extension entry (`maxConcurrency`). Each subagent runs as a separate
-`pi` process with no inherited conversation context, so the task description
-must carry all needed background. Output is verbal only; there is no file
-handoff between parent and child. Each result is truncated with the SDK's
-default line and byte limits.
+### Hosted MCP
 
-Agents are Markdown files with frontmatter (`name`, `description`, `tools`,
-`model`) and a body used as the system prompt. Other extensions can register
-agents at runtime through the `globalThis.__pi_subagents` bridge, and custom
-tools must be mapped in `CUSTOM_TOOL_EXTENSIONS` so the child process loads the
-right extension.
+`apps/web/src/lib/pi/durable/durable-mcp.ts` validates MCP servers before a hosted turn uses them. `assertHttpsMcpServer` requires a parseable `https:` URL, runs `assertSafeCustomProviderBaseUrl` so loopback and private hosts are refused, and requires a non-empty name. `hostedMcpToolName` flattens `server` and `tool` into `server_tool`, so a tool name is stable and safe for the model to reference.
 
-`safe_bash` wraps the built-in bash tool with pattern blocking for `rm` against
-root or home, `sudo`, `mkfs`, `dd if=`, fork bombs, writes to raw devices,
-`chmod 777 /`, `chown root`, `curl | sh`, `wget | sh`, `shutdown`, `reboot`,
-`init 0`, `kill -9 1`, and `killall`. This is a guardrail, not a sandbox. The
-worker still needs the same filesystem boundaries as any other Pi tool.
+Hosted turns receive `mcpServers` in the Durable Object request body built by `streamHostedAgentTurn` in `apps/web/src/lib/pi/durable/hosted-agent-turn.ts`, alongside `extensions` and `codemode`. Only bundled extensions are honored: `selectHostedExtensions` in `packages/pi-protocol/src/hosted-resources.ts` filters a requested list against `BUNDLED_HOSTED_EXTENSIONS` (`hosted-sandbox`, `workspace-context`, `workspace-status`) and reports the rest as unavailable, so vendored TUI bundles never load on the hosted path.
 
-### Output handling in tool cards
-
-Tool calls and results arrive as message parts. The Fleet Pi chat surface
-dispatches them in the hax-design `ToolRenderer`:
-
-- `WebSearch` parts use the collapsible `SearchTool` with a search variant.
-- `WebFetch` parts use the generic tool row, titled "Fetched" with the hostname
-  as detail.
-- `Bash` parts use the specialized bash card; edit and write parts use the edit
-  card with diff stats.
-- `Task` and `Agent` parts use a `ToolGroup` that can nest child tool calls.
-- `fetch_content`, `code_search`, `get_search_content`, and `subagent` have no
-  registry entry in the generic map. They fall back to a `GenericTool` row that
-  shows the tool name. The product shell adds custom renderers only for
-  `project_inventory`, `workspace_index`, and `resource_install`.
-
-Tool output is not duplicated into memory or artifacts. Long search pages stay
-in the web-access session store until `get_search_content` retrieves them, and
-subagent output returns as a tool result in the parent transcript.
+### How tools enter a mode allowlist
 
 ```mermaid
-flowchart LR
-    Mode["Mode context"] --> Allow{"Tool in allowlist?"}
-    Allow -->|"no"| Skip["Tool unavailable"]
-    Allow -->|"yes"| Call["Pi tool call"]
-    Call --> Search["web_search / code_search"]
-    Call --> Fetch["fetch_content / web_fetch"]
-    Call --> Sub["subagent process"]
-    Search --> Store["Session search store"]
-    Store --> Get["get_search_content"]
-    Fetch --> URL["URL validation and SSRF guard"]
-    Sub --> Roles["scout / researcher / worker"]
-    Roles --> Result["Verbal output, truncated"]
-    URL --> Part["Tool result part"]
-    Search --> Part
-    Get --> Part
-    Result --> Part
-    Part --> Card["Tool card in transcript"]
+graph TD
+    Ext["Extension registers tool"] --> Catalog["MODE_TOOL_CATALOG"]
+    Catalog --> Agent["NORMAL_MODE_TOOLS"]
+    Catalog --> Plan["PLAN_MODE_TOOLS"]
+    Catalog --> Harness["HARNESS_MODE_TOOLS"]
+    Agent --> Allow["CHAT_TOOL_ALLOWLIST"]
+    Allow --> Runtime["createAgentSessionFromServices(tools)"]
+    Runtime --> Active["setActiveToolsForState"]
+    Plan --> Active
+    Harness --> Active
+    Active --> Call["Tool call"]
+    Call --> Policy["tool_call hook + command-policy"]
 ```
+
+Registering a tool is not enough to expose it. `MODE_TOOL_CATALOG` decides which modes see it, `CHAT_TOOL_ALLOWLIST` in `apps/web/src/lib/pi/plan-mode.ts` whether the runtime is built with it, and `setActiveToolsForState` what is active this turn. Plan blocks `edit`, `write`, `subagent`, `fetch_content`, `web_fetch`, and `resource_install` but keeps `web_search`, `code_search`, and `get_search_content` because those are read-only. Harness keeps `web_fetch` and `workspace_write` and still blocks `edit` and `write`.
 
 ## Integration points
 
-- `.pi/settings.json` loads `npm:pi-web-access` alongside the other Pi packages.
-  Workspace-installed resources use `resource_install`; see
-  [extensions](systems--extensions).
-- `apps/web/src/lib/pi/mode-context-prompts.ts` publishes the per-mode tool
-  allowlists and appends them to the mode prompt.
-- `apps/web/src/lib/pi/plan-mode.ts` and `command-policy.ts` enforce Plan mode's
-  read-only behavior. The web allowlist is the first gate, not the only one.
-- `packages/hax-design/src/components/agent-elements/tools/tool-renderer.tsx`
-  chooses tool cards from part type.
-- `packages/hax-design/src/components/fleet-pi/pi/tool-renderers.tsx` adds the
-  Fleet Pi workspace tool renderers.
-- Subagent output is a normal tool result; no web route, database table, or
-  workspace file is involved.
+| Direction | Interface |
+| --- | --- |
+| Mode gating | `MODE_TOOL_CATALOG` in `apps/web/src/lib/pi/mode-context-prompts.ts`; `CHAT_TOOL_ALLOWLIST` in `apps/web/src/lib/pi/plan-mode.ts` |
+| Hosted turn | `mcpServers`, `extensions`, `codemode` in the `/agent` body from `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` |
+| Bundled extension filter | `selectHostedExtensions` in `packages/pi-protocol/src/hosted-resources.ts` |
+| Provider base URL checks | `apps/web/src/lib/pi/runtime/openai-chat-completions-url.ts` |
+| Settings | `mcpServers` and `extensions` fields on `ChatPiSettings` in `packages/pi-protocol/src/chat-protocol.ts` |
+
+## Entry points for modification
+
+| Change | File |
+| --- | --- |
+| Change fetch limits or timeout | `DEFAULT_MAX_BYTES`, `FETCH_TIMEOUT_MS` in `.pi/extensions/web-fetch.ts` |
+| Change blocked ranges | `.pi/extensions/lib/url-security.ts` |
+| Add a subagent | a new `.pi/extensions/vendor/subagents/agents/<name>.md` definition |
+| Change concurrency | a `config.json` beside `.pi/extensions/vendor/subagents/index.ts`, key `maxConcurrency` |
+| Add a dangerous pattern | `.pi/extensions/vendor/subagents/tools/safe-bash.ts` |
+| Change MCP validation | `apps/web/src/lib/pi/durable/durable-mcp.ts` |
+| Expose a tool in a new mode | `MODE_TOOL_CATALOG` |
 
 ## Key source files
 
 | File | Role |
 | --- | --- |
-| `.pi/settings.json` | Pi package list, including `npm:pi-web-access` |
-| `.pi/extensions/web-fetch.ts` | Built-in `web_fetch` tool |
-| `.pi/extensions/lib/url-security.ts` | HTTPS enforcement, DNS checks, pinned fetch, private-address blocking |
-| `.pi/extensions/vendor/web-fetch/index.ts` | Re-export of the built-in fetcher |
-| `.pi/extensions/vendor/subagents/index.ts` | `subagent` tool, process spawning, agent registry, concurrency |
-| `.pi/extensions/vendor/subagents/agents/scout.md` | Scout role and output format |
-| `.pi/extensions/vendor/subagents/agents/researcher.md` | Researcher role and output format |
-| `.pi/extensions/vendor/subagents/agents/worker.md` | Worker role and output format |
-| `.pi/extensions/vendor/subagents/tools/safe-bash.ts` | Dangerous-command blocking for workers |
-| `.pi/extensions/vendor/subagents/UPSTREAM.md` | Vendored source and commit |
-| `.pi/npm/node_modules/pi-web-access/index.ts` | Search and content tool registration |
-| `.pi/npm/node_modules/pi-web-access/ssrf-protection.ts` | URL validation and redirect handling for web access |
-| `apps/web/src/lib/pi/mode-context-prompts.ts` | Mode tool catalog |
-| `packages/hax-design/src/components/agent-elements/tools/tool-registry.ts` | Tool titles, icons, and variants |
-| `packages/hax-design/src/components/agent-elements/tools/tool-renderer.tsx` | Tool card dispatch and fallback |
-| `packages/hax-design/src/components/agent-elements/utils/tool-adapters.ts` | Search-variant mapping and tool detail extraction |
+| `.pi/extensions/web-fetch.ts` | `web_fetch` tool |
+| `.pi/extensions/lib/url-security.ts` | URL validation and pinned fetch |
+| `.pi/extensions/vendor/web-fetch/index.ts` | Re-export for the vendored loader |
+| `.pi/extensions/vendor/subagents/index.ts` | `subagent` tool |
+| `.pi/extensions/vendor/subagents/tools/safe-bash.ts` | `safe_bash` |
+| `apps/web/src/lib/pi/durable/durable-mcp.ts` | Hosted MCP validation |
+| `apps/web/src/lib/pi/__tests__/url-security.test.ts` | Loopback and metadata rejection tests |
 
-## Entry points for modification
-
-- Add or remove a mode permission in
-  `apps/web/src/lib/pi/mode-context-prompts.ts`; keep Plan mode read-only.
-- Change built-in fetch limits, timeouts, or content-type rules in
-  `.pi/extensions/web-fetch.ts`.
-- Change URL validation in `.pi/extensions/lib/url-security.ts`; keep the pinned
-  dispatcher and redirect rejection.
-- Change subagent roles in
-  `.pi/extensions/vendor/subagents/agents/*.md`, and refresh the vendored copy
-  through `UPSTREAM.md` rather than editing upstream files ad hoc.
-- Change worker command blocking in
-  `.pi/extensions/vendor/subagents/tools/safe-bash.ts`.
-- Add a dedicated tool card in
-  `packages/hax-design/src/components/agent-elements/tools/` and register it in
-  `tool-registry.ts` or `tool-renderer.tsx`.
-
-## Related links
-
-- [Extensions](systems--extensions)
-- [Modes and plan mode](features--modes-and-plan-mode)
-- [Chat](features--chat)
-- [Agent elements](packages--hax-design--agent-elements)
-- [Sandboxing](systems--sandboxing)
-- [Security](security)
+Related: [Features](features) · [Chat](features--chat) · [Modes and plan mode](features--modes-and-plan-mode) · [Extensions](systems--extensions) · [Sandboxing](systems--sandboxing) · [Auth and tenancy](systems--auth-and-tenancy)

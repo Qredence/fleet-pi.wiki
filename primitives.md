@@ -2,63 +2,86 @@
 
 Active contributors: Zachary Bensalem
 
-These are the domain objects that appear across the app, the runtime, the UI, and the database. Each has one canonical definition and a small number of representations.
+Primitives are the concepts every other page is built from, in four pages. A session is the durable identity and a run is one streamed turn. A transcript is the message structure plus the event union that mutates it. An agent workspace is the on-disk contract the agent reads and writes. A provider and model pair is what actually answers.
 
-| Object | Definition | Canonical store | Primary types |
+## Purpose
+
+Each primitive page answers three questions: what is the canonical shape, who owns its lifecycle, and what breaks when it changes. The pages are deliberately narrower than the system pages: a system page explains how a subsystem works end to end, a primitive page fixes the vocabulary.
+
+## The four primitives
+
+| Primitive | Canonical shape | Owner | Page |
 | --- | --- | --- | --- |
-| Session | A persisted conversation identified by a session file and id, or a `durable:` id | Pi JSONL locally, `UserPiDurable` hosted | `ChatSessionMetadata`, `ChatSessionInfo`, `durableSessionId` |
-| Run | One streamed execution of a turn | `pi_runs` and the JSONL entries | `ChatRunStopReason`, run records |
-| Transcript | The ordered messages and parts of a conversation | JSONL or Durable Object SQLite | `ChatMessage`, `ChatMessagePart` |
-| Event | A frame emitted while a run is in progress | NDJSON stream, `pi_run_events` | `ChatStreamEvent` |
-| Agent workspace | The durable adaptive-state directory and its contract | `agent-workspace/` files | `WorkspaceManifest`, `WorkspaceSectionDefinition` |
-| Provider | A model backend and its credentials | `pi_user_providers`, settings, env | `PiProviderCredentialEntry`, `ChatProviderInfo` |
-| Model | A selectable model with a provider, id, and thinking level | Pi `ModelRegistry` and settings | `ChatModelInfo`, `ChatModelSelection` |
+| Session and run | `sessionFile` + `sessionId`, or `durable:` id; one run per streamed turn | `apps/web/src/lib/pi/server-runtime.ts`, `apps/web/src/lib/pi/durable/durable-session.ts` | [Session and run](primitives--session-and-run) |
+| Transcript and events | `ChatMessage` with `ChatMessagePart[]`; `ChatStreamEvent` union | `packages/pi-protocol/src/chat-types.ts`, `packages/pi-protocol/src/chat-protocol.ts` | [Transcript and events](primitives--transcript-and-events) |
+| Agent workspace contract | Sections, kinds, manifest, mutation tiers, `.fleet` state paths | `apps/web/src/lib/workspace/workspace-contract.ts` | [Agent workspace contract](primitives--agent-workspace-contract) |
+| Provider and model | Provider id, model selection, `enabledModels`, credential bundle | `packages/pi-protocol/src/provider-catalog.ts`, `apps/web/src/lib/pi/runtime/model-catalog.ts` | [Provider and model](primitives--provider-and-model) |
 
-## How the objects relate
+## How it works
 
 ```mermaid
 graph TD
-    Workspace[Agent workspace] --> Session[Session]
-    Session --> Run[Run]
-    Run --> Event[Event]
-    Event --> Transcript[Transcript]
-    Session --> Transcript
-    Provider[Provider] --> Model[Model]
-    Model --> Run
-    Run --> Workspace
+    Session["Session identity"]
+    Run["Run (one turn)"]
+    Event["ChatStreamEvent"]
+    Msg["ChatMessage parts"]
+    Provider["Provider and model"]
+    Workspace["Agent workspace"]
+    Session --> Run
+    Provider --> Run
+    Workspace --> Run
+    Run --> Event
+    Event --> Msg
+    Msg --> Session
 ```
 
-A provider and model select the agent. A prompt starts a run. The run emits events, and the final event carries the persisted message. The session groups runs. The workspace is both an input (memory, skills) and an output (plans, artifacts, installed resources).
+A run needs a session to persist into, a provider and model to answer, and a workspace to read and write. It emits events, and events build the transcript the browser renders. The transcript is addressed by the session identity, which is why reloading a page can restore it.
 
-## Canonical versus derived
+## Reading order
 
-The project distinguishes three kinds of state:
+1. [Session and run](primitives--session-and-run) for identity and lifetime.
+2. [Transcript and events](primitives--transcript-and-events) for the wire shape.
+3. [Agent workspace contract](primitives--agent-workspace-contract) for what the agent may touch.
+4. [Provider and model](primitives--provider-and-model) for how a model gets chosen.
 
-- **Canonical:** files the team reviews and reverts. `agent-workspace/` and, locally, the Pi JSONL transcript.
-- **Projection:** derived query data. The Neon `pi_*` mirror, `agent-workspace/indexes/`, and browser caches.
-- **Transient:** in-memory runtimes, pending questions, queue state, and stream buffers.
+## Invariants worth knowing
 
-A projection may be rebuilt. A transient object may disappear. Only canonical state must survive.
+- **A session id alone is enough to reuse a runtime.** `sessionFile` narrows which file, but the registry keys on the session. See [Session and run](primitives--session-and-run).
+- **`durable:` ids never touch the filesystem.** `isDurableSessionId` in `apps/web/src/lib/pi/durable/durable-session.ts` gates every branch.
+- **Every request ends with a `done` frame.** `sendTerminalFrame` forces it even on error.
+- **The workspace root is allowlisted, not assumed.** `apps/web/src/lib/workspace/workspace-contract.ts` lists sections and kinds; the server resolves paths against them.
+- **`enabledModels: []` means deny-all.** Not "use everything".
+- **Reasoning effort is part of the model selection**, not a separate call parameter surface.
 
-On Cloudflare, the transcript moves from the filesystem to the Durable Object. That object is canonical for hosted sessions, while Neon remains a projection. This is the explicit exception recorded in `docs/adr/0004-user-controlled-transcript-deletion.md`.
+## Integration points
 
-## Where each object is defined
+| Need | Page |
+| --- | --- |
+| How the local runtime works | [Chat runtime](systems--chat-runtime) |
+| How the hosted runtime works | [Durable agent runtime](systems--durable-agent-runtime) |
+| How sessions persist | [Session persistence](systems--session-persistence) |
+| How the workspace is seeded | [Workspace store and seeding](systems--workspace-store-and-seeding) |
+| How the app wires it together | [Web app](apps--web) |
+| Wire-level detail | [Pi protocol](packages--pi-protocol) |
+| Vocabulary | [Glossary](overview--glossary) |
 
-Transcript and tool shapes have exactly one definition: `ChatMessage`, `ChatMessagePart`, and `ChatToolPart` come from `packages/pi-protocol/src/chat-types.ts`. `packages/hax-design` no longer carries a local `chat-types.ts`; its agent-elements modules import the protocol types directly, and `packages/hax-design/src/components/agent-elements/types.ts` only declares component prop types such as `AgentChatProps`, `ChatSlots`, and `ModelOption`.
+## Entry points for modification
 
-| Object | Type or contract | Implementation |
-| --- | --- | --- |
-| Session | `packages/pi-protocol/src/chat-protocol.ts`, `apps/web/src/lib/pi/durable/durable-session.ts` | `apps/web/src/lib/pi/server-sessions.ts`, `apps/web/src/lib/pi/durable/user-pi-durable.ts` |
-| Run | `apps/web/src/lib/pi/run-provenance.ts` | `apps/web/src/lib/db/provenance-sink.ts` |
-| Transcript | `packages/pi-protocol/src/chat-types.ts` | `apps/web/src/lib/pi/server-chat-stream.ts`, `apps/web/src/lib/pi/durable/durable-events.ts` |
-| Event | `packages/pi-protocol/src/chat-protocol.ts` | `apps/web/src/lib/pi/chat-stream-state.ts` |
-| Workspace | `apps/web/src/lib/workspace/workspace-contract.ts` | `apps/web/src/lib/workspace/bootstrap-agent-workspace.ts` |
-| Provider | `packages/pi-protocol/src/provider-catalog.ts` | `apps/web/src/lib/pi/runtime/provider-catalog.ts` |
-| Model | `packages/pi-protocol/src/model-patterns.ts` | `apps/web/src/lib/pi/runtime/model-catalog.ts` |
+| Change | Start at |
+| --- | --- |
+| Session identity or reuse rules | `apps/web/src/lib/pi/server-runtime.ts`, `apps/web/src/lib/pi/durable/durable-session.ts` |
+| A message part or stream frame | `packages/pi-protocol/src/chat-types.ts`, `packages/pi-protocol/src/chat-protocol.ts`, then `packages/pi-protocol/src/chat-protocol.zod.ts` |
+| A workspace section, kind, or policy | `apps/web/src/lib/workspace/workspace-contract.ts` |
+| A provider id or model pattern | `packages/pi-protocol/src/provider-catalog.ts`, `packages/pi-protocol/src/model-patterns.ts` |
 
-## Related pages
+## Key source files
 
-- [Session and run](primitives--session-and-run)
-- [Transcript and events](primitives--transcript-and-events)
-- [Agent workspace contract](primitives--agent-workspace-contract)
-- [Provider and model](primitives--provider-and-model)
+| File | Role |
+| --- | --- |
+| `packages/pi-protocol/src/chat-types.ts` | Message and part types |
+| `packages/pi-protocol/src/chat-protocol.ts` | Request, response, event, and settings types |
+| `apps/web/src/lib/pi/server-runtime.ts` | Session registry and turn entry |
+| `apps/web/src/lib/workspace/workspace-contract.ts` | Workspace sections and kinds |
+| `packages/pi-protocol/src/provider-catalog.ts` | Provider catalog |
+
+Related: [Features](features) · [Systems](systems) · [Architecture](overview--architecture) · [Glossary](overview--glossary)

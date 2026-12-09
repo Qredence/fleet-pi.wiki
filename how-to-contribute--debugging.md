@@ -1,136 +1,105 @@
 # Debugging
 
-Fleet Pi fails in a few recurring places: provider credentials, auth and ownership, sandbox availability, session hydration, and the Neon mirror. Most failures surface as an NDJSON `error` frame or a JSON response with a status.
+Most Fleet Pi failures are one of five shapes: an auth gate rejecting the request, a model or provider that was never chosen, an optional dependency (mirror or sandbox) that is not configured, a session that silently reset, or a Worker that lost request-scoped state.
 
-## First stops
+## Purpose
 
-| Tool | What it tells you |
+Use this as a lookup. Start from the symptom you can see (a status code, a toast, a missing tool card), follow the cause, run the check. Every entry traces to code that returns the message or status in question, so the error string is a reliable search key.
+
+## Where the evidence lives
+
+| Surface | What it shows |
 | --- | --- |
-| `GET /api/health` | Process is up |
-| `GET /api/chat/models` | Models the runtime can actually resolve |
-| `GET /api/chat/providers` | Provider configuration status (never the secret) |
-| `GET /api/chat/settings` | Effective settings, project overrides, diagnostics |
-| `GET /api/workspace/health` | Workspace and projection status |
-| Browser DevTools | Local storage session pointer, network stream frames |
+| `createRequestLogger(requestId)` in `apps/web/src/lib/logger.ts` | Pino child logger; every turn logs under one `requestId` from the `x-request-id` header or a generated UUID |
+| Pino redaction | `password`, `token`, `apiKey`, `secret`, `authorization`, `api_key`, `api-key` paths and one nesting level are censored as `[Redacted]` |
+| `GET /api/health` | `{ "status": "ok" }` with 200. Proves the router and Worker are up, nothing else |
+| `GET /api/workspace/health` | `status`, `workspaceAvailable`, `bootstrapComplete`, `projectionStatus`, `template`; 503 with `status: "degraded"` on failure |
+| NDJSON stream | `curl -sN` the endpoint and read each line as a `ChatStreamEvent`; the terminal frame is `done` or `{type:"error"}` |
+| `pnpm verify-deployment-readiness` | Env contract, trust-zone markers, migration probes, Data API revoke state |
+| `docs/runbooks/*.md` | `deployment-release-gate.md`, `db-role-rotation.md`, `worker-postgres-connections.md`, `neon-backup-recovery.md` |
 
-`createRequestLogger` in `apps/web/src/lib/logger.ts` attaches a request id. Every log line for one chat request shares it. Pass `x-request-id` to correlate an external request with logs.
+`LOG_LEVEL=debug pnpm dev` raises verbosity. On Workers the logger skips `pino-pretty` because it is not bundled, so hosted logs are raw JSON.
+
+## Symptom, cause, check
+
+| Symptom | Likely cause | Check |
+| --- | --- | --- |
+| 401 `{"message":"Unauthorized"}` on `/api/chat` | No session, and `isChatAuthRequired()` is true (Cloudflare deploy, `NEON_AUTH_BASE_URL` set, or `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH=1`) | Sign in; then confirm the auth mode and cookie or bearer token. `requireHostedChatAuth` returns this before any turn logic runs |
+| 403 `Forbidden: Session belongs to another user` | `enforceChatSessionOwnership` found a session id whose ownership probe says no | Inspect the `sessionId` in `localStorage`; the probe is `fleet_pi_check_session_owner` and fails closed on hosted |
+| 403 `daytona_credential_required` | No Daytona key resolved for this user, and the route needs a sandbox filesystem | `DaytonaCredentialRequiredError` in `apps/web/src/lib/app-runtime.ts`; add a Daytona key under Settings → Providers or unset the hosted sandbox expectation |
+| Workspace routes all 403 at once | Same as above; the workspace API short-circuits before reading files | `apps/web/src/routes/api/workspace/__tests__/daytona-403.test.ts` enumerates the affected routes |
+| 400 `Choose a model in Settings.` | Hosted turn with no model resolved for the user (`resolveDurableAgentModel` returned nothing) | Pick a model in Settings → LLM Models. Providers with no configured key do not count |
+| 400 `Missing message` | Empty or whitespace-only `message` after PII sanitize | Check the request body; the route trims then rejects |
+| 501 on `DELETE /api/chat/session` | Mirror disabled (`mirror-disabled`), so deletion cannot be verified | Set `FLEET_PI_CHAT_DATABASE_URL`; see `deleteStatusForReason` in `apps/web/src/lib/pi/chat-runtime/handlers/session.ts` |
+| 503 `reason: "mirror-unavailable"` on session delete | Database URL is set but the pool could not be created | Check `FLEET_PI_CHAT_DATABASE_URL` shape and Neon reachability |
+| 503 `Hosted agent runtime is unavailable.` | `readDurableNamespace()` returned nothing; the `USER_PI_DURABLE` binding is missing | Confirm the binding in `apps/web/wrangler.jsonc` exists in the deployed environment |
+| Chat works but no tools | `ChatWorkspaceStatus` is `{toolsAvailable:false}` with `daytona_credential_required` or `daytona_sandbox_not_ready` | `hostedWorkspaceStatus` in `apps/web/src/lib/pi/durable/hosted-agent-turn.ts`; the second reason means the key exists but the sandbox is not warm |
+| First sandbox turn slow, later turns fast | Cold start. The stream must never block on sandbox creation | Warm-up path in `apps/web/src/lib/pi/server-runtime.ts`; see `docs/daytona.md` |
+| Transcript empty after refresh, toast "Started a fresh Pi session" | `sessionReset: true` because the session file was missing, outside the project root, or unreadable | Set in `apps/web/src/lib/pi/server-sessions.ts`; intended behavior, not an error |
+| 429 on a chat start or sign-in | Worker rate limit `FLEET_PI_CHAT_START` (30/60s) or `FLEET_PI_SIGN_IN` (10/60s) | `apps/web/src/lib/deployment/edge-rate-limit.ts`; wait out the window |
+| `not-live` JSON from a streaming follow-up | The isolate has no live runtime for that session (`notLiveSessionResponse()`) | Expected when a follow-up lands on a fresh isolate after eviction |
+| Requests hang on Workers | Module-scope I/O such as a Neon pool reused across requests | Confirm `runInRequestScope` wraps the request in `apps/web/src/server.ts` and the pool comes from `requestScoped` |
+| Settings saved locally do not apply on hosted | Hosted reads `pi_user_settings`, not `.pi/settings.json` | `usesDatabaseBackedProjectSettings()` is true whenever `FLEET_PI_DEPLOYMENT=cloudflare` |
+| `.pi/settings.json` shows model defaults in a diff | File must stay gitignored; model choice is per user | `apps/web/src/lib/pi/__tests__/resource-expectations.test.ts` asserts it is untracked without `defaultProvider`/`defaultModel`/`enabledModels` |
+| Wrong project root; stray `apps/web/agent-workspace/` | `findRepoRoot` stopped early, or `FLEET_PI_REPO_ROOT` is empty or wrong | `getDefaultProjectRoot()` treats an empty override as unset and realpaths the result |
+| `pi` CLI reports duplicate tool names | A global `npm:@daytona/pi` install collides with `.pi/extensions/daytona-sandbox.ts` | Fleet Pi filters the stock extension at load (`exclude-stock-daytona-pi.ts`); remove the global package for CLI use |
+| `permission denied for table pi_*` (42501) | Runtime is connected as owner, or grants were not applied after a migration | Use `fleet_pi_app`. Re-run `pnpm chat:migrate` and see `docs/runbooks/db-role-rotation.md` |
+| `Chat runtime role "..." bypasses row-level security` | `FLEET_PI_CHAT_DATABASE_URL` points at a `BYPASSRLS` or superuser role | `assertChatRuntimeRole` probes `rolbypassrls` and `rolsuper`; switch to `fleet_pi_app` |
+| Readiness failure about Data API grants | `authenticated` or `anonymous` still hold privileges on `pi_*` | `pnpm verify-deployment-readiness` names the check; re-run the revoke migrations |
+| Preview deploy fails on secrets | A secret outside the preview allowlist was uploaded | `findDisallowedPreviewSecretNames` in `apps/web/src/lib/deployment/preview-worker-isolation.ts` |
+
+## Auth and mode resolution
+
+```mermaid
+graph TD
+    Req["Request to /api/chat"] --> Gate["withAuthenticatedChatRequest"]
+    Gate --> Required{"isChatAuthRequired?"}
+    Required -->|yes, no session| R401["401 Unauthorized"]
+    Required -->|session or not required| Own["enforceChatSessionOwnership"]
+    Own --> Foreign{"owned by user?"}
+    Foreign -->|no| R403["403 Forbidden"]
+    Foreign -->|yes| Hosted{"FLEET_PI_DEPLOYMENT=cloudflare<br/>and not legacy session?"}
+    Hosted -->|yes| DO["streamHostedAgentTurn"]
+    Hosted -->|no| Local["handleChatTurn"]
+```
+
+`isChatAuthRequired()` is true when any of three things hold: a Cloudflare deployment, Neon Managed Auth configured, or `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH=1`. Locally with none of those, anonymous chat is allowed and ownership checks are skipped for users without an id. That asymmetry is the first thing to check when a hosted-only 401 appears and local works.
+
+## Mirror and session deletion
+
+`isPiSessionMirrorEnabled()` is `Boolean(resolveChatDatabaseUrl())`, and `resolveChatDatabaseUrl()` prefers `FLEET_PI_CHAT_DATABASE_URL` with `DATABASE_URL` as a local-only fallback, so a shell with `DATABASE_URL` exported can silently turn the mirror on. Deletion returns 501 when neither is set and 503 when the URL is set but the pool did not come up.
+
+The mirror is derived data. A mirror write error must not fail a local turn, but does fail the turn on Cloudflare when the transcript has no other durable copy (`shouldFailClosedOnMirrorError` and `shouldFailClosedOnFunctionMirrorWrite` in `apps/web/src/lib/deployment/trust-zone.ts`).
+
+## Session resets
+
+A missing, outside-root, or corrupt Pi JSONL file starts a fresh project-scoped session. The UI never shows an "invalid session file" error, by design. Reproduce it by setting the browser's `localStorage` session file to `/etc/hosts`; the app should start clean. Frequent resets usually mean the project root is wrong, not the session.
+
+## Worker isolate problems
+
+Workers reuses isolates but not request-scoped I/O. `apps/web/src/server.ts` wraps each request in `runInRequestScope`; `apps/web/src/lib/runtime/request-scope.ts` hands out one instance per request via `requestScoped`. A pool, socket, or stream cached at module scope works in the first request and hangs or throws in the second. `docs/runbooks/worker-postgres-connections.md` covers the pool budget after the Durable Object cutover.
+
+When a stream behaves differently on the second turn in an isolate, suspect request scoping before suspecting Pi.
+
+## Provider and credential confusion
+
+| Surface | Source of truth |
+| --- | --- |
+| Local, anonymous | Repo-root `.env` / `.env.local`, or Settings writing `.env.local` |
+| Local, signed in with a chat database | `pi_user_settings` / `pi_user_providers` take precedence over env |
+| Cloudflare | `pi_user_settings` and encrypted `pi_user_providers` only; org LLM env keys are scrubbed, chat falls back to Neon AI Gateway |
+
+A key that works in `curl` but not in hosted chat is expected: org keys never back hosted chat. See `docs/wiki/apps/web/pi-integration.md` and [Provider and model](primitives--provider-and-model).
+
+## Before you escalate
 
 ```zsh
+curl -sf http://localhost:3000/api/health
+curl -s http://localhost:3000/api/workspace/health | jq .
 LOG_LEVEL=debug pnpm dev
+pnpm verify-deployment-readiness
 ```
 
-## Inspect the raw stream
+Then read the relevant runbook: `docs/runbooks/db-role-rotation.md` for role and ownership problems, `docs/runbooks/deployment-release-gate.md` for a failing deploy gate check.
 
-```zsh
-curl -sN -X POST http://localhost:3000/api/chat \
-  -H "Content-Type: application/json" \
-  -d '{"message":"say hello","mode":"agent"}' \
-  | while IFS= read -r line; do echo "$line" | jq .; done
-```
-
-The first frame should be `start`, followed by `delta`/`tool`/`state` frames, then `done` or `error`. If `start` never arrives, the failure happened before the runtime began: check auth, request validation, ownership, or runtime creation.
-
-## Common failures
-
-### 401 Unauthorized
-
-Auth is required because one of these is true: the app is on Cloudflare, a Neon Auth URL is configured, or `FLEET_PI_CHAT_RUNTIME_REQUIRE_AUTH=1` is set. `isChatAuthRequired` in `apps/web/src/lib/auth/chat-api-auth.ts` is the single policy.
-
-- Verify the session cookie or `Authorization: Bearer` token.
-- For Bearer tokens, check `NEON_AUTH_JWKS_URL` and `NEON_AUTH_ISSUER`.
-- For local anonymous use, unset the Neon Auth variables and do not run as a hosted deployment.
-
-### 403 Forbidden: session belongs to another user
-
-`enforceChatSessionOwnership` found a mirror row owned by a different user, or the session file is not a user-scoped ephemeral path.
-
-- Clear the browser's `fleet-pi-chat-sessions` local storage and start a new session.
-- Check the mirror row's `user_id` for the session id.
-- Do not "fix" this by weakening ownership. Ownerless legacy rows are quarantined separately.
-
-### No models in the picker
-
-- No provider is configured. Add one in Settings › Providers.
-- `enabledModels` is `[]`, which means deny all. Set patterns or remove the restriction.
-- The provider is configured but model discovery failed. Check `/api/chat/models` diagnostics and the provider base URL.
-- On hosted without OCC BYOK, the Neon AI Gateway must be configured (`NEON_AI_GATEWAY_TOKEN`, `NEON_AI_GATEWAY_BASE_URL`).
-
-### Provider authentication errors
-
-Google Gemini: the key must be an AI Studio key (`AIza...`), not an OAuth client secret. Test it directly:
-
-```zsh
-curl "https://generativelanguage.googleapis.com/v1beta/models?key=$GEMINI_API_KEY"
-```
-
-Bedrock: check `AWS_REGION`, standard AWS credential resolution, and `AWS_BEARER_TOKEN_BEDROCK` when using bearer auth.
-
-OpenAI Chat Completions: the base URL must be HTTPS (localhost allowed locally), public, and not point at a private host. A trailing `/chat/completions` is removed. Only the configured model id is registered.
-
-### Sandbox unavailable
-
-`ChatWorkspaceStatus` on the first `start` frame explains the state:
-
-- `daytona_credential_required`: the hosted user has no Daytona BYOK key.
-- `daytona_sandbox_not_ready`: a key exists but the sandbox is still warming.
-
-`GET /api/sandbox/preview` returns `503` when Daytona is disabled, `404` when no sandbox is cached, and `400` for an invalid port. On Workers, org `DAYTONA_API_KEY` is not a fallback for user sandboxes. Use Settings › Providers or wait for warm-up.
-
-### Session resets to a fresh conversation
-
-The stored `sessionFile` is missing, outside the session directory, or not readable. `isUsableSessionFile` in `apps/web/src/lib/pi/server-sessions.ts` checks realpath containment, and a failed check starts a fresh project-scoped session without surfacing an error.
-
-- Inspect `localStorage` keys `fleet-pi-chat-sessions` and `fleet-pi-chat-mode`.
-- Confirm `FLEET_PI_REPO_ROOT` points at the expected project.
-- On hosted, legacy JSONL sessions may be recoverable from the Neon mirror; hosted sessions live in the Durable Object.
-
-### Mirror write failures
-
-When `FLEET_PI_CHAT_DATABASE_URL` is set, session data is mirrored asynchronously. A mirror failure is logged and, on the local JSONL path, does not fail the turn. On Cloudflare the Durable Object transcript is the source of truth, so a mirror failure is logged and does not fail the turn either; ownership and RLS errors fail closed there instead.
-
-- Check the pooled `fleet_pi_app` URL and the Neon project status.
-- Confirm the role is not the owner and RLS is enabled.
-- Run `pnpm verify-deployment-readiness` if hosted.
-
-### Circuit breaker open
-
-`apps/web/src/lib/pi/circuit-breaker.ts` wraps session creation with Opossum. After repeated failures it opens and rejects requests immediately. Look for `[pi-runtime] session circuit breaker triggered` in the logs, fix the upstream error, and restart the dev server to reset it.
-
-### Durable Object unavailable
-
-`streamHostedAgentTurn` returns `503` when the `USER_PI_DURABLE` binding is missing, and `400` when no model is configured. Check the Worker binding in `apps/web/wrangler.jsonc` and the Settings model choice. For local workerd preview, run with the Cloudflare target so the binding exists.
-
-### Runtime not live in this isolate
-
-A legacy session request with `streamingBehavior` on Cloudflare can return `409` with `error: "not-live"`. Hosted sessions avoid this because the Durable Object owns the runtime. For legacy sessions, start a new stream instead of queueing on an isolate that no longer holds the runtime.
-
-### Reindex rejected
-
-`POST /api/workspace/reindex` returns `403` for a bad CSRF token and `429` after 5 requests in 60 seconds. Fetch a token with `GET /api/workspace/reindex` first. Bearer-authenticated requests skip CSRF.
-
-## Logs and diagnostics
-
-- Use `LOG_LEVEL=debug` for verbose Pino output.
-- `diagnostics` arrays in settings, models, and resources responses explain missing credentials or resource collisions without failing the request.
-- Hosted readiness problems fail at boot through `assertDeploymentReadyOnBoot()`; read the thrown message for the missing variable.
-- PostHog is optional and browser-only; it is not a debugging backend.
-
-## Database inspection
-
-For the mirror, inspect `pi_sessions`, `pi_runs`, `pi_run_events`, `pi_tool_executions`, and `pi_file_mutations`. The runtime role must be `fleet_pi_app`. RLS policies read `app.current_user_id`; a manual query without that setting returns no rows, which is expected.
-
-Ownership probes are SECURITY DEFINER functions restricted to `fleet_pi_app`. Do not grant them to `authenticated` or `anonymous`.
-
-## Playwright failures
-
-- Trace and video are recorded on the first retry. Open the trace from the test output directory.
-- The dev server is reused if port 3000 is already running. A stale server with different env vars can cause confusing failures; stop it and rerun.
-- Shared network mocks are in `apps/web/e2e/chat-flows-support.ts`. If a route changed, update the mock rather than weakening the assertion.
-
-## Related pages
-
-- [Testing](how-to-contribute--testing)
-- [Chat API](apps--web--chat-api)
-- [Session persistence](systems--session-persistence)
-- [Sandboxing](systems--sandboxing)
-- [Security](security)
+Related: [Development workflow](how-to-contribute--development-workflow) · [Testing](how-to-contribute--testing) · [Patterns and conventions](how-to-contribute--patterns-and-conventions) · [Auth and tenancy](systems--auth-and-tenancy) · [Sandboxing](systems--sandboxing) · [Deployment](deployment)

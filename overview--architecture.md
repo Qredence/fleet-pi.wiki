@@ -1,160 +1,167 @@
 # Architecture
 
-Fleet Pi is a web application with two agent runtimes, a file-backed adaptive workspace, and a set of external services that provide identity, persistence, model access, and isolated execution. This page describes the pieces and how a chat turn moves through them.
+Fleet Pi is one deployable web app with two agent runtimes, a file-backed adaptive workspace, and external services for identity, persistence, model access, and isolated execution. This page maps the pieces and traces a chat turn through them.
 
 ## System boundaries
 
 ```mermaid
 graph LR
     subgraph Client
-        UI[React UI]
-        Reducer[Chat stream reducer]
+        UI["React 19 + TanStack Router"]
+        Reducer["Chat stream reducer"]
     end
-    subgraph Worker["Cloudflare Worker (apps/web)"]
-        Routes[TanStack Start routes]
-        Chat[Chat handlers]
-        Workspace[Workspace APIs]
-        Settings[Settings and provider APIs]
+    subgraph Worker["apps/web on Cloudflare Workers"]
+        Routes["TanStack Start routes"]
+        Chat["/api/chat handlers"]
+        WorkspaceAPI["/api/workspace/*"]
+        Catalog["models, providers, settings, resources"]
     end
-    subgraph LocalRuntime["Local runtime"]
-        Pi[Pi AgentSessionRuntime]
-        JSONL[(Pi JSONL)]
-        Mirror[(Neon pi_* mirror)]
+    subgraph Local["Local path"]
+        Pi["Pi AgentSessionRuntime"]
+        JSONL[("Pi JSONL session")]
     end
-    subgraph HostedRuntime["Hosted runtime"]
-        DO[UserPiDurable]
-        DBS[(DO SQLite transcript)]
+    subgraph Hosted["Hosted path"]
+        DO["UserPiDurable"]
+        DBSQL[("DO SQLite transcript")]
     end
     subgraph External
-        NeonAuth[Neon Managed Auth]
-        Gateway[Neon AI Gateway]
-        Daytona[Daytona sandbox]
+        NeonAuth["Neon Managed Auth"]
+        NeonPG[("Neon Postgres")]
+        Gateway["Neon AI Gateway"]
+        Daytona["Daytona sandbox"]
     end
-    WorkspaceFiles[(agent-workspace)]
+    Files[("agent-workspace/")]
     UI --> Routes
     Reducer --> UI
     Routes --> Chat
-    Routes --> Workspace
-    Routes --> Settings
+    Chat --> Catalog
+    Routes --> WorkspaceAPI
     Chat --> Pi
     Chat --> DO
     Pi --> JSONL
-    Pi --> Mirror
-    Pi --> Gateway
-    Pi --> WorkspaceFiles
-    DO --> DBS
+    Pi --> Files
+    DO --> DBSQL
     DO --> Daytona
-    DO --> WorkspaceFiles
-    Worker --> NeonAuth
-    Settings --> Mirror
+    DO --> Files
+    Catalog --> NeonPG
+    DO --> Gateway
+    Pi --> Gateway
+    Chat -.->|fail-open mirror| NeonPG
+    Routes --> NeonAuth
 ```
 
-The normal hosted split is:
+Two facts drive most of the architecture:
 
-- The Worker serves the UI, Settings, catalog APIs, workspace APIs, and the outer `/api/chat` route.
-- A hosted turn is executed by the user's Durable Object. The Worker does not keep the transcript.
-- Neon stores identity, `pi_user_settings`, encrypted `pi_user_providers`, and a fail-open mirror of sessions and provenance.
-- Daytona provides a per-user filesystem and shell when the user supplies a key.
+1. **The transcript owner depends on the deployment.** Locally and for legacy sessions, the canonical transcript is a Pi JSONL file. On Cloudflare Workers, new conversations get `durable:` ids and live in the user's Durable Object. The Neon mirror is derived data and never becomes a second canonical transcript.
+2. **Durable adaptive state is always files.** `agent-workspace/` is canonical whether it sits on the local disk, a Daytona volume mounted at `/home/daytona/agent-workspace`, or (without a Daytona key) a text-only store inside the Durable Object.
 
-Locally, the same app runs under Vite. Sessions are Pi JSONL files on disk, auth can be local Better Auth or anonymous, and the Neon mirror is optional.
+## Monorepo packages
 
-## Request path: a chat turn
-
-1. The browser posts `ChatRequest` JSON to `/api/chat`. The route in `apps/web/src/routes/api/chat.ts` delegates to `postChatHandler` in `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts`.
-2. `withAuthenticatedChatRequest` from `apps/web/src/lib/auth/chat-api-auth.ts` resolves the signed-in user when auth is required. The handler then parses `ChatRequestSchema` from `packages/pi-protocol/src/chat-protocol.zod.ts`, strips any client-supplied `userId`/`userEmail`, and replaces them with values from the auth session.
-3. `sanitizePii` from `apps/web/src/lib/pii/sanitizer.ts` removes emails and phone numbers from the prompt before logging or forwarding.
-4. `enforceChatSessionOwnership` checks that a JSONL session belongs to the caller. Durable ids bypass the database lookup but still require a signed-in user on hosted deployments.
-5. On Cloudflare, a non-legacy session goes to `streamHostedAgentTurn`. It resolves the model, loop settings, workspace status, and sandbox status, then forwards the turn to `UserPiDurable` by user id.
-6. Otherwise `handleChatTurn` creates or reuses a Pi `AgentSessionRuntime`, attaches the plan-mode extension, prompts the session, normalizes Pi events into `ChatStreamEvent` frames, and syncs the mirror after the turn.
-7. The response is `application/x-ndjson`. The browser reducer in `apps/web/src/lib/pi/chat-stream-state.ts` applies each event to the current message state.
-
-Every route is a TanStack Start file route under `apps/web/src/routes/`. The `chat-runtime/handlers/` modules are plain functions that the route files call; there is no separate HTTP dispatcher.
-
-### Hosted turn internals
-
-`UserPiDurable` (`apps/web/src/lib/pi/durable/user-pi-durable.ts`) is one Durable Object per user. It:
-
-- Opens `@earendil-works/pi-durable` SQLite storage.
-- Holds a turn gate so only one turn or fork writes at a time.
-- Exposes conversation listing, transcript reads, forks, deletion, and an agent turn endpoint.
-- Converts durable events into chat messages through `apps/web/src/lib/pi/durable/durable-events.ts`.
-- Connects a Daytona sandbox through `apps/web/src/lib/pi/durable/durable-sandbox-port.ts`.
-- Records per-conversation tombstones for deletion, because Pi Durable 1.2 has no per-conversation delete.
-
-`streamHostedAgentTurn` is the Worker-side adapter. It forwards the prompt, model, mode, queue behavior, extensions, MCP server list, loop settings, workspace status, and sandbox connection in one JSON body. The code comments call out that BYOK credentials cross this Worker-to-Durable-Object boundary.
-
-### Local runtime internals
-
-`createPiRuntime` in `apps/web/src/lib/pi/server-runtime.ts`:
-
-- Caps live runtimes at 50 (`MAX_CONCURRENT_RUNTIMES`) and disposes idle ones after 600 seconds by default (`FLEET_PI_RUNTIME_TTL_MS`).
-- Resolves the workspace root and, when enabled, a Daytona-backed workspace filesystem.
-- Builds Pi services with `createSessionServices` from `apps/web/src/lib/pi/server-shared.ts`.
-- Opens or creates a JSONL session with `createSessionManager` from `apps/web/src/lib/pi/server-sessions.ts`.
-- Applies the active mode and model before prompting.
-
-The Pi session factory (`apps/web/src/lib/pi/runtime/session-factory.ts`) registers the plan-mode extension and returns a `createAgentSessionRuntime` factory. The circuit breaker in `apps/web/src/lib/pi/circuit-breaker.ts` wraps session creation to fail fast during provider or runtime outages.
-
-## Data ownership
-
-| Data | Canonical store | Derived stores |
+| Package | Path | Role |
 | --- | --- | --- |
-| Hosted transcript | `UserPiDurable` SQLite | Neon `pi_sessions` projection when written |
-| Local transcript | Pi JSONL under `.fleet/sessions` | Neon mirror rows, hydration cache |
-| Adaptive state | `agent-workspace/` files | Workspace projection (`indexes/`, SQLite or Postgres) |
-| User settings | `.pi/settings.json` locally, `pi_user_settings` hosted | Runtime caches, model catalog |
-| Provider credentials | Settings/env locally, encrypted `pi_user_providers` hosted | In-memory session provider config |
-| Provenance | `pi_runs`, `pi_run_events`, `pi_tool_executions`, `pi_file_mutations` | API responses |
+| `web` | `apps/web/` | TanStack Start app: routes, chat runtime, hosted DO, auth, workspace APIs, Daytona adapters, Worker entry |
+| `@workspace/hax-design` | `packages/hax-design/` | React UI: Fleet Pi shell and panels, `agent-elements/` chat surfaces, `openui/` renderer, primitives, tokens |
+| `@workspace/pi-protocol` | `packages/pi-protocol/` | Wire types (`ChatMessage`, `ChatStreamEvent`), Zod schemas, provider catalog, model patterns, OpenUI prompt |
 
-The rule is recorded in [ADR 0001](background--design-decisions): databases are projections, files are canonical. The one hosted exception is the transcript: on Cloudflare the Durable Object is the canonical transcript and Neon is a projection.
+Root configuration hosts cross-cutting tooling: `vite.config.ts` carries the Oxlint/Oxfmt policy, `neon.ts` declares the Neon IaC (Managed Auth, AI Gateway, preview branches), `turbo.json` defines task graphs, and `pnpm-workspace.yaml` lists workspaces.
 
-The chat Postgres pool is capped at 5 connections. It serves the Worker mirror, session ownership checks, and recovery. It no longer has a Neon Function consumer.
+## `apps/web` internal structure
 
-## Mode and tool boundaries
+```
+apps/web/src/
+├── routes/                    File routes (page + API)
+│   ├── index.tsx              Chat shell composition
+│   ├── login.tsx
+│   └── api/
+│       ├── chat.ts            POST /api/chat
+│       ├── chat/              session, models, providers, settings, resources, runs...
+│       ├── workspace/         tree, file, item(s), search, reindex, health
+│       ├── sandbox/           settings, preview
+│       ├── auth/              Neon/Better Auth proxy
+│       └── health.ts
+└── lib/
+    ├── pi/                    Chat turn logic, modes, plan state, resources
+    │   ├── chat-runtime/      Route-facing handlers
+    │   ├── runtime/           Session factory, settings bridge, catalogs, Gateway
+    │   └── durable/           Hosted UserPiDurable, harness, DO workspace store
+    ├── db/                    Postgres schema + migrations, mirror, provenance, projection
+    ├── daytona/               Sandbox resolution, prepare, secrets, sync
+    ├── workspace/             Contract, bootstrap, FS abstraction, query
+    ├── auth/                  Backend selection, JWT verify, CSRF, crypto
+    ├── deployment/            Trust zones, readiness, rate limit, preview isolation
+    ├── pii/                   Email and phone sanitizer
+    ├── analytics/             posthog-js funnel events
+    ├── logger.ts              Pino with redaction
+    └── app-runtime.ts         projectRoot / workspaceRoot resolution
+```
 
-`apps/web/src/lib/pi/mode-context-prompts.ts` defines the tool catalog per mode, and `apps/web/src/lib/pi/plan-mode.ts` installs the extension that enforces it:
+No React components live under `apps/web/src`; `packages/hax-design` owns all UI.
 
-- **Plan:** read, read-only bash, grep, find, ls, questionnaire, workspace inspection, web search.
-- **Harness:** adds `workspace_write`, `resource_install`, sandbox tools, and web fetch; excludes `edit` and `write`.
-- **Agent:** full local tool set, including edits, subagents, experiments, and external fetches.
+## Request lifecycle
 
-Bash in Plan and Harness modes is filtered by `evaluatePlanCommand` in `apps/web/src/lib/pi/command-policy.ts`. The policy rejects shell separators, substitutions, redirects, mutating commands, network tools, and unsafe git or package-manager subcommands.
+```mermaid
+sequenceDiagram
+    participant Browser
+    participant Route as "/api/chat"
+    participant Auth as chat-api-auth
+    participant Local as handleChatTurn
+    participant DO as UserPiDurable
+    participant Model as "Gateway or BYOK"
+    Browser->>Route: POST {message, sessionId, mode}
+    Route->>Auth: withAuthenticatedChatRequest
+    Auth-->>Route: authSession (or anonymous local)
+    alt hosted, new-style session
+        Route->>DO: "stub.fetch /agent"
+        DO->>Model: model call
+        Model-->>DO: stream
+        DO-->>Browser: NDJSON ChatStreamEvent
+    else local or legacy
+        Route->>Local: handleChatTurn(...)
+        Local->>Model: model call via Pi runtime
+        Model-->>Local: stream
+        Local-->>Browser: NDJSON ChatStreamEvent
+    end
+```
+
+The route authenticates, parses the Zod `ChatRequest`, sanitizes PII, enforces session ownership, and then delegates. `handleChatTurn` (`apps/web/src/lib/pi/handle-chat-turn.ts`) owns turn semantics; `postChatHandler` (`apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts`) owns HTTP concerns.
+
+## Stream contract
+
+Every turn emits newline-delimited JSON where each line is a `ChatStreamEvent` from `packages/pi-protocol/src/chat-protocol.ts`:
+
+`start` · `delta` · `tool` · `plan` · `state` · `queue` · `thinking` · `compaction` (start/end) · `retry` (start/end) · `done` · `error`
+
+The browser reducer in `apps/web/src/lib/pi/chat-stream-state.ts` folds these events into message parts, and `apps/web/src/lib/pi/chat-fetch.ts` handles transport.
+
+## Data stores
+
+| Store | Contents | When active |
+| --- | --- | --- |
+| `UserPiDurable` SQLite DO | Canonical transcript for `durable:` conversations | Cloudflare deploys, new hosted sessions |
+| Pi JSONL files | Canonical transcript for local and legacy sessions | Local dev, legacy hosted sessions |
+| `agent-workspace/` files | Canonical adaptive state | Always |
+| DO workspace store | Small text-only agent workspace in DO SQLite | Hosted user without a Daytona key |
+| Neon Postgres `pi_*` | Session/run/event mirror, provenance, projections | When `FLEET_PI_CHAT_DATABASE_URL` is set |
+| Neon `pi_user_settings`, `pi_user_providers` | Per-user Pi settings and encrypted BYOK credentials | Signed-in users |
+| SQLite `.fleet/auth.sqlite` | Better Auth users and sessions | Local, no Neon Auth or Postgres |
+| Daytona volume `fleet-pi-ws-{userId}` | Per-user `agent-workspace/` + shell | When a Daytona key resolves |
 
 ## External services
 
-| Service | Used for | Main integration |
+| Service | Configuration | Purpose |
 | --- | --- | --- |
-| Neon Postgres | Auth tables, settings, BYOK rows, session/provenance mirror | `apps/web/src/lib/db/` |
-| Neon Managed Auth | Hosted identity, cookies, Bearer JWTs | `apps/web/src/lib/auth/neon-managed-auth.ts` |
-| Neon AI Gateway | Default OpenAI-compatible model access for signed-in users | `apps/web/src/lib/pi/runtime/neon-ai-gateway.ts` |
-| Daytona | Per-user sandbox and durable volume | `apps/web/src/lib/daytona/` |
-| PostHog | Optional browser product analytics | `apps/web/src/lib/analytics/posthog.ts` |
+| Neon Managed Auth | `NEON_AUTH_BASE_URL`, `VITE_NEON_AUTH_URL`, JWKS/issuer env | Deployed identity; same-origin `/api/auth` proxy |
+| Neon Postgres | `FLEET_PI_CHAT_DATABASE_URL` (app role) | Settings, providers, mirror, provenance |
+| Neon AI Gateway | `NEON_AI_GATEWAY_*` via `neon.ts` preview config | Default hosted LLM access |
+| Daytona | Per-user BYOK key in `pi_user_providers`, or env locally | Isolated filesystem and shell |
+| PostHog | `VITE_PUBLIC_POSTHOG_KEY` | Client funnel analytics; no-op when unset |
 
-## Deployment shape
+## Deployment topology
 
-`apps/web/wrangler.jsonc` declares the `fleet-pi-web` Worker, the `USER_PI_DURABLE` binding, SQLite-backed Durable Object storage, and two rate limits (sign-in and chat start). The Worker sets `FLEET_PI_DEPLOYMENT=cloudflare`, which makes `isHostedDeployment()` true.
+`apps/web/src/server.ts` is the Worker entry. `apps/web/wrangler.jsonc` declares the `UserPiDurable` Durable Object binding, two rate-limit namespaces (sign-in and chat start), and preview vars. GitHub Actions runs CI and label-gated preview deploys; CircleCI owns production deploys. See [Deployment](deployment) for the full gate sequence.
 
-GitHub Actions deploys the Worker on every `main` push through `.github/workflows/cloudflare.yml`. CircleCI runs the same validation gates and adds an approval-gated production redeploy with rollback; see [Deployment](deployment).
+## Design layers
 
-## Key source files
+The UI stack is deliberately one-directional: `apps/web` routes compose `@workspace/hax-design`, which imports `@workspace/pi-protocol` types and reads its own token layer (`globals.css` → `tokens.ts` → `springs.ts` → `layout-constants.ts`). Server code imports the protocol package but never the UI package.
 
-| File | Purpose |
-| --- | --- |
-| `apps/web/src/server.ts` | Worker entry, rate limits, request scope, Durable Object export |
-| `apps/web/src/routes/api/chat.ts` | `POST /api/chat` TanStack Start route |
-| `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Auth, validation, ownership, runtime routing, NDJSON |
-| `apps/web/src/lib/pi/handle-chat-turn.ts` | Local turn orchestration |
-| `apps/web/src/lib/pi/server-runtime.ts` | Runtime cache, TTL, session creation, abort |
-| `apps/web/src/lib/pi/durable/user-pi-durable.ts` | Hosted transcript and turn execution |
-| `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Worker-to-DO adapter |
-| `apps/web/src/lib/db/chat-postgres-schema.ts` | Postgres schema and RLS baseline |
-| `apps/web/src/lib/workspace/workspace-contract.ts` | Durable workspace contract |
-| `apps/web/wrangler.jsonc` | Worker bindings, Durable Object, rate limits |
-
-## Related pages
-
-- [Chat API](apps--web--chat-api) for endpoint details and event types.
-- [Pi integration](apps--web--pi-integration) for session and model internals.
-- [Durable agent runtime](systems--durable-agent-runtime) for Durable Object behavior.
-- [Session persistence](systems--session-persistence) for mirror and recovery.
-- [Deployment](deployment) for the Cloudflare and Neon setup.
+Related pages: [Web app](apps--web), [Chat runtime](systems--chat-runtime), [Durable agent runtime](systems--durable-agent-runtime), [Session persistence](systems--session-persistence), [Deployment](deployment).

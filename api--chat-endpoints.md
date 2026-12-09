@@ -1,163 +1,159 @@
 # Chat endpoints
 
-The chat API owns conversations, runs, settings, providers, and catalogs. Most routes require ownership when auth is enabled, and all session-scoped paths validate that the caller owns the session or run.
+Active contributors: Zachary Bensalem
 
-Every chat endpoint is a TanStack Start file route under `apps/web/src/routes/api/chat/`. Each file exports a `Route` and forwards to a plain handler function; there is no HTTP router, dispatcher, or CORS layer between the route file and the handler. NDJSON responses are produced by `postChatHandler` itself with `Cache-Control: no-cache`, `Content-Type: application/x-ndjson; charset=utf-8`, and `X-Content-Type-Options: nosniff`.
+Everything under `/api/chat` belongs to one conversation surface: starting a turn, reading a transcript, listing sessions, writing provider credentials, and reading run provenance. Routes are thin wrappers; behavior lives in `apps/web/src/lib/pi/chat-runtime/handlers/` and `apps/web/src/lib/pi/runtime/`.
 
-The canonical schemas live in `packages/pi-protocol/src/chat-protocol.ts` and `packages/pi-protocol/src/chat-protocol.zod.ts`. Field-level generated documentation is in `docs/api.md`.
+## Purpose
 
-## Route inventory
+Document each chat route: method, auth, request and response shape, statuses, and behavior worth knowing before a change. Wire types come from `packages/pi-protocol/src/chat-protocol.ts` and are validated by the Zod mirrors in `packages/pi-protocol/src/schemas/`.
 
-This table matches the files in `apps/web/src/routes/api/chat/`.
+## Common mechanics
 
-| Route file | Methods | Handler origin |
-| --- | --- | --- |
-| `apps/web/src/routes/api/chat.ts` | `POST` | `postChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` |
-| `apps/web/src/routes/api/chat/abort.ts` | `POST` | `abortChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/abort.ts` |
-| `apps/web/src/routes/api/chat/account.ts` | `DELETE` | Inline handler in the route file, using `eraseUserPiData` and `eraseHostedDurableData` |
-| `apps/web/src/routes/api/chat/commands.ts` | `GET` | `chatCommandsHandler` in the route file |
-| `apps/web/src/routes/api/chat/fork.ts` | `POST` | `forkChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/fork.ts` |
-| `apps/web/src/routes/api/chat/models.ts` | `GET` | `chatModelsHandler` in the route file |
-| `apps/web/src/routes/api/chat/models.discover.ts` | `POST` | `chatModelsDiscoverHandler` in the route file |
-| `apps/web/src/routes/api/chat/new.ts` | `POST` | `newChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/new.ts` |
-| `apps/web/src/routes/api/chat/provenance.ts` | `GET` | `chatProvenanceHandler` in the route file |
-| `apps/web/src/routes/api/chat/providers.ts` | `GET`, `POST`, `DELETE` | Inline handlers in the route file |
-| `apps/web/src/routes/api/chat/question.ts` | `POST` | `questionChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/question.ts` |
-| `apps/web/src/routes/api/chat/resources.ts` | `GET` | `chatResourcesHandler` in the route file |
-| `apps/web/src/routes/api/chat/resume.ts` | `POST` | `resumeChatHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/resume.ts` |
-| `apps/web/src/routes/api/chat/run.ts` | `GET` | `getChatRunHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/run.ts` |
-| `apps/web/src/routes/api/chat/runs.ts` | `GET` | `listChatRunsHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/runs.ts` |
-| `apps/web/src/routes/api/chat/session.ts` | `GET`, `DELETE` | `getChatSessionHandler` and `deleteChatSessionHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/session.ts` |
-| `apps/web/src/routes/api/chat/sessions.ts` | `GET` | `listChatSessionsHandler` from `apps/web/src/lib/pi/chat-runtime/handlers/sessions.ts` |
-| `apps/web/src/routes/api/chat/settings.ts` | `GET`, `PATCH` | `chatSettingsGetHandler` and `chatSettingsPatchHandler` in the route file |
+All handlers run behind `withAuthenticatedChatRequest()` in `apps/web/src/lib/auth/chat-api-auth.ts`, which returns 401 `{ "message": "Unauthorized" }` when `isChatAuthRequired()` is true and no user is present.
 
-## POST /api/chat
+Session-scoped handlers add ownership. `enforceChatSessionOwnership()` returns 401 without a user and 403 `Forbidden: Session belongs to another user` when the row belongs to someone else; a `durable:` id with no `sessionFile` passes, because the Durable Object is addressed by the authenticated user id. `withAuthorizedChatSessionRequest()` in `apps/web/src/lib/pi/chat-runtime/session-request.ts` bundles the wrapper, `x-request-id` logging, `ChatSessionMetadataSchema.parse()`, and the ownership call.
 
-Send one user turn. The request body is `ChatRequest`:
+`ChatRequestSchema` in `packages/pi-protocol/src/schemas/chat.ts` validates the streaming body:
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `message` | string | Required. PII-sanitized before use. |
-| `sessionFile` | string | Resume a JSONL session by path |
-| `sessionId` | string | Resume by id; `durable:` ids use the hosted runtime |
-| `model` | string or object | `"provider/model"` or `{ provider, id, thinkingLevel }` |
-| `mode` | `agent` \| `plan` \| `harness` | Active tool policy |
-| `planAction` | `execute` \| `refine` | Plan decision continuation |
-| `streamingBehavior` | `steer` \| `followUp` | Queue on the live runtime instead of starting a second turn |
+| `sessionFile` | `string?` | Pi JSONL path |
+| `sessionId` | `string?` | Pi session id, or `durable:<conversationId>` |
+| `message` | `string?` | 400 when empty after trim |
+| `model` | `string \| { provider, id, thinkingLevel? }?` | Model key or explicit selection |
+| `mode` | `"agent" \| "plan" \| "harness"?` | Chat mode |
+| `planAction` | `"execute" \| "refine"?` | Execution choice after a plan |
+| `streamingBehavior` | `"steer" \| "followUp"?` | Queue onto a running turn |
+| `userId`, `userEmail` | `string?` | Server-injected; never trusted from the body |
 
-The handler in `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts`:
+`postChatHandler` clears both user fields after parsing, then re-populates them from `authSession.user`, so a client cannot choose an identity.
 
-1. Resolves auth and parses the body.
-2. Strips client-supplied `userId` and `userEmail`, then injects the authenticated values.
-3. Sanitizes the prompt with `apps/web/src/lib/pii/sanitizer.ts`.
-4. Enforces session ownership.
-5. Routes to `streamHostedAgentTurn` on Cloudflare when the request is not a legacy JSONL session, or to `handleChatTurn` for local and legacy JSONL sessions.
-6. Returns NDJSON with `Cache-Control: no-cache`, `Content-Type: application/x-ndjson; charset=utf-8`, and `X-Content-Type-Options: nosniff`.
+## POST /api/chat
 
-### Response events
-
-Each line is a `ChatStreamEvent`:
-
-| Type | Meaning |
+| Aspect | Detail |
 | --- | --- |
-| `start` | Turn started; carries `sessionId`, optional `sessionFile`, `runId`, diagnostics, workspace status, thinking level |
-| `delta` | Assistant text chunk |
-| `thinking` | Extended-thinking chunk |
-| `tool` | Tool card start/update/end, payload is `ChatToolPart` |
-| `plan` | Plan state snapshot |
-| `state` | Agent lifecycle state label |
-| `queue` | Steering/follow-up queue counts |
-| `compaction` | Context compaction phase |
-| `retry` | Provider retry progress |
-| `done` | Terminal success with the final `ChatMessage` |
-| `error` | Terminal or turn error |
+| Auth | `withAuthenticatedChatRequest`, then ownership |
+| Body | `ChatRequest` |
+| Success | 200 `application/x-ndjson`, one `ChatStreamEvent` per line |
+| Statuses | 400 missing message, 401, 403 foreign session, 409 not-live, 500 |
 
-`apps/web/src/lib/pi/chat-stream-state.ts` is the browser reducer for these frames. The server-side normalization lives in `apps/web/src/lib/pi/server-chat-stream.ts`; hosted events are converted in `apps/web/src/lib/pi/durable/durable-events.ts`.
+Flow: read or generate `x-request-id`; authenticate; parse `ChatRequestSchema`; trim and `sanitizePii()` the prompt; enforce ownership; return 400 `Missing message` when empty; delegate. On Cloudflare with a non-legacy session it calls `streamHostedAgentTurn()`; otherwise `handleChatTurn()`. With `streamingBehavior`, it queues through `queuePromptOnActiveSession()` and returns one `queue` frame, or 409 `not-live` when this isolate holds no runtime. Otherwise it builds a `ReadableStream` that closes with `done` or `error`. `isLegacyChatSession()` in `apps/web/src/lib/pi/durable/durable-session.ts` picks the path: any `sessionFile`, or a `sessionId` that is not prefixed `durable:`.
 
-### Queue behavior
+```mermaid
+sequenceDiagram
+    participant Browser
+    participant Route as "POST /api/chat"
+    participant Auth as chat-api-auth
+    participant Owner as ownership check
+    participant Local as handleChatTurn
+    participant DO as UserPiDurable
+    Browser->>Route: ChatRequest
+    Route->>Auth: withAuthenticatedChatRequest
+    Auth-->>Route: userId or 401
+    Route->>Route: ChatRequestSchema.parse, sanitizePii
+    Route->>Owner: enforceChatSessionOwnership
+    Owner-->>Route: ok, or 403
+    alt hosted durable session
+        Route->>DO: stub.fetch /agent
+        DO-->>Browser: NDJSON frames
+    else local or legacy
+        Route->>Local: handleChatTurn
+        Local-->>Route: ChatStreamEvent
+        Route-->>Browser: NDJSON frames
+    end
+```
 
-When `streamingBehavior` is set and a live runtime is already streaming, `postChatHandler` calls `queuePromptOnActiveSession` and returns a single `queue` frame. On Cloudflare, a request with no live runtime for a legacy session returns `409` with `error: "not-live"`. Hosted sessions are always routed to the Durable Object, which owns its own queue.
+`streamHostedAgentTurn()` in `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` returns 503 `Hosted agent runtime is unavailable.` without the `USER_PI_DURABLE` binding, and 400 `Choose a model in Settings.` when no model resolves.
 
-### Abort and questions
+## Session lifecycle
 
-- `POST /api/chat/abort` calls `abortActiveSession`, which aborts bash, retry, compaction, and the main stream.
-- `POST /api/chat/question` resolves a pending `questionnaire` tool call or a plan Execute/Refine decision through `answerChatQuestion`.
+| Route | Body or query | Success | Notable statuses |
+| --- | --- | --- | --- |
+| `POST /api/chat/new` | ignored | `ChatSessionResponse` | 401 |
+| `POST /api/chat/resume` | `ChatSessionMetadata` | `{ session, messages, sessionReset? }` | 404 hosted session missing, 401, 403 |
+| `GET /api/chat/session` | `sessionFile`, `sessionId` | `ChatSessionResponse` | 404, 401, 403 |
+| `GET /api/chat/sessions` | none | `{ sessions: ChatSessionInfo[] }` | 401 |
+| `DELETE /api/chat/session` | `sessionId`, `sessionFile` | `{ ok, sessionId?, sessionFile? }` | 404, 501, 503, 401, 403 |
+| `POST /api/chat/abort` | `ChatSessionMetadata` | `{ aborted: boolean }` | 409 not-live, 401 |
+| `POST /api/chat/fork` | `ChatSessionMetadata` | `{ sessionId, conversationId }` | 400 not hosted, 401 |
+| `POST /api/chat/question` | `ChatQuestionAnswerRequest` | `ChatQuestionAnswerResponse` | 404 unknown tool call, 401, 403 |
+| `DELETE /api/chat/account` | none | `{ ok, scope, erasedSessions, erasedProviders, erasedHostedTranscripts }` | 401, 500 |
 
-## Session endpoints
+Behavior worth knowing:
 
-| Method and path | Behavior |
+- **new** returns an empty stub on Cloudflare (`path`, `id`, and `cwd` are empty strings), because the transcript lives in the Durable Object. Locally it calls `createNewChatSession()`.
+- **sessions** merges local JSONL sessions with `listHostedDurableSessions()`; hosted rows carry `path: ""` and set `cwd` to the Daytona volume name, and a failed hosted read yields an empty list.
+- **session delete** tombstones a `durable:` conversation on Cloudflare; Pi Durable has no per-conversation delete. A JSONL session goes through `deleteOwnedPiSession()` and needs the Neon mirror, which is why `mirror-disabled` answers 501 rather than claiming success.
+- **abort** forwards to `abortHostedAgentTurn(userId)` for a hosted session, otherwise needs `hasLiveSessionRuntime()`; `notLiveSessionResponse()` returns `{ "error": "not-live", "aborted": false }` with 409, expected after an isolate restart.
+- **fork** rejects anything that is not a non-legacy hosted session with 400 `Only a hosted conversation can be forked.`
+- **question** takes `{ sessionFile?, sessionId?, toolCallId?, answer }` where `answer` is `{ kind: "single" | "multi" | "text" | "skip", questionId?, selectedIds?, text? }`. A stale `toolCallId` is 404, not an error state.
+- **account** erases mirrored sessions, BYOK provider rows, and the user's Durable Object storage. `scope` reports whether the object was reachable; Better Auth identity rows are untouched, which the message states.
+
+## Catalog and settings
+
+| Route | Method | Request | Response |
+| --- | --- | --- | --- |
+| `/api/chat/models` | GET | `scope=enabled` (default) or `all` | `ChatModelsResponse` |
+| `/api/chat/models/discover` | POST | `{ providerId }`, 1 to 128 chars | `{ providerId, models }` |
+| `/api/chat/providers` | GET, POST, DELETE | `ChatProviderUpdateRequest` / `{ providerId }` | `{ providers }` or `ChatProviderUpdateResponse` |
+| `/api/chat/settings` | GET, PATCH | `{ settings: ChatPiSettingsUpdate }` | `ChatSettingsResponse` |
+| `/api/chat/commands` | GET | none | `{ commands, diagnostics }` |
+| `/api/chat/resources` | GET | none | `{ packages, skills, prompts, extensions, themes, agentsFiles, diagnostics }` |
+
+- **models** reads the Pi `ModelRegistry` through `loadChatModels()`. The composer uses `enabled`; Settings uses `all`. Never a hard-coded list.
+- **models/discover** dispatches on provider kind: custom providers are asked for `GET {baseUrl}/models`, the reserved `openai-chat-completions` slot stays on its configured ids, and other providers are answered from the catalog. Unknown provider is 400.
+- **providers** validates with `ChatProviderUpdateRequestSchema`, which caps `apiKey` and `baseUrl` at 4096 characters, `displayName` at 256, `models` at 64, and restricts `api` to `openai-completions`, `openai-responses`, `anthropic-messages`, or `google-genai`. A catalog id goes to `handleDefaultProviderUpsert()`: OAuth providers are rejected, and `openai-chat-completions` also needs `baseUrl` and `modelId`. An instance id (`custom+<slug>`, `openai-chat-completions+<slug>`) or `createOccInstance: true` goes to `handleCustomProviderUpsert()`, which requires a display name, a URL validated by `assertCustomProviderBaseUrl()`, and at least one model id for named OCC instances. A `displayName` on the reserved OCC id without the create flag is 400 rather than a silent fork. Every write hot-reloads that user's runtimes.
+- **settings** PATCH parses strictly, patches overrides, sanitizes resource paths to portable form, persists, then hot-reloads. `updateImpact` reports `newSessionRecommended` and `resourceReloadRequired`.
+- **commands** calls `resolveWorkspaceContext(request, undefined, { requireDaytona: false })`, so a user without a Daytona key still gets a list. `source` is `builtin`, `extension`, `prompt`, or `skill`; web builtins win over a same-named skill or prompt, and disabled skill commands produce a diagnostic.
+- **resources** may set `activationStatus` to `active`, `staged`, or `reload-required`, which is how the Resource browser separates installed from loaded.
+
+## Run and provenance
+
+| Route | Query | Response | Statuses |
+| --- | --- | --- | --- |
+| `GET /api/chat/runs` | `sessionId` and/or `sessionFile` | `{ ok, session, total, runs }` | 400 `session-identifier-required`, 401, 403 |
+| `GET /api/chat/run` | `id` | `{ ok, run, linkedPlanRunId, events, toolCalls, mutations }` | 400 `run-id-required`, 404 `run-not-found`, 401, 403 |
+| `GET /api/chat/provenance` | `path` | `{ ok, canonicalPath, total, runs }` | 400 `canonical-path-required`, 401 |
+
+These read the SQLite workspace provenance store through `openWorkspaceProvenance()`. On a hosted deploy the provenance route filters results to session ids the caller owns via `fetchUserSessionIds(userId)`.
+
+## Integration points
+
+- The browser reaches these through `apps/web/src/lib/pi/chat-client.ts` and `apps/web/src/lib/pi/chat-fetch.ts`.
+- Settings and providers are the only writes the Settings dialog makes; see [Settings and providers](features--settings-and-providers).
+- Turn semantics live in [Chat runtime](systems--chat-runtime); hosted turns in [Durable agent runtime](systems--durable-agent-runtime).
+- Ownership depends on the Neon mirror in [Session persistence](systems--session-persistence).
+
+## Entry points for modification
+
+| Change | Start here |
 | --- | --- |
-| `GET /api/chat/session?sessionFile=&sessionId=` | Hydrates metadata and messages. An invalid, outside, or missing file creates a fresh session with `sessionReset: true` rather than returning an error. |
-| `DELETE /api/chat/session?sessionFile=&sessionId=` | Deletes the owned mirror row and best-effort ephemeral JSONL. Hosted sessions are tombstoned. |
-| `GET /api/chat/sessions` | Lists sessions for the user. Hosted sessions come from the Durable Object; JSONL sessions come from the mirror or filesystem. |
-| `POST /api/chat/new` | Creates a new session. On Cloudflare it returns a `durable:` id. |
-| `POST /api/chat/resume` | Body-based hydration equivalent to the GET route. |
-| `POST /api/chat/fork` | Forks a hosted Durable Object conversation. Returns `400` for a non-hosted conversation. |
+| Turn behavior | `apps/web/src/lib/pi/handle-chat-turn.ts` |
+| Hosted turn behavior | `apps/web/src/lib/pi/durable/user-pi-durable.ts` |
+| Auth or ownership | `apps/web/src/lib/auth/chat-api-auth.ts` and `apps/web/src/lib/auth/__tests__/chat-route-matrix.test.ts` |
+| A new route | `apps/web/src/routes/api/chat/` plus a handler under `apps/web/src/lib/pi/chat-runtime/handlers/` |
+| A wire field | `packages/pi-protocol/src/chat-protocol.ts` and `packages/pi-protocol/src/schemas/chat.ts`, then `pnpm generate:openapi` |
 
-Session hydration logic is in `apps/web/src/lib/pi/chat-runtime/session-read.ts` and `apps/web/src/lib/pi/server-sessions.ts`. Hosted session access is in `apps/web/src/lib/pi/durable/hosted-agent-turn.ts`.
+## Key source files
 
-## Runs and provenance
-
-| Method and path | Behavior |
+| File | Role |
 | --- | --- |
-| `GET /api/chat/run?runId=` | Read one run, its events, tool executions, and mutations |
-| `GET /api/chat/runs?sessionId=` | List runs for a session |
-| `GET /api/chat/provenance?sessionId=` | Query provenance rows, optionally filtered by path, tool, or mutation kind |
+| `apps/web/src/routes/api/chat.ts` | Route definition for `POST /api/chat` |
+| `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` | Chat turn HTTP owner |
+| `apps/web/src/lib/pi/chat-runtime/handlers/session.ts` | Session read and delete |
+| `apps/web/src/lib/pi/chat-runtime/handlers/sessions.ts` | Session list with Durable merge |
+| `apps/web/src/lib/pi/chat-runtime/handlers/abort.ts`, `.../fork.ts` | Hosted and local abort, hosted fork |
+| `apps/web/src/lib/pi/chat-runtime/handlers/question.ts` | Questionnaire answers |
+| `apps/web/src/lib/pi/chat-runtime/handlers/run.ts`, `.../runs.ts` | Run detail and session run list |
+| `apps/web/src/lib/pi/chat-runtime/handlers/new.ts`, `.../resume.ts` | New session with the Cloudflare stub, and resume |
+| `apps/web/src/lib/pi/chat-runtime/session-request.ts` | Shared auth, logging, ownership wrapper |
+| `apps/web/src/lib/pi/chat-runtime/session-read.ts` | Hosted-or-local session read |
+| `apps/web/src/routes/api/chat/providers.ts` | Provider list, upsert, removal |
+| `apps/web/src/routes/api/chat/models.ts`, `models.discover.ts` | Model catalog with `scope`, provider discovery |
+| `apps/web/src/routes/api/chat/settings.ts`, `commands.ts`, `resources.ts` | Settings patch, slash commands, Pi resources |
+| `apps/web/src/routes/api/chat/provenance.ts`, `account.ts` | Path provenance with tenant filtering, account erasure |
+| `apps/web/src/lib/pi/durable/hosted-agent-turn.ts` | Durable Object RPC surface |
+| `packages/pi-protocol/src/schemas/chat.ts` | Zod source for chat schemas |
 
-The recorder is `apps/web/src/lib/pi/run-provenance.ts`; the database sinks are `apps/web/src/lib/db/provenance-sink.ts` and `apps/web/src/lib/db/workspace-provenance.ts`. On Cloudflare these reads are owner-scoped. See [Provenance](systems--provenance).
-
-`apps/web/src/routes/api/chat/provenance.ts` is a file route with an inline `chatProvenanceHandler`; when `isHostedDeployment()` is true it restricts results to session ids returned by `fetchUserSessionIds(userId)` before running the query.
-
-## Settings
-
-`GET /api/chat/settings` returns:
-
-- `effective`: the merged settings Pi will use.
-- `project`: the project-scoped override layer.
-- `projectPath`: where the project settings live.
-- `updateImpact`: whether a new session or resource reload is recommended.
-- `diagnostics`: startup and resource warnings.
-
-`PATCH /api/chat/settings` accepts `{ settings: ChatPiSettingsUpdate }` and auto-saves. On hosted deployments, project settings persist in Neon `pi_user_settings`; on local runs they go through the Pi settings bridge. The route is `apps/web/src/routes/api/chat/settings.ts`; the merge logic is in `apps/web/src/lib/pi/runtime/project-settings-merge.ts` and `settings-bridge.ts`.
-
-An empty `enabledModels` array means deny all. The Settings UI surfaces that state rather than silently falling back to every discovered model.
-
-## Providers
-
-| Method | Body or query | Behavior |
-| --- | --- | --- |
-| `GET /api/chat/providers` | none | List configured providers and custom instances |
-| `POST /api/chat/providers` | provider id, API key, optional base URL/model/API family | Validate, encrypt, store, and hot-reload |
-| `DELETE /api/chat/providers` | provider id | Remove the credential bundle and related settings |
-
-On hosted deployments credentials are encrypted into `pi_user_providers` via `apps/web/src/lib/db/user-providers.ts` using AES-GCM from `apps/web/src/lib/auth/crypto.ts`. Locally the route can update `.env.local` through `apps/web/src/lib/env-manager.ts` or the gitignored local provider store. Active runtimes are hot-reloaded by `apps/web/src/lib/pi/runtime/hot-reload.ts`.
-
-Custom providers use ids `custom+<slug>`; named OpenAI Chat Completions instances use `openai-chat-completions+<slug>`. The route validates base URLs with `assertSafeOpenAiCompatibleBaseUrl` or `assertCustomProviderBaseUrl`.
-
-## Catalogs
-
-| Method and path | Behavior |
-| --- | --- |
-| `GET /api/chat/models` | List models available to the user, the selected key, defaults, thinking level, and diagnostics |
-| `POST /api/chat/models/discover` | Discover models from a provider without registering them |
-| `GET /api/chat/resources` | List packages, skills, prompts, extensions, themes, agents files, diagnostics |
-| `GET /api/chat/commands` | List slash commands and local UI actions |
-
-The model catalog is built in `apps/web/src/lib/pi/runtime/model-catalog.ts`; discovery is in `apps/web/src/lib/pi/runtime/discover-provider-models.ts`. The full catalog is Settings-only; the composer lists only models the user added. See [Provider and model catalog](systems--provider-model-catalog).
-
-## Account erasure
-
-`DELETE /api/chat/account` calls `eraseUserPiData` and `eraseHostedDurableData`:
-
-- Deletes mirrored `pi_sessions` rows and BYOK providers for the user.
-- Calls `DELETE /data` on the user's Durable Object, aborting any in-flight turn and clearing storage.
-- Does not delete Neon Managed Auth identity rows.
-
-A single hosted session delete is only a tombstone. The distinction is recorded in `docs/adr/0004-user-controlled-transcript-deletion.md`.
-
-## Related pages
-
-- [Chat API](apps--web--chat-api) for implementation flow.
-- [Chat](features--chat) for the user experience.
-- [Provider and model catalog](systems--provider-model-catalog).
-- [Session persistence](systems--session-persistence).
+Related pages: [API](api) · [Workspace and platform endpoints](api--workspace-and-platform-endpoints) · [Chat runtime](systems--chat-runtime) · [Durable agent runtime](systems--durable-agent-runtime) · [Provider and model catalog](systems--provider-model-catalog) · [Provenance](systems--provenance)

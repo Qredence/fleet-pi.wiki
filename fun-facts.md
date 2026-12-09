@@ -1,49 +1,41 @@
 # Fun facts
 
-## The oldest surviving code is the shell
+Small things worth knowing about this codebase that do not fit elsewhere.
 
-The initial commit `8c57359` on 2026-04-25 added `apps/web/src/routes/__root.tsx` and `apps/web/src/routes/index.tsx`. Both are still the root document and the chat page. They have been edited many times, but the entry shape has survived every UI and runtime rewrite.
+## The first commit already had an ESLint config, a Prettier config, and an empty UI package
 
-Plan mode is almost as old: `apps/web/src/lib/pi/plan-mode.ts` first appeared on 2026-04-27 in `5caa561`, two days after the initial commit or three days before `v0.0.1`. The repository has had a read-only planning mode for nearly its entire life.
+`8c573595` on 2026-04-25 shipped `apps/web/eslint.config.js`, `.prettierrc`, `.prettierignore`, and a `packages/ui/` with little more than `.gitkeep` files and a `button.tsx`. Seven months later, a guard script (`scripts/guard-no-eslint-prettier.mjs`) fails CI if any of those ESLint and Prettier files come back. The repo spent its life escaping the scaffolding it started with.
 
-## The longest file is vendored
+## The test-to-code ratio is unusually high
 
-The longest source file is `.pi/extensions/vendor/subagents/index.ts` at 1,018 lines. It is a vendored extension, not first-party code. The longest first-party file is `apps/web/src/lib/db/workspace-provenance.ts` at 910 lines, followed by the hosted Durable Object harness at 881 lines.
+38,366 test lines against 70,060 non-test lines, about 55%. That is not because the product is small. `apps/web/src/lib/db/__tests__/` alone is a small library: ownership, RLS, migrations, tombstones, and recovery each have their own suite. The ratio reflects a decision to test tenancy boundaries rather than to chase coverage.
 
-The largest UI file is `packages/hax-design/src/components/sidebar.tsx` at 731 lines. The largest test file is `apps/web/src/lib/daytona/__tests__/user-sandbox.test.ts` at 1,021 lines.
+## There is exactly one TODO in the shipped source
 
-## One TODO marker, one pinned bug
+`rg` over `apps` and `packages` finds one marker, and it is a deliberate note in `apps/web/src/lib/pi/__tests__/chat-event-contract.test.ts:12`: `TODO(PR 3: ...)` explaining that some event sequences pin today's behavior. The repo runs `pnpm tech-debt` (`scripts/scan-tech-debt.sh`) in lint, so the near-zero count is a policy outcome, not luck.
 
-The audited source has a single TODO/FIXME/HACK/XXX marker. It is not a wish but a deliberate contract: `apps/web/src/lib/pi/__tests__/chat-event-contract.test.ts` contains a `TODO(PR 3: ...)` note. The test pins some current event-sequence behavior so a future change has to update it on purpose rather than accidentally.
+## The longest file is an OpenAPI generator
 
-For a repository of this size, one marker suggests the team moves follow-up work into issues and tests rather than leaving comments in the code.
+`apps/web/scripts/generate-openapi.ts` is 1,192 lines, longer than any runtime module. The largest runtime file, `apps/web/src/lib/pi/durable/hosted-harness.ts`, is 988 lines. Documentation tooling is the biggest single source file in the repo.
 
-## The dependency ceiling with a one-patch window
+## Nine months of tags, then silence
 
-`pnpm-workspace.yaml` pins `@babel/core` to `>=7.29.6 <7.29.7`. The comment says removing the override pulls in 7.29.7, and the build must be re-tested before lifting the ceiling. It is one of 8 overrides, each with a reason and a review date of 2027-01-16.
+Ten tags between 2026-04-29 and 2026-07-30, then none through December despite a Workers cutover, a Durable Object runtime, and a seed template. Releases moved to CircleCI deploy records (`deploy-production` on `main` after the readiness gate) rather than git tags. If you are looking for a version number after `v0.5.7`, look in CircleCI, not in `refs/tags`.
 
-Other floors tell small stories:
+## A month with zero commits
 
-- `undici` is pinned at `>=8.9.0` because removal brings back a vulnerable 7.x.
-- `fast-uri` is pinned at `^4.1.5` from issue #117.
-- `katex` is pinned at `^0.18.2` after a security fix.
-- `braces` has an accepted advisory (GHSA-vfj7-8cjw-p6xm) with no patched release, arriving through glob tooling. The team documented why the exposure is limited rather than silently ignoring it.
+September 2026 has no commits. August has 37, October has 116. The gap sits directly before the Cloudflare cutover, which suggests a planning pause rather than abandonment. Nothing in the repository records what happened.
 
-## The name
+## The most pinned dependency family is Pi
 
-Fleet Pi combines "fleet" with Pi, the coding-agent runtime. The README calls the project a **meta-harness**: a working agent workspace that is meant to be reshaped by the agent over time. The "fleet" part appears to refer to the collection of sessions, sandboxes, and per-user workspaces rather than to a specific orchestration component; the repository does not record a naming decision.
+Four `@earendil-works/*` packages are pinned to exact versions (`@earendil-works/chord` 1.2.0, `@earendil-works/pi-durable` 1.2.0, plus `typebox` 1.4.8 which Pi's tool schemas depend on), while most other dependencies float. `opossum`, the circuit breaker, has been a dependency since 2026-04-29, the day of the first tag.
 
-## The three-month tag gap
+## The workspace has a policy about self-improvement
 
-`v0.5.7` was tagged on 2026-07-30. The next three months added 116 commits in October alone, including the Durable Object runtime, Cloudflare hardening, dependency remediation, the Oxc toolchain migration, and the retirement of the Neon Function chat runtime, but no new tag. The repository's release cadence paused while the hosting model and the entire lint/format toolchain changed underneath it.
+`templates/agent-workspace/system/self-improvement-policy.md` is four paragraphs long and asks every proposed change to answer four questions: what triggered it, what changed, how future sessions benefit, and how it can be checked. It is the closest thing in the repo to a constitution for the agent, and it is nine lines of Markdown in a seed template.
 
-## The test suite is half the code
+## Longest plausible path
 
-The audited source is about 101,000 lines. Test code is about 34,000 of those lines, roughly 51% of the size of the non-test code. The web Vitest config enforces 80% lines/functions/statements and 65% branches on a focused set of chat and workspace modules, not the whole app.
+`packages/hax-design/src/components/fleet-pi/pi/config-panel/sections/__tests__/sandbox-runtime-status.test.ts` is 109 characters. The settings panel nests six directories below the package root, which is the deepest import path in the monorepo.
 
-## Related pages
-
-- [Lore](lore)
-- [By the numbers](by-the-numbers)
-- [Testing](how-to-contribute--testing)
-- [Dependencies reference](reference--dependencies)
+Related: [Lore](lore) · [By the numbers](by-the-numbers) · [Cleanup opportunities](cleanup-opportunities)

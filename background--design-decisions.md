@@ -2,165 +2,90 @@
 
 Active contributors: Zachary Bensalem
 
-Fleet Pi has a small set of structural decisions that explain most of the code. Each one has a reason, an alternative that was rejected, and a cost that shows up somewhere else. Accepted ADRs in `docs/adr/` are binding; this page summarizes and connects them.
+Fleet Pi records binding architectural decisions as ADRs under `docs/adr/` and leaves the rest as choices visible in code. This page summarizes both. Per `docs/adr/0005-authority-of-domain-and-architecture-records.md`, an accepted ADR is binding, and changing one requires a new ADR that supersedes it.
 
-## 1. Files are canonical, databases are projections
+## Decision index
 
-**Decision:** `agent-workspace/` is the durable adaptive state. Memory, plans, skills, evals, artifacts, and installed Pi resources live in files. Any database is a query and projection layer.
+| Decision | Status | Consequence | Source |
+| --- | --- | --- | --- |
+| `agent-workspace/` is canonical adaptive state | Accepted 2026-05-10 | Databases are projections; adaptive state stays diffable and revertable in Git | `docs/adr/0001-agent-workspace-as-canonical-adaptive-state.md` |
+| Cloudflare and Neon deployment trust zones | Superseded 2026-10-13 | Trust zones survive; the Vercel host does not. Preview must fail closed | `docs/adr/0002-vercel-neon-deployment-trust-zones.md` |
+| Owner-only Pi session mirror on Cloudflare | Accepted 2026-07-10 | Mirror writes without an authenticated `user_id` error instead of creating orphan rows | `docs/adr/0003-owner-only-session-mirror.md` |
+| User-controlled transcript deletion | Accepted 2026-07-10, extended 2026-10-15 | Single hosted session delete is a tombstone; only account erasure removes entries | `docs/adr/0004-user-controlled-transcript-deletion.md` |
+| Authority of domain and architecture records | Accepted 2026-07-17 | Code beats ADR beats glossary beats wiki; stale prose is corrected, not obeyed | `docs/adr/0005-authority-of-domain-and-architecture-records.md` |
+| Protocol-first package boundary | Standing | Server code cannot reach into UI; wire types are defined once | `packages/pi-protocol/src/chat-protocol.ts` |
+| `hax-design` is the only UI source | Standing since 2026-06-10 | Routes compose exports; there is no `apps/web/src/components/` | `packages/hax-design/src/` |
+| BYOK-only sandboxes and models on Workers | Standing | Org keys never back a user's sandbox or chat on Cloudflare | `apps/web/src/lib/pi/runtime/session-factory.ts` |
+| Durable Object owns hosted transcripts | Standing since 2026-10-14 | Neon `pi_*` becomes a projection, never a second canonical transcript | `apps/web/src/lib/pi/durable/user-pi-durable.ts` |
+| Versioned neutral seed template | Standing since 2026-11-10 | User volumes receive template updates under `.fleet/template-updates/` instead of being overwritten | `apps/web/src/lib/workspace/workspace-contract.ts` |
 
-**Why:** Git diff, review, and revert stay usable. A projection or index failure becomes a degraded tooling state instead of data loss. Session history stays Pi-compatible because workspace improvements cannot rewrite persisted Pi session files.
+```mermaid
+graph TD
+    A1["ADR-0001<br/>workspace canonical"] --> WS["agent-workspace/ + projection"]
+    A2["ADR-0002<br/>trust zones"] --> TZ["trust-zone.ts + readiness.ts"]
+    A3["ADR-0003<br/>owner-only mirror"] --> OW["pi-session-ownership-db.ts"]
+    A4["ADR-0004<br/>deletion semantics"] --> DEL["tombstone + DELETE /data"]
+    A5["ADR-0005<br/>record authority"] --> AUTH["code > ADR > memory > wiki"]
+    TZ --> DEP["Cloudflare deploy + previews"]
+    WS --> PROJ["workspace-projection.sqlite"]
+    DEL --> DO["UserPiDurable storage"]
+    OW --> PROJ
+    OW --> DO
+```
 
-**Cost:** Every read path needs a resolve step from file to index. Search can lag behind a write. Two stores must be reconciled when a file changes outside the app.
+## ADR-0001: `agent-workspace/` as canonical adaptive state
 
-**Alternative rejected:** Store memory and plans in SQLite or Postgres and treat files as exports. That would make the adaptive layer opaque and hard to revert.
+The risk this ADR names is a projection database quietly becoming the source of truth, which would make the adaptive layer less reviewable, less revertable, and harder to reconcile with Pi session compatibility. The decision fixes ownership: `agent-workspace/` holds durable memory, plans, skills, evals, artifacts, and workspace-installed Pi resources; any database is a query layer that points back to files where possible.
 
-**Source:** `docs/adr/0001-agent-workspace-as-canonical-adaptive-state.md`, `apps/web/src/lib/workspace/workspace-contract.ts`.
+Three constraints follow and are enforced today:
 
-## 2. One protocol package, two runtimes
+- `agent-workspace/indexes/` may hold projection data but is never canonical. The workspace contract marks it with `kind: "projection"` in `templates/agent-workspace/manifest.json`, and `apps/web/src/lib/db/workspace-projection.ts` writes it to `indexes/workspace-projection.sqlite`.
+- Session history stays Pi-compatible. Nothing in the workspace layer may require rewriting persisted Pi session files.
+- Plan mode stays read-only even as workspace diagnostics and provenance are added. `apps/web/src/lib/pi/plan-mode.ts` and `apps/web/src/lib/pi/command-policy.ts` hold that boundary.
 
-**Decision:** `packages/pi-protocol` owns the chat wire types, Zod schemas, provider catalog, and OpenUI prompt. Local JSONL and hosted Durable Object runtimes both emit the same `ChatStreamEvent` union.
+## ADR-0002: trust zones, now historical
 
-**Why:** The UI reducer, API contract, and tests can be shared. A runtime swap does not change the browser contract. The package has no React dependency, so server code can import it safely.
+The ADR file is still named for Vercel, and its header was rewritten in place: status `Superseded — 2026-10-13`, with a note that Workers is the only host. The substance survived the host change. `apps/web/src/lib/deployment/trust-zone.ts` still resolves exactly three zones (`local`, `cloudflare-production`, `cloudflare-preview`), still fails closed on preview markers, and `apps/web/src/lib/deployment/readiness.ts` still gates promotion. What disappeared was the Vercel-specific machinery: commit `385aa2c5` dropped `@vercel/nft` and the dead trust-zone exports, and `e5631da4` removed Vercel as a deploy host.
 
-**Cost:** Every new event type must be added to the union, the reducer, the tests, and both runtimes. The hosted runtime sometimes has capabilities the local runtime does not, which the protocol cannot express.
+Read the ADR as a record of why zones exist, not as a description of the current host. See [Migration context](background--migration-context) for the residue.
 
-**Alternative rejected:** Separate local and hosted protocols, or server-side imports from `agent-elements`. Both create drift and pull UI code into the server bundle.
+## ADR-0003: owner-only mirror
 
-**Source:** `packages/pi-protocol/src/chat-protocol.ts`, `apps/web/src/lib/pi/chat-stream-state.ts`.
+`assertMirrorOwnerForPersistence(userId)` in `apps/web/src/lib/db/pi-session-ownership-db.ts` throws when a Cloudflare deploy tries to persist without an owner. Three ownership probes sit alongside it: `fleet_pi_check_session_owner` (session-scoped chat routes), `enforceRunOwnership` over `pi_runs` (covered by RLS), and `enforceChatSessionOwnership`. The Neon mirror also serves as the authenticated recovery source for an ephemeral JSONL file after a Worker isolate restart (`recoverOwnedSessionFile` in `apps/web/src/lib/db/pi-session-recovery.ts`).
 
-## 3. The hosted transcript lives in a Durable Object
+Legacy ownerless rows are quarantined then purged through `pnpm quarantine-orphan-sessions` after explicit approval. They are never auto-claimed, because claiming them would invent an owner.
 
-**Decision:** Each user gets one `UserPiDurable` SQLite-backed object addressed as `user:{userId}`. It owns conversations and transcript entries. Neon stores auth, settings, providers, and a projection that must never fail a turn.
+## ADR-0004: deletion semantics
 
-**Why:** A per-user object gives strong ownership, serialized turns, and durable storage without a shared database hotspot. The object can stream and persist in the same place. Neon remains available for relational queries but is not on the critical path for a hosted turn.
+Two deletion paths exist and they are not equivalent:
 
-**Cost:** Deleting one hosted conversation is a tombstone, not a physical delete, because Pi Durable 1.2 has no per-conversation delete. Account erasure must call `DELETE /data` to run `ctx.storage.deleteAll()`. Local and hosted transcript behavior differ in ways the API must hide.
+- `DELETE /api/chat/session` deletes one owned mirrored session, cascading through `pi_sessions` foreign keys, plus a best-effort cleanup of the ephemeral JSONL file. On hosted sessions it writes a tombstone instead, because Pi Durable 1.2 has no per-conversation delete. `apps/web/src/lib/pi/durable/user-pi-durable.ts` stores tombstones under the `fleet-pi:deleted-conversations` key and hides those conversations from reads and listings.
+- `DELETE /api/chat/account` erases all mirrored Pi data for the signed-in user and calls the object's `DELETE /data` route, which aborts an in-flight turn, waits for any workspace handover, and runs `ctx.storage.deleteAll()`.
 
-**Alternative rejected:** Keep JSONL as the hosted source and mirror to Neon. That made cold starts dependent on recovery and left transcripts ephemeral.
+Two consequences are easy to miss. The account endpoint does not delete Better Auth or Neon Managed Auth identity rows, despite the historical name. And workspace files on disk are untouched by either path; provenance is deliberately separate from mirror erasure.
 
-**Source:** `docs/adr/0004-user-controlled-transcript-deletion.md`, `apps/web/src/lib/pi/durable/user-pi-durable.ts`.
+## Non-ADR choices worth knowing
 
-## 4. Owner-only rows, enforced twice
+**Protocol-first boundaries.** `packages/pi-protocol` holds `ChatMessage`, `ChatStreamEvent`, the Zod schemas, the provider catalog, and the OpenUI prompt builder. It has no React dependency. Server modules import it; the app imports it; UI components import it; nothing in it imports them. This is why `apps/web/src/lib/pi/server.ts` can normalize Pi events without touching `agent-elements`.
 
-**Decision:** Every `pi_*` table uses `FORCE ROW LEVEL SECURITY` with an owner policy on `app.current_user_id`. Runtime connections use the non-owner `fleet_pi_app` role. Route handlers also enforce ownership before queries.
+**`hax-design` as the only UI source.** Commit `c02fc38b` (tagged `v0.5.0`) consolidated components into `packages/hax-design`. The rule is enforced by an Oxlint `no-restricted-imports` override in `vite.config.ts` that rejects `@/components/*` inside `apps/web`, and by the inverse rule rejecting `@workspace/hax-design/*` inside the design package. Deprecated `lib/pi/*` shims in `hax-design` are re-exports, not a second implementation.
 
-**Why:** RLS alone is not enough if a query forgets to set the session variable, and route checks alone are not enough if a new query bypasses them. The two layers fail differently, which is the point.
+**BYOK-only on Workers.** `apps/web/src/lib/pi/runtime/session-factory.ts` calls `captureAndScrubNeonAiGatewayEnv()` and deletes every name in `PROVIDER_ENV_SCRUB_VAR_NAMES` before tools can read `process.env`. Org LLM keys therefore cannot reach an agent's shell. The same logic applies to Daytona: `ORG_DAYTONA_API_KEY` is explicitly ignored for user sandboxes, and the tests in `apps/web/src/lib/daytona/__tests__/user-sandbox.test.ts` assert that.
 
-**Cost:** Every transaction must set `app.current_user_id`; a missing set returns zero rows rather than an error. Migrations and repair scripts need an owner connection, separate from the runtime URL.
+**Durable Object owns hosted transcripts.** A hosted session id is prefixed `durable:` (`apps/web/src/lib/pi/durable/durable-session.ts`). The conversation, entries, and tasks live in the object's SQLite through `@earendil-works/pi-durable`. Neon rows are a projection with a watermark (`last_synced_entry_id`, `last_synced_entry_timestamp`) so incremental sync does not re-upsert history.
 
-**Alternative rejected:** A shared owner connection with application-level filters. One missed filter leaks cross-user data.
+**Seed template versioning.** `SEED_TEMPLATE_VERSION` in `apps/web/src/lib/workspace/workspace-contract.ts` must match `templates/agent-workspace/template.json`. `apps/web/src/lib/daytona/sandbox-prepare.ts` skips seeding when the volume records that version or newer, copies missing files, and writes changed files the user has edited to `.fleet/template-updates/<version>/`. `templates/agent-workspace/template.json` itself is never copied into a volume.
 
-**Source:** `docs/adr/0003-owner-only-session-mirror.md`, `apps/web/src/lib/db/chat-postgres-force-rls.ts`.
+## What these decisions cost
 
-## 5. Trust zones fail closed
-
-**Decision:** Deployments declare a trust zone: `local`, `cloudflare-production`, or `cloudflare-preview`. Boot checks and `pnpm verify-deployment-readiness` reject missing secrets, production/preview mixing, and owner-role runtime URLs.
-
-**Why:** Preview deployments must not share production identities or transcripts. A misconfigured preview should fail at boot, not accept cross-zone OAuth state.
-
-**Cost:** Preview setup is heavier: separate database markers, explicit origins, and an allowlisted secret set. A missing variable blocks deployment rather than degrading.
-
-**Alternative rejected:** Let previews inherit production secrets. That is how cross-zone auth bugs happen.
-
-**Source:** `docs/adr/0002-vercel-neon-deployment-trust-zones.md` (superseded for the host, still authoritative for trust-zone behavior), `apps/web/src/lib/deployment/trust-zone.ts`.
-
-## 6. BYOK only for end-user sandboxes and chat on Workers
-
-**Decision:** On Cloudflare, a user's Daytona sandbox uses that user's Daytona key. Chat uses the user's provider keys or the platform Neon AI Gateway. Organization keys (`GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DAYTONA_API_KEY`) never back end-user chat or sandboxes.
-
-**Why:** An org key turns every user action into org spend and org-level blast radius. Per-user keys make cost and access boundaries explicit.
-
-**Cost:** A user without a key cannot use the sandbox, and a user without an LLM key falls back to the gateway or cannot chat. Local development has a different fallback path, which needs its own tests.
-
-**Alternative rejected:** Org keys with per-user quotas. Quotas are harder to enforce than key ownership.
-
-**Source:** `apps/web/src/lib/pi/runtime/user-provider-secrets.ts`, `apps/web/src/lib/daytona/user-sandbox.ts`.
-
-## 7. Plan is read-only, Harness writes by exception
-
-**Decision:** Agent mode has coding tools plus approved external tools. Plan mode is read-only and never receives mutating, file-change, subagent, or `fetch_content` tools. Harness mode excludes general `edit` and `write` but can use `workspace_write` and `resource_install`.
-
-**Why:** Planning is useful only if it cannot accidentally change the repo. Harness evaluation needs a narrow write path that is auditable, not a general editor.
-
-**Cost:** Three modes mean three allowlists, three prompt variants, and tests for each combination. A tool added to the wrong list is a security bug.
-
-**Alternative rejected:** One mode with user prompts asking the agent not to edit. Prompt-level constraints are not enforcement.
-
-**Source:** `apps/web/src/lib/pi/plan-mode.ts`, `apps/web/src/lib/pi/command-policy.ts`.
-
-## 8. UI lives in one package
-
-**Decision:** All UI lives in `@workspace/hax-design`. Routes compose exports. There is no `apps/web/src/components/`.
-
-**Why:** One source of truth for design tokens, components, and accessibility behavior. The app cannot fork a component quietly. The export map keeps the public surface reviewable.
-
-**Cost:** The package is large and has many export paths. A component needed by one route still has to live in the shared package. The adapter layer can feel ceremonial for small changes.
-
-**Alternative rejected:** App-local components with a shared primitive library. That is the structure the consolidation replaced.
-
-**Source:** `packages/hax-design/package.json`, `DESIGN.md`, AGENTS.md UI rules.
-
-## 9. No R2, no extra storage products
-
-**Decision:** Hosted transcripts live in Durable Objects. Neon holds auth and settings. The Daytona volume holds harness files. There is no R2 binding. Neon Object Storage is limited to the private `fleet-pi-spike` proof bucket.
-
-**Why:** Every storage product adds a consistency boundary, a credential path, and an operational surface. Three stores are already enough.
-
-**Cost:** Large artifacts cannot be served from object storage. The Durable Object SQLite limit bounds transcript size. Workspace files depend on the Daytona volume.
-
-**Alternative rejected:** R2 for transcripts or artifacts. Productizing it needs an ADR first.
-
-**Source:** AGENTS.md hosted deployment rules, `apps/web/wrangler.jsonc`.
-
-## 10. Providers are a registry, not a UI list
-
-**Decision:** Provider ids and model discovery come from Pi `ModelRegistry` and `SettingsManager`, surfaced through `packages/pi-protocol/src/provider-catalog.ts`. The composer lists only models the user added; Settings can show the full catalog.
-
-**Why:** A hard-coded UI list drifts from the runtime. Custom providers and named OCC instances reuse the same registry and storage.
-
-**Cost:** Model discovery can be slow or fail, so the composer needs a loading gate. The catalog is large and includes providers a user cannot use without a key.
-
-**Alternative rejected:** A static list of supported models. It would break every time a provider changes its catalog.
-
-**Source:** `apps/web/src/lib/pi/runtime/provider-model-catalog.ts`, `packages/pi-protocol/src/provider-catalog.ts`.
-
-## 11. Provenance never breaks a turn
-
-**Decision:** Provenance sinks are best-effort. A local SQLite open failure logs a warning and continues with Postgres. A Postgres mirror failure is logged and does not fail the stream.
-
-**Why:** Audit data is valuable but not worth losing a user's turn. The same principle applies to the Neon session projection.
-
-**Cost:** Provenance can be incomplete without the user noticing. It cannot be used as a billing or compliance ledger without additional guarantees.
-
-**Alternative rejected:** Fail the turn when provenance fails. That trades user-visible reliability for audit completeness.
-
-**Source:** `apps/web/src/lib/pi/run-provenance.ts`, `apps/web/src/lib/db/provenance-sink.ts`.
-
-## 12. Documentation has an authority order
-
-**Decision:** Executable types and runtime behavior define the implementation contract. Accepted ADRs define architectural decisions. `CONTEXT.md` defines vocabulary. Project memory is operational recall. Wiki pages explain and link; they do not compete.
-
-**Why:** Without an order, a stale wiki page can appear to override the runtime.
-
-**Cost:** Documentation changes that alter a decision must go through an ADR, not just a page edit.
-
-**Source:** `docs/adr/0005-authority-of-domain-and-architecture-records.md`.
-
-## Open decisions
-
-These are recorded as open, not settled:
-
-- Whether to adopt a third-party Pi memory package or keep the workspace-native memory lifecycle.
-- Whether project-local npm/git packages should ever auto-activate.
-- How to reduce Daytona cold-start latency without weakening per-user isolation.
-- How RLS and connection pooling behave under high concurrency.
-
-`agent-workspace/memory/project/open-questions.md` tracks the current evidence and next steps.
+- **Coupling to Pi.** Replacing `@earendil-works/pi-coding-agent` would mean replacing session management, event normalization, resource loading, and plan-mode hooks. The runtime facade in `apps/web/src/lib/pi/runtime/` limits the blast radius but does not remove the dependency.
+- **Two transcript formats.** Local and legacy sessions are JSONL; hosted sessions are Durable Object rows. Every session-scoped route has to distinguish them, which is why `isLegacyChatSession` exists next to `isDurableSessionId`.
+- **Schema churn.** The mirror is a projection, but it is a projection with 24 migration modules and a hand-maintained grant set. Keeping it honest is real work; see [Pitfalls](background--pitfalls).
 
 ## Related pages
 
-- [Background index](background)
-- [Pitfalls](background--pitfalls)
-- [Migration context](background--migration-context)
-- [Architecture](overview--architecture)
-- [Security](security)
+- [Pitfalls](background--pitfalls) for the failure modes each decision is defending against.
+- [Migration context](background--migration-context) for the transitions that produced the current shape.
+- [Architecture](overview--architecture) and [Glossary](overview--glossary) for the current model in neutral terms.
+- [Session persistence](systems--session-persistence) and [Durable agent runtime](systems--durable-agent-runtime) for the runtime detail behind ADR-0003 and ADR-0004.
+- [Deployment](deployment) and [Security](security) for the operational side of ADR-0002.

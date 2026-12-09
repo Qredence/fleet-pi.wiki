@@ -1,61 +1,98 @@
 # Packages
 
-Active contributors: Zachary Bensalem
+Fleet Pi is a pnpm workspace with three members declared in `pnpm-workspace.yaml`: the app `apps/web` and two shared packages, `packages/hax-design` and `packages/pi-protocol`. Both packages are private (`"private": true`), versioned `0.0.0`, and consumed through workspace links (`workspace:*`). Neither is published; they exist to keep the browser UI and the wire contract out of the app source tree.
 
-The `pnpm-workspace.yaml` globs cover three workspaces: the `apps/web` application plus two shared packages. The two packages separate browser-safe wire contracts from React UI, which keeps the server from importing components and keeps the UI from depending on server-only code.
+## Purpose
 
-| Workspace | Path | Role | Main exports |
-| --- | --- | --- | --- |
-| `web` | `apps/web` | TanStack Start app on Cloudflare Workers; routes and server Pi integration | Routes, `/api/chat`, server Pi runtime |
-| `@workspace/pi-protocol` | `packages/pi-protocol` | Chat wire types, Zod schemas, provider ids, model patterns, OpenUI prompt | `chat-protocol`, `chat-types`, `chat-protocol.zod`, `provider-catalog`, `model-patterns`, `openui-prompt`, `hosted-resources`, `session-label` |
-| `@workspace/hax-design` | `packages/hax-design` | All React UI: product shell, agent chat, OpenUI renderer, shadcn-style primitives | A curated set of subpaths under `components/` and `lib/`, plus `globals.css` |
-
-## Why the split exists
-
-The adapter rule is enforced by convention and by review:
-
-- Server code imports `@workspace/pi-protocol` for types, schemas, and prompts. It never imports `agent-elements` or `openui`.
-- Routes compose `@workspace/hax-design` exports. They do not add local components under `apps/web/src/components/`.
-- `@workspace/pi-protocol` has no React dependency. Its runtime dependencies are `zod` and `@openuidev/lang-core`.
-
-This matters on Workers, where importing a React component tree into a server bundle would bloat the deployment and could pull browser-only code into the isolate.
-
-## Curated export maps
-
-`packages/hax-design/package.json` no longer exposes `./components/*`, `./lib/*`, or `./hooks/*` as wildcards. Each `exports` entry names one file, so an internal module is not public just because it exists. Apps import through those subpaths only, for example `@workspace/hax-design/components/fleet-pi/layout/chat-workspace-layout` and `@workspace/hax-design/lib/utils`.
-
-This is why modules can be deleted without an app-visible deprecation window. `packages/hax-design/src/components/tabs.tsx` (`Tabs`) and `packages/hax-design/src/components/agent-elements/chat-types.ts` (the chat-type re-export) are gone; panel tabs use `TabsSubtle` and chat types come from `@workspace/pi-protocol/chat-types`. Adding a new public subpath is a deliberate edit to `packages/hax-design/package.json`.
-
-`packages/pi-protocol/package.json` keeps one entry per module (`.`, `./chat-types`, `./chat-protocol`, `./chat-protocol.zod`, `./model-patterns`, `./provider-catalog`, `./openui-prompt`, `./hosted-resources`, `./session-label`).
-
-## Dependency direction
+The split is a dependency-direction rule, not a packaging convenience. Routes in `apps/web` compose UI from `@workspace/hax-design` and never define React components themselves. Server modules import `@workspace/pi-protocol` for types, Zod schemas, and prompts, and never import `agent-elements` or `openui` components. `packages/pi-protocol` has no React dependency at all; its only runtime dependency is `@openuidev/lang-core` (for `generatePrompt`) plus `zod`.
 
 ```mermaid
-graph LR
-    Web[apps/web] --> Protocol[@workspace/pi-protocol]
-    Web --> Design[@workspace/hax-design]
-    Design --> Protocol
-    Protocol --> Zod[zod]
-    Design --> React[react / base-ui / tailwind]
+graph TD
+    Web["apps/web (TanStack Start)"]
+    Web --> Hax["@workspace/hax-design"]
+    Web --> Proto["@workspace/pi-protocol"]
+    Hax --> Proto
+    Proto -.->|no React| LangCore["@openuidev/lang-core"]
+    Hax --> BaseUI["@base-ui/react + shadcn primitives"]
+    Web --> Routes["routes/ + lib/pi (server runtime)"]
 ```
 
-`apps/web/package.json` depends on both workspace packages. `packages/hax-design/package.json` depends on `@workspace/pi-protocol` and several `workspace:*` entries. `packages/pi-protocol` does not depend on either.
+## Directory layout
 
-## Build and test
+| Package | Path | Role | Key exports |
+| --- | --- | --- | --- |
+| `web` | `apps/web/` | TanStack Start app on Cloudflare Workers: file routes, `/api/chat` handlers, Pi runtime, Durable Object, workspace APIs, auth, Daytona adapters | Route modules under `apps/web/src/routes/`; server runtime under `apps/web/src/lib/pi/` |
+| `@workspace/hax-design` | `packages/hax-design/` | The only UI source. Product shell in `packages/hax-design/src/components/fleet-pi/`, chat surfaces in `packages/hax-design/src/components/agent-elements/`, generative UI in `packages/hax-design/src/components/openui/`, plus shadcn/base-nova primitives, tokens, and motion | `./globals.css`, `./components/fleet-pi/layout/chat-workspace-layout`, `./components/fleet-pi/layout/right-panel-context`, `./components/fleet-pi/pi/settings-dialog`, `./components/fleet-pi/chat/fleet-pi-agent-chat`, `./lib/canvas-utils`, `./lib/pi/chat-helpers`, `./lib/workspace-path-nav` |
+| `@workspace/pi-protocol` | `packages/pi-protocol/` | Browser-safe wire layer: chat request/stream types, UI message parts, Zod schemas, provider catalog, model glob patterns, OpenUI prompt builder | `./chat-protocol`, `./chat-types`, `./chat-protocol.zod`, `./provider-catalog`, `./model-patterns`, `./openui-prompt`, `./hosted-resources`, `./session-label` |
 
-Both packages use Turbo task names (`lint`, `format`, `typecheck`, `test`). Lint and format are `vp lint` and `vp fmt`, configured only in the `fmt` and `lint` blocks of the root `vite.config.ts`. There is no ESLint flat config and no Prettier config in either package; `pnpm guard:no-eslint-prettier` fails CI if those files reappear. From the root:
+Both packages expose a curated `exports` map rather than a barrel file. `apps/web` imports only the entrypoints listed there, so a subpath that is not in `package.json#exports` cannot become an accidental public seam.
 
-```zsh
-pnpm --filter @workspace/pi-protocol test
-pnpm --filter @workspace/hax-design test
-pnpm --filter @workspace/hax-design generate:openui-signatures
+## Key abstractions
+
+| Abstraction | Package | Role |
+| --- | --- | --- |
+| `ChatWorkspaceLayout` | `packages/hax-design` | The two-row shell the app renders |
+| `RightPanelProvider` | `packages/hax-design` | Narrowed contexts the routes fill with data |
+| `ChatMessage` / `ChatStreamEvent` | `packages/pi-protocol` | The shared vocabulary between server and UI |
+| `ChatRequestSchema` | `packages/pi-protocol` | Runtime gate on the `/api/chat` body |
+
+## How it works
+
+`packages/hax-design/package.json` depends on `@workspace/pi-protocol` directly, which makes the chain one-directional:
+
+```
+apps/web
+  ├── @workspace/hax-design/*      (React)
+  └── @workspace/pi-protocol/*     (types + schemas)
+        ▲
+        └── @workspace/hax-design ─┘
 ```
 
-Both packages typecheck with `tsc --noEmit` on TypeScript 7 and test with Vitest 4. `hax-design` also owns the OpenUI signature generator. CI runs `pnpm generate:openui-signatures -- --check` through the lint job.
+Server code paths such as `apps/web/src/lib/pi/chat-runtime/handlers/post-chat.ts` parse request bodies with `ChatRequestSchema` from `@workspace/pi-protocol/chat-protocol.zod`, while `apps/web/src/routes/index.tsx` renders `ChatWorkspaceLayout` from `@workspace/hax-design/components/fleet-pi/layout/chat-workspace-layout`. The shared vocabulary for both is `ChatStreamEvent` and `ChatMessage` from the protocol package.
+
+Imports inside `packages/hax-design` are relative (`../../button`, `../primitives/surface`). Imports from `apps/web` always go through `@workspace/hax-design/<subpath>`. That asymmetry is what keeps the export map honest: adding a public surface requires editing `packages/hax-design/package.json`, which shows up in review.
+
+## Package tooling
+
+Each package owns its own `lint` (`vp lint`), `format` (`vp fmt`), `typecheck` (`tsc --noEmit`), and `test` (`vitest run`) scripts, invoked with `pnpm --filter <workspace> <script>` or from the root aggregate scripts. Tests live in `__tests__/` directories next to the code they cover, for example `packages/pi-protocol/src/__tests__/model-patterns.test.ts` and `packages/hax-design/src/components/fleet-pi/__tests__/token-hygiene.test.ts`.
+
+Two generated artifacts cross package boundaries:
+
+- `packages/pi-protocol/src/openui-signatures.ts` is generated from the component registry in `packages/hax-design/src/components/openui/openui-library.tsx` by `packages/hax-design/scripts/generate-openui-signatures.ts` (`pnpm generate:openui-signatures`). The prompt builder in `packages/pi-protocol/src/openui-prompt.ts` reads it.
+- `apps/web/openapi.json` is generated from the Zod schemas in `packages/pi-protocol/src/schemas/` by `apps/web/scripts/generate-openapi.ts` (`pnpm generate:openapi`).
+
+Both have `--check` modes that CI runs, so a change to a component signature or a schema fails the build until the generated file is refreshed.
+
+## Integration points
+
+| Boundary | Contract | Enforced by |
+| --- | --- | --- |
+| App to UI package | `package.json#exports` subpaths only | Review; `pnpm knip` for unused exports |
+| App to protocol | `@workspace/pi-protocol/*` entrypoints | `pnpm knip` |
+| UI package to protocol | Relative imports internally, protocol types for props | `packages/hax-design/ARCHITECTURE.md` |
+| Server to UI | Forbidden | `AGENTS.md`, `CONTEXT.md` adapter rule |
+| Generated files | `--check` in CI | `.github/workflows/ci.yml` |
+
+## Entry points for modification
+
+- Add a UI primitive: `pnpm dlx shadcn@latest add <name> -c packages/hax-design`, then keep relative imports inside the package.
+- Add a wire type or route response: edit `packages/pi-protocol/src/chat-protocol.ts`, mirror it in `packages/pi-protocol/src/schemas/`, run `pnpm generate:openapi`.
+- Change an OpenUI component signature: edit `packages/hax-design/src/components/openui/openui-library.tsx`, run `pnpm generate:openui-signatures`.
+- Add a product surface: extend `packages/hax-design/src/components/fleet-pi/`, not `apps/web/src/components/` (which does not exist).
+
+## Key source files
+
+| File | What it defines |
+| --- | --- |
+| `pnpm-workspace.yaml` | Workspace globs and dependency overrides |
+| `packages/hax-design/package.json` | UI export map and dependency set |
+| `packages/pi-protocol/package.json` | Protocol export map, Zod and OpenAPI dev dependencies |
+| `packages/hax-design/ARCHITECTURE.md` | Layer stack, layout system, import conventions |
+| `packages/pi-protocol/src/index.ts` | Root barrel: chat types, protocol, model patterns, provider catalog, OpenUI prompt, session label |
+| `apps/web/package.json` | Consumer dependencies (`workspace:*` links) and script entrypoints |
+| `knip.json` | Per-package entry/project globs and export ignores |
 
 ## Related pages
 
-- [pi-protocol](packages--pi-protocol)
-- [hax-design](hax-design/index.md)
-- [Patterns and conventions](how-to-contribute--patterns-and-conventions)
-- [Apps](apps)
+- [hax-design](packages--hax-design) · [agent-elements](packages--hax-design--agent-elements) · [Fleet Pi shell](packages--hax-design--fleet-pi-shell) · [OpenUI](packages--hax-design--openui) · [pi-protocol](packages--pi-protocol)
+- [Web app](apps--web) · [Architecture](overview--architecture) · [Patterns and conventions](how-to-contribute--patterns-and-conventions)
